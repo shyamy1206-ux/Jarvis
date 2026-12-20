@@ -1,0 +1,334 @@
+"""GUI-driven persistent settings.json store for zero-.env JARVIS configuration."""
+
+from __future__ import annotations
+
+import json
+import logging
+import secrets
+import threading
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from brain.field_mode import build_qr_data_uri, detect_local_ip
+from shared.app_paths import get_settings_path
+from shared.secrets_store import SecretsStore
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+VALID_AI_MODES = frozenset({"cloud", "ollama"})
+VALID_LANGUAGES = frozenset({"en", "mr", "hi"})
+VALID_PERSONALITY_MODES = frozenset({"default", "study_buddy", "demo_mode"})
+
+DEFAULT_FEATURE_TOGGLES: dict[str, bool] = {
+    "wake_word": False,
+    "floating_voice_orb": True,
+    "silent_hotkey_alt_j": True,
+    "project_library_auto_search": True,
+    "background_workers": True,
+    "roommate_wifi_hub": False,
+    "meeting_scribe": True,
+}
+
+
+def mask_secret(value: str) -> str:
+    """Mask an API key or token for safe UI display (never returns full key)."""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= 6:
+        return "•" * len(raw)
+    return "•" * 8 + raw[-4:]
+
+
+def _normalize_languages(langs: Any) -> list[str]:
+    if not isinstance(langs, list):
+        return ["en", "mr", "hi"]
+    cleaned: list[str] = []
+    for item in langs:
+        code = str(item or "").strip().lower()
+        if code in VALID_LANGUAGES and code not in cleaned:
+            cleaned.append(code)
+    return cleaned or ["en"]
+
+
+def _normalize_personality(mode: Any) -> str:
+    raw = str(mode or "default").strip().lower().replace(" ", "_")
+    aliases = {
+        "study": "study_buddy",
+        "demo": "demo_mode",
+        "default_assistant": "default",
+    }
+    raw = aliases.get(raw, raw)
+    return raw if raw in VALID_PERSONALITY_MODES else "default"
+
+
+def _normalize_features(raw: Any) -> dict[str, bool]:
+    merged = dict(DEFAULT_FEATURE_TOGGLES)
+    if isinstance(raw, dict):
+        for key in DEFAULT_FEATURE_TOGGLES:
+            if key in raw:
+                merged[key] = bool(raw[key])
+    return merged
+
+
+@dataclass
+class AppSettingsData:
+    """Serializable user preferences saved in ``settings.json``."""
+
+    setup_completed: bool = False
+    ai_brain_mode: str = "cloud"  # "cloud" | "ollama"
+    gemini_api_key: str = ""
+    sarvam_api_key: str = ""
+    jarvis_auth_token: str = ""
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5:7b"
+    preferred_languages: list[str] = field(default_factory=lambda: ["en", "mr", "hi"])
+    personality_mode: str = "default"
+    features: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_FEATURE_TOGGLES))
+
+
+class AppSettingsStore:
+    """Thread-safe JSON persistence layer for ``settings.json`` with secret masking."""
+
+    def __init__(
+        self,
+        settings_path: str | Path | None = None,
+        *,
+        secrets_store: SecretsStore | None = None,
+    ) -> None:
+        self.path = Path(settings_path) if settings_path is not None else get_settings_path()
+        self.secrets = secrets_store or SecretsStore()
+        self._lock = threading.Lock()
+        self.data = AppSettingsData()
+        self.load()
+
+    def load(self) -> AppSettingsData:
+        """Load ``settings.json`` from disk safely (never crashes on missing/corrupt file)."""
+        with self._lock:
+            if not self.path.is_file():
+                self.data = AppSettingsData()
+                return self.data
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ValueError("settings.json root must be an object.")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to load settings.json from %s (%s); using defaults.", self.path, exc)
+                self.data = AppSettingsData()
+                return self.data
+
+            ai_mode = str(raw.get("ai_brain_mode", "cloud")).strip().lower()
+            if ai_mode not in VALID_AI_MODES:
+                ai_mode = "cloud"
+
+            gemini_model = str(raw.get("gemini_model") or DEFAULT_GEMINI_MODEL).strip()
+            if not gemini_model or gemini_model == "gemini-2.5-flash":
+                gemini_model = DEFAULT_GEMINI_MODEL
+
+            self.data = AppSettingsData(
+                setup_completed=bool(raw.get("setup_completed", False)),
+                ai_brain_mode=ai_mode,
+                gemini_api_key=str(raw.get("gemini_api_key") or "").strip(),
+                sarvam_api_key=str(raw.get("sarvam_api_key") or "").strip(),
+                jarvis_auth_token=str(raw.get("jarvis_auth_token") or "").strip(),
+                gemini_model=gemini_model,
+                ollama_base_url=str(raw.get("ollama_base_url") or "http://localhost:11434").strip(),
+                ollama_model=str(raw.get("ollama_model") or "qwen2.5:7b").strip(),
+                preferred_languages=_normalize_languages(raw.get("preferred_languages")),
+                personality_mode=_normalize_personality(raw.get("personality_mode")),
+                features=_normalize_features(raw.get("features")),
+            )
+            if self.secrets.keyring_active:
+                # Hydrate secrets from Windows Credential Manager (never stored on disk).
+                if not self.data.gemini_api_key:
+                    self.data.gemini_api_key = self.secrets.get_secret("GEMINI_API_KEY", fallback_env=False)
+                if not self.data.sarvam_api_key:
+                    self.data.sarvam_api_key = self.secrets.get_secret("SARVAM_API_KEY", fallback_env=False)
+                if not self.data.jarvis_auth_token:
+                    self.data.jarvis_auth_token = self.secrets.get_secret("JARVIS_AUTH_TOKEN", fallback_env=False)
+            return self.data
+
+    def save(self) -> Path:
+        """Atomically persist current settings to ``settings.json``."""
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            payload = asdict(self.data)
+            if self.secrets.keyring_active:
+                # Persist raw API keys strictly in Windows Credential Manager, never in settings.json.
+                self.secrets.set_secret("GEMINI_API_KEY", self.data.gemini_api_key)
+                self.secrets.set_secret("SARVAM_API_KEY", self.data.sarvam_api_key)
+                self.secrets.set_secret("JARVIS_AUTH_TOKEN", self.data.jarvis_auth_token)
+                payload["gemini_api_key"] = ""
+                payload["sarvam_api_key"] = ""
+                payload["jarvis_auth_token"] = ""
+            tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            tmp_path.replace(self.path)
+            return self.path
+
+    def ensure_auth_token(self, fallback_token: str = "") -> str:
+        """Return an active ``JARVIS_AUTH_TOKEN``, generating and saving one if empty."""
+        if (fallback_token or "").strip():
+            return fallback_token.strip()
+        with self._lock:
+            if self.data.jarvis_auth_token:
+                return self.data.jarvis_auth_token
+            token = secrets.token_urlsafe(24)
+            self.data.jarvis_auth_token = token
+        self.save()
+        return token
+
+    def update(self, patch: dict[str, Any]) -> AppSettingsData:
+        """Apply partial UI updates safely, preserving masked secrets unless replaced/cleared."""
+        with self._lock:
+            if "setup_completed" in patch:
+                self.data.setup_completed = bool(patch["setup_completed"])
+
+            if "ai_brain_mode" in patch:
+                mode = str(patch["ai_brain_mode"] or "cloud").strip().lower()
+                if mode not in VALID_AI_MODES:
+                    raise ValueError(f"Invalid ai_brain_mode '{mode}'. Expected 'cloud' or 'ollama'.")
+                self.data.ai_brain_mode = mode
+
+            if patch.get("clear_gemini_api_key"):
+                self.data.gemini_api_key = ""
+            elif "gemini_api_key" in patch:
+                val = str(patch["gemini_api_key"] or "").strip()
+                if val and "•" not in val:
+                    self.data.gemini_api_key = val
+
+            if patch.get("clear_sarvam_api_key"):
+                self.data.sarvam_api_key = ""
+            elif "sarvam_api_key" in patch:
+                val = str(patch["sarvam_api_key"] or "").strip()
+                if val and "•" not in val:
+                    self.data.sarvam_api_key = val
+
+            if patch.get("regenerate_auth_token"):
+                self.data.jarvis_auth_token = secrets.token_urlsafe(24)
+            elif "jarvis_auth_token" in patch:
+                val = str(patch["jarvis_auth_token"] or "").strip()
+                if val and "•" not in val:
+                    self.data.jarvis_auth_token = val
+
+            if "gemini_model" in patch:
+                model = str(patch["gemini_model"] or "").strip()
+                if model:
+                    self.data.gemini_model = model
+
+            if "ollama_base_url" in patch:
+                url = str(patch["ollama_base_url"] or "").strip()
+                if url:
+                    self.data.ollama_base_url = url
+
+            if "ollama_model" in patch:
+                om = str(patch["ollama_model"] or "").strip()
+                if om:
+                    self.data.ollama_model = om
+
+            if "preferred_languages" in patch:
+                self.data.preferred_languages = _normalize_languages(patch["preferred_languages"])
+
+            if "personality_mode" in patch:
+                self.data.personality_mode = _normalize_personality(patch["personality_mode"])
+
+            if "features" in patch and isinstance(patch["features"], dict):
+                merged = dict(self.data.features)
+                for key in DEFAULT_FEATURE_TOGGLES:
+                    if key in patch["features"]:
+                        merged[key] = bool(patch["features"][key])
+                self.data.features = merged
+
+        self.save()
+        return self.data
+
+    def apply_to_runtime_settings(self, cfg: Any, *, prefer_env: bool = True) -> None:
+        """Apply persisted ``settings.json`` values onto a live ``brain.config.Settings`` object.
+
+        In dev mode (``prefer_env=True``), non-empty env/`.env` secrets are kept
+        if ``settings.json`` does not have a value saved yet.
+        """
+        data = self.data
+        if data.gemini_api_key and (not prefer_env or not cfg.gemini_api_key):
+            cfg.gemini_api_key = data.gemini_api_key
+        if data.sarvam_api_key and (not prefer_env or not cfg.sarvam_api_key):
+            cfg.sarvam_api_key = data.sarvam_api_key
+        if data.jarvis_auth_token and (not prefer_env or not cfg.jarvis_auth_token):
+            cfg.jarvis_auth_token = data.jarvis_auth_token
+        if data.ollama_base_url:
+            cfg.ollama_base_url = data.ollama_base_url
+        if data.ollama_model:
+            cfg.ollama_model = data.ollama_model
+        if data.gemini_model:
+            cfg.gemini_model = data.gemini_model
+
+    def to_public_dict(self, *, runtime_cfg: Any | None = None) -> dict[str, Any]:
+        """Return a safe, dashboard-ready view of settings with masked secrets."""
+        eff_gemini = self.data.gemini_api_key or (getattr(runtime_cfg, "gemini_api_key", "") if runtime_cfg else "")
+        eff_sarvam = self.data.sarvam_api_key or (getattr(runtime_cfg, "sarvam_api_key", "") if runtime_cfg else "")
+        eff_token = self.data.jarvis_auth_token or (getattr(runtime_cfg, "jarvis_auth_token", "") if runtime_cfg else "")
+        return {
+            "settings_path": str(self.path),
+            "setup_completed": self.data.setup_completed,
+            "ai_brain_mode": self.data.ai_brain_mode,
+            "gemini_model": self.data.gemini_model or DEFAULT_GEMINI_MODEL,
+            "ollama_base_url": self.data.ollama_base_url,
+            "ollama_model": self.data.ollama_model,
+            "gemini_api_key_set": bool(eff_gemini),
+            "gemini_api_key_masked": mask_secret(eff_gemini),
+            "sarvam_api_key_set": bool(eff_sarvam),
+            "sarvam_api_key_masked": mask_secret(eff_sarvam),
+            "jarvis_auth_token_set": bool(eff_token),
+            "jarvis_auth_token_masked": mask_secret(eff_token),
+            "preferred_languages": list(self.data.preferred_languages),
+            "personality_mode": self.data.personality_mode,
+            "features": dict(self.data.features),
+            "zero_env_ready": True,
+        }
+
+
+def build_android_pairing_payload(
+    *,
+    server_url: str,
+    auth_token: str,
+    device_label: str = "JARVIS PC Brain",
+) -> dict[str, Any]:
+    """Build JSON pairing payload + scannable QR data URI for Android app setup."""
+    clean_url = (server_url or "").strip().rstrip("/")
+    clean_token = (auth_token or "").strip()
+    payload_obj = {
+        "type": "jarvis_pair",
+        "v": 1,
+        "url": clean_url,
+        "token": clean_token,
+        "name": device_label,
+    }
+    payload_json = json.dumps(payload_obj, separators=(",", ":"), ensure_ascii=True)
+    qr = build_qr_data_uri(payload_json)
+    return {
+        "server_url": clean_url,
+        "auth_token": clean_token,
+        "payload": payload_json,
+        "payload_object": payload_obj,
+        "qr": qr,
+    }
+
+
+def build_local_android_pairing(
+    *,
+    port: int,
+    auth_token: str,
+    ip_override: str | None = None,
+    device_label: str = "JARVIS PC Brain",
+) -> dict[str, Any]:
+    """Auto-detect local LAN/hotspot IP and return full Android QR pairing info."""
+    ip = (ip_override or "").strip() or detect_local_ip()
+    server_url = f"http://{ip}:{int(port)}"
+    return build_android_pairing_payload(
+        server_url=server_url,
+        auth_token=auth_token,
+        device_label=device_label,
+    )

@@ -177,10 +177,38 @@ def register_quick_bar_hotkey(
     http_base_url: str = "http://127.0.0.1:8000",
 ) -> bool:
     """Register global Alt+J hotkey via 'keyboard' (optional dependency)."""
+    import threading
+
     try:
         import keyboard
     except ImportError:
         logger.info("Install 'keyboard' and 'pyperclip' to enable the global %s Quick Bar.", hotkey)
         return False
-    keyboard.add_hotkey(hotkey, lambda: open_quick_bar_popup(http_base_url=http_base_url))
+
+    def _launch_popup() -> None:
+        threading.Thread(
+            target=open_quick_bar_popup,
+            kwargs={"http_base_url": http_base_url},
+            name="jarvis-quick-bar-popup",
+            daemon=True,
+        ).start()
+
+    try:
+        keyboard.add_hotkey(hotkey, _launch_popup)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not register global hotkey '%s': %s", hotkey, exc)
+        return False
     return True
+
+
+def unregister_quick_bar_hotkey(hotkey: str = DEFAULT_QUICK_BAR_HOTKEY) -> bool:
+    """Unregister the global Alt+J hotkey cleanly on app shutdown."""
+    try:
+        import keyboard
+    except ImportError:
+        return False
+    try:
+        keyboard.remove_hotkey(hotkey)
+        return True
+    except Exception:  # noqa: BLE001
+        return False

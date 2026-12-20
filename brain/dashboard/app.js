@@ -77,8 +77,61 @@
   const teamMemoryForm = document.getElementById("teamMemoryForm");
   const tabOverview = document.getElementById("tabOverview");
   const tabHealthSpeed = document.getElementById("tabHealthSpeed");
+  const tabSettings = document.getElementById("tabSettings");
   const overviewView = document.getElementById("overviewView");
   const healthSpeedView = document.getElementById("healthSpeedView");
+  const settingsView = document.getElementById("settingsView");
+  // Settings & First-Run Wizard elements
+  const settingsSavedBadge = document.getElementById("settingsSavedBadge");
+  const settingsStatusBanner = document.getElementById("settingsStatusBanner");
+  const settingsBrainTag = document.getElementById("settingsBrainTag");
+  const brainCloudBtn = document.getElementById("brainCloudBtn");
+  const brainOllamaBtn = document.getElementById("brainOllamaBtn");
+  const geminiKeyInput = document.getElementById("geminiKeyInput");
+  const sarvamKeyInput = document.getElementById("sarvamKeyInput");
+  const geminiKeyStatus = document.getElementById("geminiKeyStatus");
+  const sarvamKeyStatus = document.getElementById("sarvamKeyStatus");
+  const toggleGeminiKeyBtn = document.getElementById("toggleGeminiKeyBtn");
+  const toggleSarvamKeyBtn = document.getElementById("toggleSarvamKeyBtn");
+  const clearGeminiKeyBtn = document.getElementById("clearGeminiKeyBtn");
+  const clearSarvamKeyBtn = document.getElementById("clearSarvamKeyBtn");
+  const ollamaModelInput = document.getElementById("ollamaModelInput");
+  const ollamaUrlInput = document.getElementById("ollamaUrlInput");
+  const langEnCheck = document.getElementById("langEnCheck");
+  const langMrCheck = document.getElementById("langMrCheck");
+  const langHiCheck = document.getElementById("langHiCheck");
+  const settingsPersonalitySelect = document.getElementById("settingsPersonalitySelect");
+  const launchAtStartupToggle = document.getElementById("launchAtStartupToggle");
+  const checkUpdatesBtn = document.getElementById("checkUpdatesBtn");
+  const updateStatusText = document.getElementById("updateStatusText");
+  const brainNoticeBanner = document.getElementById("brainNoticeBanner");
+  const brainNoticeText = document.getElementById("brainNoticeText");
+  const settingsPathsSummary = document.getElementById("settingsPathsSummary");
+  const saveSettingsBtn = document.getElementById("saveSettingsBtn");
+  const openWizardBtn = document.getElementById("openWizardBtn");
+  const pairQrContainer = document.getElementById("pairQrContainer");
+  const pairServerUrl = document.getElementById("pairServerUrl");
+  const pairAuthToken = document.getElementById("pairAuthToken");
+  const pairTokenStatus = document.getElementById("pairTokenStatus");
+  const togglePairTokenBtn = document.getElementById("togglePairTokenBtn");
+  const refreshPairQrBtn = document.getElementById("refreshPairQrBtn");
+  const copyPairPayloadBtn = document.getElementById("copyPairPayloadBtn");
+  const regenPairTokenBtn = document.getElementById("regenPairTokenBtn");
+  const setupWizardModal = document.getElementById("setupWizardModal");
+  const wizardSkipBtn = document.getElementById("wizardSkipBtn");
+  const wizardBackBtn = document.getElementById("wizardBackBtn");
+  const wizardNextBtn = document.getElementById("wizardNextBtn");
+  const wizardFinishBtn = document.getElementById("wizardFinishBtn");
+  const wizCloudBtn = document.getElementById("wizCloudBtn");
+  const wizOllamaBtn = document.getElementById("wizOllamaBtn");
+  const wizGeminiKey = document.getElementById("wizGeminiKey");
+  const wizSarvamKey = document.getElementById("wizSarvamKey");
+  const wizLangEn = document.getElementById("wizLangEn");
+  const wizLangMr = document.getElementById("wizLangMr");
+  const wizLangHi = document.getElementById("wizLangHi");
+  const wizPersonality = document.getElementById("wizPersonality");
+  const wizQrContainer = document.getElementById("wizQrContainer");
+  const wizQrUrl = document.getElementById("wizQrUrl");
   const hsRefreshBtn = document.getElementById("hsRefreshBtn");
   const hsOtelPill = document.getElementById("hsOtelPill");
   const hsAvgTotal = document.getElementById("hsAvgTotal");
@@ -673,18 +726,21 @@
 
   function switchDashboardTab(tab) {
     const showHealth = tab === "health-speed";
-    if (overviewView) overviewView.hidden = showHealth;
+    const showSettings = tab === "settings";
+    const showOverview = !showHealth && !showSettings;
+    if (overviewView) overviewView.hidden = !showOverview;
     if (healthSpeedView) healthSpeedView.hidden = !showHealth;
-    if (tabOverview) {
-      tabOverview.classList.toggle("active", !showHealth);
-      if (!showHealth) tabOverview.setAttribute("aria-current", "page");
-      else tabOverview.removeAttribute("aria-current");
-    }
-    if (tabHealthSpeed) {
-      tabHealthSpeed.classList.toggle("active", showHealth);
-      if (showHealth) tabHealthSpeed.setAttribute("aria-current", "page");
-      else tabHealthSpeed.removeAttribute("aria-current");
-    }
+    if (settingsView) settingsView.hidden = !showSettings;
+    [
+      [tabOverview, showOverview],
+      [tabHealthSpeed, showHealth],
+      [tabSettings, showSettings],
+    ].forEach(([btn, active]) => {
+      if (!btn) return;
+      btn.classList.toggle("active", active);
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
+    });
   }
 
   function renderFlightRecorder(summary) {
@@ -783,6 +839,16 @@
     }
   }
 
+  function renderBrainNotice(noticeObj) {
+    if (!brainNoticeBanner || !brainNoticeText) return;
+    if (noticeObj && noticeObj.active && noticeObj.notice) {
+      brainNoticeText.textContent = String(noticeObj.notice);
+      brainNoticeBanner.hidden = false;
+    } else {
+      brainNoticeBanner.hidden = true;
+    }
+  }
+
   async function loadSnapshot() {
     try {
       const resp = await fetch("/api/dashboard/state");
@@ -809,6 +875,8 @@
       if (data.swarm) renderSwarm(data.swarm);
       if (data.flight_recorder) renderFlightRecorder(data.flight_recorder);
       if (data.robot) renderRobot(data.robot);
+      if (data.app_settings) renderAppSettings(data.app_settings);
+      if ("brain_status_notice" in data) renderBrainNotice(data.brain_status_notice);
       if (personaSelect && data.persona) personaSelect.value = data.persona;
       if (voicePresetSelect && data.voice_preset) voicePresetSelect.value = data.voice_preset;
     } catch (err) {
@@ -857,7 +925,39 @@
           renderSwarm(msg.payload);
         } else if (msg.type === "time_travel_update") {
           if (msg.payload && msg.payload.thread_id) loadTimeTravelTimeline(msg.payload.thread_id);
-        
+        } else if (msg.type === "overnight_update") {
+          loadSnapshot();
+        } else if (msg.type === "settings_updated" && msg.payload) {
+          renderAppSettings(msg.payload);
+        } else if (msg.type === "study_progress" && msg.payload) {
+          renderStudyProgress(msg.payload);
+        } else if (msg.type === "presence_update" && msg.payload) {
+          renderPresence(msg.payload);
+        } else if (msg.type === "silent_notification" && msg.payload) {
+          showSilentNotification(msg.payload);
+        } else if (msg.type === "presence_greeting" && msg.payload) {
+          showSilentNotification({ title: "Desk Arrival", message: msg.payload.greeting_text || "Welcome back." });
+        } else if (msg.type === "focus_update" && msg.payload) {
+          renderFocus(msg.payload);
+        } else if (msg.type === "focus_fatigue_nudge" && msg.payload) {
+          showFocusNudge(msg.payload);
+        } else if (msg.type === "flight_recorder" && msg.payload) {
+          renderFlightRecorder(msg.payload);
+        } else if (msg.type === "robot_state" && msg.payload) {
+          renderRobot(msg.payload);
+        } else if (msg.type === "robot_estop") {
+          loadSnapshot();
+        }
+      } catch (err) {
+        console.error("WS message error:", err);
+      }
+    };
+    ws.onclose = () => {
+      wsStatus.textContent = "Reconnecting to live feed...";
+      setTimeout(connectWebSocket, 2500);
+    };
+  }
+
   // ---------------- Milestone 39: Time-Travel Timeline Branch ----------------
   const timeTravelCount = document.getElementById("timeTravelCount");
   const timeTravelThreadSelect = document.getElementById("timeTravelThreadSelect");
@@ -1056,68 +1156,6 @@
         await loadTimeTravelTimeline(activeTTThreadId);
       }
     });
-  }
-
-  loadSnapshot();
-        } else if (msg.type === "overnight_update") {
-          if (tabOverview) {
-    tabOverview.addEventListener("click", () => switchDashboardTab("overview"));
-  }
-
-  if (tabHealthSpeed) {
-    tabHealthSpeed.addEventListener("click", () => {
-      switchDashboardTab("health-speed");
-      loadFlightRecorder();
-    });
-  }
-
-  if (hsRefreshBtn) {
-    hsRefreshBtn.addEventListener("click", () => loadFlightRecorder());
-  }
-
-  loadSnapshot();
-        } else if (msg.type === "study_progress" && msg.payload) {
-          renderStudyProgress(msg.payload);
-        } else if (msg.type === "presence_update" && msg.payload) {
-          renderPresence(msg.payload);
-        } else if (msg.type === "silent_notification" && msg.payload) {
-          showSilentNotification(msg.payload);
-        } else if (msg.type === "presence_greeting" && msg.payload) {
-          showSilentNotification({ title: "Desk Arrival", message: msg.payload.greeting_text || "Welcome back." });
-        } else if (msg.type === "focus_update" && msg.payload) {
-          renderFocus(msg.payload);
-        } else if (msg.type === "focus_fatigue_nudge" && msg.payload) {
-          showFocusNudge(msg.payload);
-        } else if (msg.type === "flight_recorder" && msg.payload) {
-          renderFlightRecorder(msg.payload);
-        } else if (msg.type === "robot_state" && msg.payload) {
-          renderRobot(msg.payload);
-        } else if (msg.type === "robot_estop") {
-          if (tabOverview) {
-    tabOverview.addEventListener("click", () => switchDashboardTab("overview"));
-  }
-
-  if (tabHealthSpeed) {
-    tabHealthSpeed.addEventListener("click", () => {
-      switchDashboardTab("health-speed");
-      loadFlightRecorder();
-    });
-  }
-
-  if (hsRefreshBtn) {
-    hsRefreshBtn.addEventListener("click", () => loadFlightRecorder());
-  }
-
-  loadSnapshot();
-        }
-      } catch (err) {
-        console.error("WS message error:", err);
-      }
-    };
-    ws.onclose = () => {
-      wsStatus.textContent = "Reconnecting to live feed...";
-      setTimeout(connectWebSocket, 2500);
-    };
   }
 
   commandForm.addEventListener("submit", async (e) => {
@@ -1524,6 +1562,348 @@
     if (approvals.length > 0) renderApprovals();
   }, 1000);
 
+  // ---------------- Settings Tab, Android QR Pairing & First-Run Wizard ----------------
+  let currentAiMode = "cloud";
+  let wizardAiMode = "cloud";
+  let wizardStep = 1;
+  let wizardAutoShown = false;
+  let latestPairingPayload = "";
+
+  function showSettingsBanner(message, kind) {
+    if (!settingsStatusBanner) return;
+    settingsStatusBanner.hidden = !message;
+    settingsStatusBanner.textContent = message || "";
+    settingsStatusBanner.className = "settings-status-banner" + (kind ? ` ${kind}` : "");
+  }
+
+  function setAiModeUi(mode) {
+    currentAiMode = mode === "ollama" ? "ollama" : "cloud";
+    if (brainCloudBtn) brainCloudBtn.classList.toggle("active", currentAiMode === "cloud");
+    if (brainOllamaBtn) brainOllamaBtn.classList.toggle("active", currentAiMode === "ollama");
+    if (settingsBrainTag) {
+      settingsBrainTag.textContent = currentAiMode === "ollama" ? "Offline Ollama" : "Cloud Gemini";
+    }
+  }
+
+  function setWizardModeUi(mode) {
+    wizardAiMode = mode === "ollama" ? "ollama" : "cloud";
+    if (wizCloudBtn) wizCloudBtn.classList.toggle("active", wizardAiMode === "cloud");
+    if (wizOllamaBtn) wizOllamaBtn.classList.toggle("active", wizardAiMode === "ollama");
+  }
+
+  function renderAppSettings(s) {
+    if (!s) return;
+    setAiModeUi(s.ai_brain_mode || "cloud");
+    setWizardModeUi(s.ai_brain_mode || "cloud");
+
+    if (geminiKeyStatus) {
+      geminiKeyStatus.textContent = s.gemini_api_key_set ? `Saved (${s.gemini_api_key_masked})` : "Not set";
+      geminiKeyStatus.classList.toggle("set", Boolean(s.gemini_api_key_set));
+    }
+    if (sarvamKeyStatus) {
+      sarvamKeyStatus.textContent = s.sarvam_api_key_set ? `Saved (${s.sarvam_api_key_masked})` : "Not set";
+      sarvamKeyStatus.classList.toggle("set", Boolean(s.sarvam_api_key_set));
+    }
+    if (geminiKeyInput) geminiKeyInput.value = "";
+    if (sarvamKeyInput) sarvamKeyInput.value = "";
+
+    if (ollamaModelInput && s.ollama_model) ollamaModelInput.value = s.ollama_model;
+    if (ollamaUrlInput && s.ollama_base_url) ollamaUrlInput.value = s.ollama_base_url;
+
+    const langs = new Set(s.preferred_languages || ["en", "mr", "hi"]);
+    if (langEnCheck) langEnCheck.checked = langs.has("en");
+    if (langMrCheck) langMrCheck.checked = langs.has("mr");
+    if (langHiCheck) langHiCheck.checked = langs.has("hi");
+    if (wizLangEn) wizLangEn.checked = langs.has("en");
+    if (wizLangMr) wizLangMr.checked = langs.has("mr");
+    if (wizLangHi) wizLangHi.checked = langs.has("hi");
+
+    if (settingsPersonalitySelect && s.personality_mode) {
+      settingsPersonalitySelect.value = s.personality_mode;
+    }
+    if (wizPersonality && s.personality_mode) {
+      wizPersonality.value = s.personality_mode;
+    }
+
+    const features = s.features || {};
+    document.querySelectorAll("input.ui-switch[data-feature]").forEach((cb) => {
+      const key = cb.getAttribute("data-feature");
+      if (key in features) cb.checked = Boolean(features[key]);
+    });
+
+    if (launchAtStartupToggle) {
+      launchAtStartupToggle.checked = Boolean(s.launch_at_startup);
+      if (s.autostart_supported === false) {
+        launchAtStartupToggle.disabled = true;
+        launchAtStartupToggle.title = "Available on Windows only";
+      } else {
+        launchAtStartupToggle.disabled = false;
+        launchAtStartupToggle.title = "";
+      }
+    }
+
+    if (settingsPathsSummary && s.paths) {
+      const p = s.paths;
+      const modeTag = p.packaged ? "Packaged (%LOCALAPPDATA%)" : "Dev Mode";
+      settingsPathsSummary.innerHTML =
+        `<strong>${escapeHtml(modeTag)}</strong><br>` +
+        `Data: <code>${escapeHtml(p.app_data_dir || "")}</code><br>` +
+        `Settings: <code>${escapeHtml(p.settings_path || "")}</code><br>` +
+        `DB: <code>${escapeHtml(p.db_path || "")}</code> • ProjectFiles: <code>${escapeHtml(p.project_files_dir || "")}</code>`;
+    }
+
+    if (!s.setup_completed && !wizardAutoShown && setupWizardModal) {
+      wizardAutoShown = true;
+      openSetupWizard();
+    }
+  }
+
+  async function loadAppSettings() {
+    try {
+      const resp = await fetch("/api/dashboard/settings");
+      if (resp.ok) renderAppSettings(await resp.json());
+    } catch (err) {
+      console.error("Failed to load settings:", err);
+    }
+  }
+
+  async function loadPairingQr(ensureToken) {
+    try {
+      const qs = ensureToken ? "?ensure_token=true" : "";
+      const resp = await fetch(`/api/dashboard/pairing-qr${qs}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      latestPairingPayload = data.payload || "";
+      if (pairServerUrl) pairServerUrl.value = data.server_url || "";
+      if (pairAuthToken) pairAuthToken.value = data.auth_token || "";
+      if (pairTokenStatus) {
+        pairTokenStatus.textContent = data.auth_configured ? "Ready to Scan" : "No Token Yet";
+      }
+      const qrHtml = data.qr && data.qr.data_uri
+        ? `<img src="${data.qr.data_uri}" alt="Pair Android Phone QR Code" />`
+        : `<span class="muted">QR unavailable</span>`;
+      if (pairQrContainer) pairQrContainer.innerHTML = qrHtml;
+      if (wizQrContainer) wizQrContainer.innerHTML = qrHtml;
+      if (wizQrUrl) wizQrUrl.textContent = data.server_url || "";
+    } catch (err) {
+      console.error("Failed to load pairing QR:", err);
+    }
+  }
+
+  function collectSettingsFromForm() {
+    const langs = [];
+    if (langEnCheck && langEnCheck.checked) langs.push("en");
+    if (langMrCheck && langMrCheck.checked) langs.push("mr");
+    if (langHiCheck && langHiCheck.checked) langs.push("hi");
+    const features = {};
+    document.querySelectorAll("input.ui-switch[data-feature]").forEach((cb) => {
+      const key = cb.getAttribute("data-feature");
+      features[key] = Boolean(cb.checked);
+    });
+    const payload = {
+      setup_completed: true,
+      ai_brain_mode: currentAiMode,
+      ollama_model: ollamaModelInput ? ollamaModelInput.value.trim() : "",
+      ollama_base_url: ollamaUrlInput ? ollamaUrlInput.value.trim() : "",
+      preferred_languages: langs.length ? langs : ["en"],
+      personality_mode: settingsPersonalitySelect ? settingsPersonalitySelect.value : "default",
+      features,
+    };
+    if (launchAtStartupToggle && !launchAtStartupToggle.disabled) {
+      payload.launch_at_startup = Boolean(launchAtStartupToggle.checked);
+    }
+    const gk = geminiKeyInput ? geminiKeyInput.value.trim() : "";
+    const sk = sarvamKeyInput ? sarvamKeyInput.value.trim() : "";
+    if (gk) payload.gemini_api_key = gk;
+    if (sk) payload.sarvam_api_key = sk;
+    return payload;
+  }
+
+  async function saveSettingsPatch(patch, feedbackText) {
+    try {
+      const resp = await fetch("/api/dashboard/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      if (!resp.ok) {
+        const errText = await resp.text();
+        showSettingsBanner(`Could not save settings: ${errText}`, "error");
+        return false;
+      }
+      const updated = await resp.json();
+      renderAppSettings(updated);
+      if (settingsSavedBadge) settingsSavedBadge.textContent = "Saved";
+      showSettingsBanner(feedbackText || "Settings saved locally to settings.json.", "success");
+      await loadPairingQr(false);
+      return true;
+    } catch (err) {
+      showSettingsBanner(`Save error: ${err}`, "error");
+      return false;
+    }
+  }
+
+  function wireSecretToggle(btn, input) {
+    if (!btn || !input) return;
+    btn.addEventListener("click", () => {
+      const reveal = input.type === "password";
+      input.type = reveal ? "text" : "password";
+      btn.textContent = reveal ? "Hide" : "Show";
+    });
+  }
+
+  wireSecretToggle(toggleGeminiKeyBtn, geminiKeyInput);
+  wireSecretToggle(toggleSarvamKeyBtn, sarvamKeyInput);
+  wireSecretToggle(togglePairTokenBtn, pairAuthToken);
+
+  if (brainCloudBtn) brainCloudBtn.addEventListener("click", () => setAiModeUi("cloud"));
+  if (brainOllamaBtn) brainOllamaBtn.addEventListener("click", () => setAiModeUi("ollama"));
+  if (wizCloudBtn) wizCloudBtn.addEventListener("click", () => setWizardModeUi("cloud"));
+  if (wizOllamaBtn) wizOllamaBtn.addEventListener("click", () => setWizardModeUi("ollama"));
+
+  if (clearGeminiKeyBtn) {
+    clearGeminiKeyBtn.addEventListener("click", () => saveSettingsPatch({ clear_gemini_api_key: true }, "GEMINI_API_KEY cleared."));
+  }
+  if (clearSarvamKeyBtn) {
+    clearSarvamKeyBtn.addEventListener("click", () => saveSettingsPatch({ clear_sarvam_api_key: true }, "SARVAM_API_KEY cleared."));
+  }
+  if (checkUpdatesBtn) {
+    checkUpdatesBtn.addEventListener("click", async () => {
+      if (updateStatusText) updateStatusText.textContent = "Checking for updates…";
+      try {
+        const resp = await fetch("/api/dashboard/updates/check");
+        const data = await resp.json();
+        if (updateStatusText) {
+          updateStatusText.textContent = data.message || (data.update_available ? `Update available: v${data.latest_version}` : "Up to date");
+        }
+        if (data.update_available) {
+          showSettingsBanner(`${data.message} ${data.release_url || ""}`.trim(), "success");
+        }
+      } catch (err) {
+        if (updateStatusText) updateStatusText.textContent = `Update check failed: ${err}`;
+      }
+    });
+  }
+  if (saveSettingsBtn) {
+    saveSettingsBtn.addEventListener("click", () => saveSettingsPatch(collectSettingsFromForm(), "Settings saved locally and applied live."));
+  }
+  if (launchAtStartupToggle) {
+    launchAtStartupToggle.addEventListener("change", async () => {
+      const desired = Boolean(launchAtStartupToggle.checked);
+      try {
+        const resp = await fetch("/api/dashboard/autostart", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: desired }),
+        });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) {
+          launchAtStartupToggle.checked = Boolean(data.enabled);
+          showSettingsBanner(`Could not update Windows startup entry: ${data.error || resp.statusText}`, "error");
+          return;
+        }
+        launchAtStartupToggle.checked = Boolean(data.enabled);
+        showSettingsBanner(
+          data.enabled
+            ? "Jarvis will now launch automatically when Windows starts."
+            : "Removed Jarvis from Windows startup.",
+          "success"
+        );
+      } catch (err) {
+        launchAtStartupToggle.checked = !desired;
+        showSettingsBanner(`Startup toggle error: ${err}`, "error");
+      }
+    });
+  }
+  if (refreshPairQrBtn) {
+    refreshPairQrBtn.addEventListener("click", () => loadPairingQr(true));
+  }
+  if (regenPairTokenBtn) {
+    regenPairTokenBtn.addEventListener("click", async () => {
+      await saveSettingsPatch({ regenerate_auth_token: true }, "Generated a new Android pairing token.");
+      await loadPairingQr(true);
+    });
+  }
+  if (copyPairPayloadBtn) {
+    copyPairPayloadBtn.addEventListener("click", async () => {
+      if (!latestPairingPayload) await loadPairingQr(true);
+      try {
+        await navigator.clipboard.writeText(latestPairingPayload);
+        showSettingsBanner("Pairing JSON copied to clipboard.", "success");
+      } catch (_err) {
+        showSettingsBanner("Select and copy the URL & token manually.", "");
+      }
+    });
+  }
+
+  function renderWizardStep() {
+    document.querySelectorAll(".wizard-pane").forEach((pane) => {
+      pane.hidden = Number(pane.getAttribute("data-wiz-pane")) !== wizardStep;
+    });
+    document.querySelectorAll(".wiz-dot").forEach((dot) => {
+      dot.classList.toggle("active", Number(dot.getAttribute("data-wiz-dot")) === wizardStep);
+    });
+    if (wizardBackBtn) wizardBackBtn.hidden = wizardStep <= 1;
+    if (wizardNextBtn) wizardNextBtn.hidden = wizardStep >= 3;
+    if (wizardFinishBtn) wizardFinishBtn.hidden = wizardStep < 3;
+    if (wizardStep === 3) loadPairingQr(true);
+  }
+
+  function openSetupWizard() {
+    wizardStep = 1;
+    if (setupWizardModal) setupWizardModal.hidden = false;
+    renderWizardStep();
+  }
+
+  function closeSetupWizard() {
+    if (setupWizardModal) setupWizardModal.hidden = true;
+  }
+
+  if (openWizardBtn) openWizardBtn.addEventListener("click", openSetupWizard);
+  if (wizardSkipBtn) {
+    wizardSkipBtn.addEventListener("click", async () => {
+      closeSetupWizard();
+      await saveSettingsPatch({ setup_completed: true }, "Setup wizard skipped. You can edit anytime in Settings.");
+    });
+  }
+  if (wizardBackBtn) {
+    wizardBackBtn.addEventListener("click", () => {
+      if (wizardStep > 1) {
+        wizardStep -= 1;
+        renderWizardStep();
+      }
+    });
+  }
+  if (wizardNextBtn) {
+    wizardNextBtn.addEventListener("click", () => {
+      if (wizardStep < 3) {
+        wizardStep += 1;
+        renderWizardStep();
+      }
+    });
+  }
+  if (wizardFinishBtn) {
+    wizardFinishBtn.addEventListener("click", async () => {
+      const langs = [];
+      if (wizLangEn && wizLangEn.checked) langs.push("en");
+      if (wizLangMr && wizLangMr.checked) langs.push("mr");
+      if (wizLangHi && wizLangHi.checked) langs.push("hi");
+      const patch = {
+        setup_completed: true,
+        ai_brain_mode: wizardAiMode,
+        preferred_languages: langs.length ? langs : ["en"],
+        personality_mode: wizPersonality ? wizPersonality.value : "default",
+      };
+      const gk = wizGeminiKey ? wizGeminiKey.value.trim() : "";
+      const sk = wizSarvamKey ? wizSarvamKey.value.trim() : "";
+      if (gk) patch.gemini_api_key = gk;
+      if (sk) patch.sarvam_api_key = sk;
+      await saveSettingsPatch(patch, "Setup complete! JARVIS is ready.");
+      closeSetupWizard();
+      switchDashboardTab("settings");
+    });
+  }
+
   if (tabOverview) {
     tabOverview.addEventListener("click", () => switchDashboardTab("overview"));
   }
@@ -1535,10 +1915,19 @@
     });
   }
 
+  if (tabSettings) {
+    tabSettings.addEventListener("click", () => {
+      switchDashboardTab("settings");
+      loadAppSettings();
+      loadPairingQr(true);
+    });
+  }
+
   if (hsRefreshBtn) {
     hsRefreshBtn.addEventListener("click", () => loadFlightRecorder());
   }
 
   loadSnapshot();
+  loadPairingQr(false);
   connectWebSocket();
 })();

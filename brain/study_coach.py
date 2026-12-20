@@ -14,7 +14,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from fsrs import Card, Rating, Scheduler
+try:
+    from fsrs import Card, Rating, Scheduler
+
+    _FSRS_AVAILABLE = True
+except ImportError:  # pragma: no cover - optional heavy dependency
+    Card = None  # type: ignore[assignment,misc]
+    Rating = None  # type: ignore[assignment,misc]
+    Scheduler = None  # type: ignore[assignment,misc]
+    _FSRS_AVAILABLE = False
 
 from brain.knowledge_base import ProjectKnowledgeBase
 from brain.language import sanitize_spoken_reply
@@ -24,24 +32,32 @@ logger = logging.getLogger(__name__)
 
 VALID_STUDY_LANGUAGES: frozenset[str] = frozenset({"en", "mr", "hi"})
 
-_RATING_LABELS: dict[Rating, str] = {
-    Rating.Again: "Again",
-    Rating.Hard: "Hard",
-    Rating.Good: "Good",
-    Rating.Easy: "Easy",
-}
+_RATING_LABELS: dict[Any, str] = (
+    {
+        Rating.Again: "Again",
+        Rating.Hard: "Hard",
+        Rating.Good: "Good",
+        Rating.Easy: "Easy",
+    }
+    if _FSRS_AVAILABLE
+    else {}
+)
 
-_RATING_LOOKUP: dict[str, Rating] = {
-    "again": Rating.Again,
-    "1": Rating.Again,
-    "wrong": Rating.Again,
-    "hard": Rating.Hard,
-    "2": Rating.Hard,
-    "good": Rating.Good,
-    "3": Rating.Good,
-    "easy": Rating.Easy,
-    "4": Rating.Easy,
-}
+_RATING_LOOKUP: dict[str, Any] = (
+    {
+        "again": Rating.Again,
+        "1": Rating.Again,
+        "wrong": Rating.Again,
+        "hard": Rating.Hard,
+        "2": Rating.Hard,
+        "good": Rating.Good,
+        "3": Rating.Good,
+        "easy": Rating.Easy,
+        "4": Rating.Easy,
+    }
+    if _FSRS_AVAILABLE
+    else {}
+)
 
 _STOP_WORDS: frozenset[str] = frozenset(
     {
@@ -294,7 +310,7 @@ class StudyCoach:
         if str(self.db_path) != ":memory:" and self.db_path.parent and str(self.db_path.parent) not in {".", ""}:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.knowledge_base = knowledge_base
-        self.scheduler = scheduler or Scheduler()
+        self.scheduler = scheduler if scheduler is not None else (Scheduler() if _FSRS_AVAILABLE else None)
         self._llm_fn = llm_fn
         self._genai_client = genai_client
         self._gemini_model = gemini_model

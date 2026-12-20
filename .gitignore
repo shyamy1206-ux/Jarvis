@@ -1,30 +1,53 @@
+# --- Secrets, Keys & Credentials ---
 .env
 .env.*
 !.env.example
-__pycache__/
-*.py[cod]
+!.env.nokey.example
+settings.json
+**/keystore.properties
+!**/keystore.properties.example
+*.jks
+*.keystore
+*.pem
+*.key
+**/config.h
+!**/config.h.example
+
+# --- Private Data, Databases & Logs ---
 *.db
 *.db-shm
 *.db-wal
+*.sqlite
+*.sqlite3
+logs/
+backups/
 data/
-.pytest_cache/
-.venv/
-venv/
+ProjectFiles/
+
+# --- Audio / Runtime Media ---
 *.wav
 *.mp3
+
+# --- Python & Test Caches ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# --- Heavy Builds, Installers & Archives ---
+build/
+dist/
+release/
+*.exe
+*.apk
+*.zip
+
+# --- Android / PlatformIO Local & Build Artifacts ---
 android_agent/.gradle/
 android_agent/build/
 android_agent/app/build/
 android_agent/local.properties
 android_agent/.idea/
-*.keystore
-*.jks
-
-.env
-.venv/
-__pycache__/
-.pytest_cache/
-logs/
-backups/
-*.db
-*.sqlite
+android_agent/.kotlin/
+**/.pio/

@@ -20,8 +20,10 @@ pyttsx3>=2.90; sys_platform == "win32"
 pypdf>=5.0.0
 python-docx>=1.1.2
 
-# --- Windows System Tray App (Milestone 11) ---
+# --- Windows System Tray & Native Desktop App (Milestone 11+) ---
 pystray>=0.19.5; sys_platform == "win32"
+pywebview>=5.3; sys_platform == "win32"
+keyring>=25.0.0; sys_platform == "win32"
 Pillow>=10.4.0
 
 # --- Persistent Scheduler (Milestone 12) ---

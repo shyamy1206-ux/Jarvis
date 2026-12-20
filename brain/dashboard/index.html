@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>JARVIS — Live Dashboard</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/dashboard/static/styles.css" />
 </head>
 <body>
@@ -17,6 +18,7 @@
       <nav class="dashboard-tabs" aria-label="Dashboard views">
         <button type="button" class="dashboard-tab active" id="tabOverview" data-tab="overview" aria-current="page">Overview</button>
         <button type="button" class="dashboard-tab" id="tabHealthSpeed" data-tab="health-speed">Health &amp; Speed</button>
+        <button type="button" class="dashboard-tab" id="tabSettings" data-tab="settings">Settings</button>
         <a class="dashboard-tab" href="/dashboard/hud3d">3D HUD</a>
       </nav>
     </div>
@@ -126,7 +128,221 @@
       </section>
     </section>
 
+    <!-- Settings & First-Run Configuration Tab (Zero .env editing) -->
+    <section id="settingsView" class="settings-view" hidden aria-label="Settings">
+      <div class="card settings-hero-card">
+        <div class="card-header">
+          <div>
+            <h2>Settings &amp; Setup</h2>
+            <p class="muted" style="margin:2px 0 0;">Configure everything with clicks — zero manual <code>.env</code> editing required. Saved locally only.</p>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="scope-tag" id="settingsSavedBadge">Saved Locally</span>
+            <button type="button" class="btn btn-outline" id="openWizardBtn">Setup Wizard</button>
+            <button type="button" class="btn btn-primary" id="saveSettingsBtn">Save Settings</button>
+          </div>
+        </div>
+        <div id="settingsStatusBanner" class="settings-status-banner" hidden role="status"></div>
+      </div>
+
+      <div class="grid settings-grid">
+        <!-- AI Brain & API Keys Card -->
+        <section class="card">
+          <div class="card-header">
+            <h2>AI Brain &amp; API Keys</h2>
+            <span class="scope-tag" id="settingsBrainTag">Cloud</span>
+          </div>
+
+          <div class="settings-field">
+            <label class="settings-label">AI Brain Mode</label>
+            <div class="brain-switch-grid" role="radiogroup" aria-label="AI Brain Mode">
+              <button type="button" class="brain-choice active" id="brainCloudBtn" data-ai-mode="cloud">
+                <strong>Cloud (Gemini 3.5 Flash-lite + Sarvam)</strong>
+                <span>Fastest multilingual voice &amp; tool calling</span>
+              </button>
+              <button type="button" class="brain-choice" id="brainOllamaBtn" data-ai-mode="ollama">
+                <strong>Offline Local (Ollama)</strong>
+                <span>Private zero-key brain on your laptop</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-field">
+            <label class="settings-label" for="geminiKeyInput">
+              GEMINI_API_KEY
+              <span class="key-status-chip" id="geminiKeyStatus">Not set</span>
+            </label>
+            <div class="secret-input-row">
+              <input type="password" id="geminiKeyInput" placeholder="Paste Gemini API key (saved locally)" autocomplete="off" />
+              <button type="button" class="btn btn-outline btn-sm" id="toggleGeminiKeyBtn">Show</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="clearGeminiKeyBtn">Clear</button>
+            </div>
+          </div>
+
+          <div class="settings-field">
+            <label class="settings-label" for="sarvamKeyInput">
+              SARVAM_API_KEY
+              <span class="key-status-chip" id="sarvamKeyStatus">Not set</span>
+            </label>
+            <div class="secret-input-row">
+              <input type="password" id="sarvamKeyInput" placeholder="Paste Sarvam AI key (saved locally)" autocomplete="off" />
+              <button type="button" class="btn btn-outline btn-sm" id="toggleSarvamKeyBtn">Show</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="clearSarvamKeyBtn">Clear</button>
+            </div>
+          </div>
+
+          <div class="settings-inline-fields">
+            <div class="settings-field" style="flex:1;">
+              <label class="settings-label" for="ollamaModelInput">Ollama Model</label>
+              <input type="text" id="ollamaModelInput" placeholder="qwen2.5:7b" />
+            </div>
+            <div class="settings-field" style="flex:1;">
+              <label class="settings-label" for="ollamaUrlInput">Ollama URL</label>
+              <input type="text" id="ollamaUrlInput" placeholder="http://localhost:11434" />
+            </div>
+          </div>
+          <p class="muted" style="margin:6px 0 0;">Keys are masked and written only to your local <code>settings.json</code>. Never uploaded anywhere else.</p>
+        </section>
+
+        <!-- Pair Android Phone QR Card -->
+        <section class="card qr-pairing-card">
+          <div class="card-header">
+            <h2>Pair Android Phone</h2>
+            <span class="scope-tag" id="pairTokenStatus">Token Ready</span>
+          </div>
+          <p class="muted" style="margin-top:0;">Scan with the JARVIS Android app on the same Wi-Fi network to pair instantly with your server URL and auth token.</p>
+          <div class="qr-layout">
+            <div class="qr-frame" id="pairQrContainer" aria-label="Android Pairing QR Code">
+              <span class="muted">Loading QR…</span>
+            </div>
+            <div class="qr-details">
+              <div class="settings-field">
+                <label class="settings-label" for="pairServerUrl">Server URL</label>
+                <input type="text" id="pairServerUrl" readonly />
+              </div>
+              <div class="settings-field">
+                <label class="settings-label" for="pairAuthToken">JARVIS_AUTH_TOKEN</label>
+                <div class="secret-input-row">
+                  <input type="password" id="pairAuthToken" readonly />
+                  <button type="button" class="btn btn-outline btn-sm" id="togglePairTokenBtn">Show</button>
+                </div>
+              </div>
+              <div class="qr-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="refreshPairQrBtn">Refresh QR</button>
+                <button type="button" class="btn btn-outline btn-sm" id="copyPairPayloadBtn">Copy Pairing JSON</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="regenPairTokenBtn">New Token</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="grid settings-grid">
+        <!-- Languages & Personality Card -->
+        <section class="card">
+          <div class="card-header">
+            <h2>Language &amp; Personality</h2>
+          </div>
+          <div class="settings-field">
+            <label class="settings-label">Preferred Languages</label>
+            <div class="lang-chip-group">
+              <label class="lang-chip"><input type="checkbox" id="langEnCheck" value="en" checked /> English</label>
+              <label class="lang-chip"><input type="checkbox" id="langMrCheck" value="mr" checked /> Marathi (मराठी)</label>
+              <label class="lang-chip"><input type="checkbox" id="langHiCheck" value="hi" checked /> Hindi (हिन्दी)</label>
+            </div>
+          </div>
+          <div class="settings-field">
+            <label class="settings-label" for="settingsPersonalitySelect">Personality Mode</label>
+            <select id="settingsPersonalitySelect" class="settings-select">
+              <option value="default">Default — Sharp, friendly &amp; concise</option>
+              <option value="study_buddy">Study Buddy — Patient teacher with examples</option>
+              <option value="demo_mode">Demo Mode — Crisp, presentation-ready</option>
+            </select>
+          </div>
+          <div class="settings-paths-box" id="settingsPathsBox">
+            <div class="settings-label" style="margin-bottom:4px;">Safe Local Storage</div>
+            <div class="muted" id="settingsPathsSummary">Loading app data folder…</div>
+          </div>
+          <div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary" id="checkUpdatesBtn">Check for Updates</button>
+            <span class="muted" id="updateStatusText">Version 1.0.0</span>
+          </div>
+        </section>
+
+        <!-- Feature Toggles Card -->
+        <section class="card">
+          <div class="card-header">
+            <h2>Feature Toggles</h2>
+            <span class="muted">Click to enable/disable</span>
+          </div>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Wake Word</div>
+                <div class="device-sub">Hands-free "Hey Jarvis" listening</div>
+              </div>
+              <input type="checkbox" class="ui-switch" data-feature="wake_word" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Floating Voice Orb</div>
+                <div class="device-sub">Desktop mini-orb HUD indicator</div>
+              </div>
+              <input type="checkbox" class="ui-switch" data-feature="floating_voice_orb" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Alt + J Silent Hotkey</div>
+                <div class="device-sub">Instant silent quick-bar for selected text</div>
+              </div>
+              <input type="checkbox" class="ui-switch" data-feature="silent_hotkey_alt_j" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Project Library Auto-Search</div>
+                <div class="device-sub">Index &amp; search PDFs/notes in ProjectFiles/</div>
+              </div>
+              <input type="checkbox" class="ui-switch" data-feature="project_library_auto_search" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Background Workers</div>
+                <div class="device-sub">Run long summaries &amp; tasks asynchronously</div>
+              </div>
+              <input type="checkbox" class="ui-switch" data-feature="background_workers" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Roommate Wi-Fi Hub</div>
+                <div class="device-sub">Share team board &amp; swarm across LAN laptops</div>
+              </div>
+              <input type="checkbox" class="ui-switch" data-feature="roommate_wifi_hub" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Meeting Scribe</div>
+                <div class="device-sub">Record transcripts &amp; extract action items</div>
+              </div>
+              <input type="checkbox" class="ui-switch" data-feature="meeting_scribe" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Launch Jarvis when Windows starts</div>
+                <div class="device-sub">User-level Windows Startup entry (no Administrator rights needed)</div>
+              </div>
+              <input type="checkbox" class="ui-switch" id="launchAtStartupToggle" />
+            </label>
+          </div>
+        </section>
+      </div>
+    </section>
+
     <div id="overviewView" class="overview-view">
+    <!-- Clean 1-line Cloud-to-Ollama Fallback Notice -->
+    <section class="card" id="brainNoticeBanner" hidden style="padding:10px 14px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;font-size:13px;" aria-live="polite">
+      <span id="brainNoticeText"></span>
+    </section>
+
     <!-- Bright Meeting Recording Banner (Milestone 22) -->
     <section class="meeting-banner" id="meetingBanner" hidden aria-live="assertive">
       <span class="rec-dot"></span>
@@ -453,6 +669,80 @@
   <footer class="footer">
     <span id="wsStatus">Connecting to live feed...</span>
   </footer>
+
+  <!-- First-Run Setup Wizard Modal (clean blue-and-white) -->
+  <div id="setupWizardModal" class="wizard-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="wizardTitle">
+    <div class="wizard-card">
+      <div class="wizard-header">
+        <div>
+          <h2 id="wizardTitle">Welcome to JARVIS</h2>
+          <p class="muted" style="margin:2px 0 0;">Quick setup — no <code>.env</code> editing needed.</p>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="wizardSkipBtn">Skip</button>
+      </div>
+      <div class="wizard-steps-indicator">
+        <span class="wiz-dot active" data-wiz-dot="1">1. Brain</span>
+        <span class="wiz-dot" data-wiz-dot="2">2. Voice &amp; Style</span>
+        <span class="wiz-dot" data-wiz-dot="3">3. Pair Phone</span>
+      </div>
+
+      <div class="wizard-pane" data-wiz-pane="1">
+        <p class="wizard-desc">Choose how JARVIS thinks. You can switch anytime inside the Settings tab.</p>
+        <div class="brain-switch-grid">
+          <button type="button" class="brain-choice active" id="wizCloudBtn" data-wiz-mode="cloud">
+            <strong>Cloud (Gemini 3.5 Flash-lite + Sarvam)</strong>
+            <span>Best accuracy for English, Marathi &amp; Hindi</span>
+          </button>
+          <button type="button" class="brain-choice" id="wizOllamaBtn" data-wiz-mode="ollama">
+            <strong>Offline Local (Ollama)</strong>
+            <span>100% local, zero API keys required</span>
+          </button>
+        </div>
+        <div class="settings-field" style="margin-top:12px;">
+          <label class="settings-label" for="wizGeminiKey">GEMINI_API_KEY (optional for Ollama)</label>
+          <input type="password" id="wizGeminiKey" placeholder="Paste Gemini API key" autocomplete="off" />
+        </div>
+        <div class="settings-field">
+          <label class="settings-label" for="wizSarvamKey">SARVAM_API_KEY (optional Indian voice)</label>
+          <input type="password" id="wizSarvamKey" placeholder="Paste Sarvam AI key" autocomplete="off" />
+        </div>
+      </div>
+
+      <div class="wizard-pane" data-wiz-pane="2" hidden>
+        <p class="wizard-desc">Pick your spoken languages and default personality mode.</p>
+        <div class="lang-chip-group" style="margin-bottom:14px;">
+          <label class="lang-chip"><input type="checkbox" id="wizLangEn" checked /> English</label>
+          <label class="lang-chip"><input type="checkbox" id="wizLangMr" checked /> Marathi</label>
+          <label class="lang-chip"><input type="checkbox" id="wizLangHi" checked /> Hindi</label>
+        </div>
+        <div class="settings-field">
+          <label class="settings-label" for="wizPersonality">Personality Mode</label>
+          <select id="wizPersonality" class="settings-select">
+            <option value="default">Default — Sharp, friendly &amp; concise</option>
+            <option value="study_buddy">Study Buddy — Patient teacher</option>
+            <option value="demo_mode">Demo Mode — Presentation-ready</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="wizard-pane" data-wiz-pane="3" hidden>
+        <p class="wizard-desc">Scan this QR code with the JARVIS Android app to pair your phone automatically.</p>
+        <div class="wiz-qr-wrap">
+          <div class="qr-frame" id="wizQrContainer">
+            <span class="muted">Generating QR…</span>
+          </div>
+          <div class="muted" id="wizQrUrl" style="margin-top:8px;word-break:break-all;"></div>
+        </div>
+      </div>
+
+      <div class="wizard-footer">
+        <button type="button" class="btn btn-outline" id="wizardBackBtn" hidden>Back</button>
+        <div style="flex:1;"></div>
+        <button type="button" class="btn btn-primary" id="wizardNextBtn">Next</button>
+        <button type="button" class="btn btn-primary" id="wizardFinishBtn" hidden>Save &amp; Finish</button>
+      </div>
+    </div>
+  </div>
 
   <script src="/dashboard/static/app.js"></script>
 </body>

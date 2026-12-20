@@ -184,6 +184,7 @@ def run_tkinter_orb(
     ws_url: str = "ws://127.0.0.1:8000/ws/dashboard",
     http_base_url: str = "http://127.0.0.1:8000",
     on_ptt_toggle: Callable[[], None] | None = None,
+    stop_event: threading.Event | None = None,
 ) -> None:
     """Lightweight transparent floating circular Orb using stdlib tkinter (zero extra installs)."""
     import tkinter as tk
@@ -191,8 +192,8 @@ def run_tkinter_orb(
 
     sm = OrbStateMachine()
     chimes = OrbChimePlayer(muted=False)
-    stop_event = threading.Event()
-    _start_ws_listener(ws_url, sm, chimes, stop_event)
+    stop_evt = stop_event if stop_event is not None else threading.Event()
+    _start_ws_listener(ws_url, sm, chimes, stop_evt)
 
     size = 86
     root = tk.Tk()
@@ -250,7 +251,7 @@ def run_tkinter_orb(
     menu.add_command(label="Persona: Demo Mode", command=lambda: _switch_persona("demo_mode"))
     menu.add_separator()
     menu.add_command(label="Mute / Unmute Sounds", command=_toggle_mute)
-    menu.add_command(label="Hide Orb (Close)", command=lambda: (stop_event.set(), root.destroy()))
+    menu.add_command(label="Hide Orb (Close)", command=lambda: (stop_evt.set(), root.destroy()))
 
     def _popup(e):
         menu.tk_popup(e.x_root, e.y_root)
@@ -280,14 +281,19 @@ def run_tkinter_orb(
             r = base_r + 12 * st["wave_amp"]
             canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=st["color"], width=3)
         canvas.create_oval(cx - 16, cy - 16, cx + 16, cy + 16, fill=st["color"], outline="#ffffff", width=2)
-        if not stop_event.is_set():
+        if not stop_evt.is_set():
             root.after(50, _render)
+        else:
+            try:
+                root.destroy()
+            except Exception:  # noqa: BLE001
+                pass
 
     _render()
     try:
         root.mainloop()
     finally:
-        stop_event.set()
+        stop_evt.set()
 
 
 def main(argv: list[str] | None = None) -> int:

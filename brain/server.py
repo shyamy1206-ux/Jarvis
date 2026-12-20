@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from brain.a2a_client import A2AClient
 from brain.a2a_server import A2APeerRegistry, create_a2a_router
 from brain.ambient_presence import AmbientPresenceManager
+from brain.app_settings import AppSettingsStore, build_local_android_pairing
 from brain.ar_hologram import ARHologramManager, list_glb_models, resolve_glb_model_path
 from brain.auth import require_http_auth, verify_websocket_auth
 from brain.backup import create_backup_zip
@@ -70,9 +71,25 @@ from brain.vision_camera import CameraVisionProcessor
 from brain.workers import BackgroundJobManager
 from brain.tools_registry import create_default_safety_gate
 from brain.voice import ensure_wav_bytes, synthesize_speech, transcribe_audio
+from pc_agent.autostart import (
+    is_autostart_enabled,
+    is_autostart_supported,
+    set_autostart_enabled,
+)
 from pc_agent.computer_use import EmergencyStopFlag
 from pc_agent.gestures import GestureController
 from pc_agent.quick_bar import build_quick_action_prompt, detect_clipboard_secret
+from pc_agent.updater import check_for_updates
+from brain.resilience import wrap_untrusted_text
+from shared.app_paths import (
+    get_app_data_dir,
+    get_backups_dir,
+    get_logs_dir,
+    get_project_files_dir,
+    get_resource_path,
+    get_skills_dir,
+    is_packaged,
+)
 from shared.protocol import (
     CommandRequest,
     CommandResponse,
@@ -320,6 +337,27 @@ class WorkflowApprovalRequest(BaseModel):
     branch_id: str | None = Field(default=None, max_length=200)
 
 
+class AppSettingsUpdateRequest(BaseModel):
+    setup_completed: bool | None = None
+    ai_brain_mode: str | None = Field(default=None, max_length=20)
+    gemini_api_key: str | None = Field(default=None, max_length=300)
+    sarvam_api_key: str | None = Field(default=None, max_length=300)
+    clear_gemini_api_key: bool = False
+    clear_sarvam_api_key: bool = False
+    regenerate_auth_token: bool = False
+    gemini_model: str | None = Field(default=None, max_length=120)
+    ollama_base_url: str | None = Field(default=None, max_length=200)
+    ollama_model: str | None = Field(default=None, max_length=120)
+    preferred_languages: list[str] | None = None
+    personality_mode: str | None = Field(default=None, max_length=60)
+    features: dict[str, bool] | None = None
+    launch_at_startup: bool | None = None
+
+
+class AutostartUpdateRequest(BaseModel):
+    enabled: bool
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -354,9 +392,15 @@ def create_app(
     focus_sense_engine: FocusSenseEngine | None = None,
     robot_bridge: RobotBridge | None = None,
     time_travel_engine: TimeTravelWorkflowEngine | None = None,
+    app_settings_store: AppSettingsStore | None = None,
 ) -> FastAPI:
     """Create and configure the JARVIS Brain FastAPI app."""
     cfg = settings or get_settings()
+    settings_store = app_settings_store or AppSettingsStore()
+    if app_settings_store is not None or is_packaged():
+        settings_store.apply_to_runtime_settings(cfg, prefer_env=not is_packaged())
+        if is_packaged() and not cfg.jarvis_auth_token:
+            cfg.jarvis_auth_token = settings_store.ensure_auth_token()
     safety_gate = create_default_safety_gate()
     registry = device_registry or PairedDeviceRegistry.from_json_file(cfg.jarvis_devices_config)
     device_hub = MultiDeviceRouter(registry)
@@ -530,7 +574,7 @@ def create_app(
     )
     field_mode = FieldModeManager(port=cfg.server_port)
     skills = skills_manager or SkillsManager(
-        skills_dir="skills",
+        skills_dir=str(get_skills_dir()) if is_packaged() else "skills",
         registered_tools=ALL_VOICE_TOOL_SPECS.keys(),
         tool_tiers={k: v.safety_level for k, v in ALL_VOICE_TOOL_SPECS.items()},
     )
@@ -730,6 +774,7 @@ def create_app(
         cad_fabricator=cad_fab,
         robot_bridge=robot,
         time_travel_engine=time_travel,
+        app_settings_store=settings_store,
     )
 
     @asynccontextmanager
@@ -818,6 +863,7 @@ def create_app(
     app.state.robot = robot
     app.state.time_travel = time_travel
     app.state.safety_gate = safety_gate
+    app.state.app_settings = settings_store
 
     app.include_router(
         create_a2a_router(
@@ -829,7 +875,9 @@ def create_app(
         )
     )
 
-    dashboard_dir = Path(__file__).resolve().parent / "dashboard"
+    dashboard_dir = get_resource_path("brain/dashboard")
+    if not dashboard_dir.is_dir():
+        dashboard_dir = Path(__file__).resolve().parent / "dashboard"
     if dashboard_dir.is_dir():
         app.mount("/dashboard/static", StaticFiles(directory=str(dashboard_dir)), name="dashboard-static")
     app.state.device_hub = device_hub
@@ -837,6 +885,13 @@ def create_app(
     app.state.voice_agent = v_agent
     app.state.stt = stt
     app.state.tts = tts
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> FileResponse:
+        icon_path = get_resource_path("pc_agent/assets/jarvis.ico")
+        if icon_path.is_file():
+            return FileResponse(str(icon_path), media_type="image/x-icon")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Icon not found.")
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -1645,7 +1700,8 @@ def create_app(
             saved = memory.remember_fact(key, req.text.strip()[:500], category="snippet", scope="team", owner_name="quick_bar")
             return {"ok": True, "blocked": False, "saved": saved, "reply": f"Saved to shared team notes as '{key}'."}
 
-        prompt = build_quick_action_prompt(act, req.text, req.custom_question, req.target_language)
+        safe_clipboard = wrap_untrusted_text("clipboard", req.text)
+        prompt = build_quick_action_prompt(act, safe_clipboard, req.custom_question, req.target_language)
         res = await v_agent.generate_reply(prompt, session_id="quick_bar")
         return {
             "ok": not bool(res.error),
@@ -1673,10 +1729,113 @@ def create_app(
     @app.post("/api/dashboard/backup")
     async def api_run_backup() -> dict[str, Any]:
         return create_backup_zip(
-            backup_dir="backups",
+            backup_dir=get_backups_dir() if is_packaged() else "backups",
             files_to_backup=[cfg.jarvis_db_path, "scenes.json", "personas.json"],
             keep_last=7,
         )
+
+    # ---------------- App-Ready Settings & Android QR Pairing ----------------
+
+    def _settings_response_payload() -> dict[str, Any]:
+        public = settings_store.to_public_dict(runtime_cfg=cfg)
+        public["autostart_supported"] = is_autostart_supported()
+        public["launch_at_startup"] = is_autostart_enabled()
+        public["paths"] = {
+            "packaged": is_packaged(),
+            "app_data_dir": str(get_app_data_dir(create=False)),
+            "db_path": str(cfg.jarvis_db_path),
+            "settings_path": str(settings_store.path),
+            "logs_dir": str(get_logs_dir(create=False)),
+            "backups_dir": str(get_backups_dir(create=False)),
+            "skills_dir": str(skills.skills_dir),
+            "project_files_dir": str(get_project_files_dir(create=False)),
+        }
+        return public
+
+    @app.get("/api/dashboard/settings")
+    async def get_dashboard_settings() -> dict[str, Any]:
+        return _settings_response_payload()
+
+    @app.post("/api/dashboard/settings")
+    async def update_dashboard_settings(req: AppSettingsUpdateRequest) -> dict[str, Any]:
+        patch = req.model_dump(exclude_none=True)
+        try:
+            updated = settings_store.update(patch)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        # Apply immediately to live runtime config without requiring restart
+        if updated.gemini_api_key or req.clear_gemini_api_key:
+            cfg.gemini_api_key = updated.gemini_api_key
+            v_agent._client = None  # noqa: SLF001 - rebuild client with updated key
+        if updated.sarvam_api_key or req.clear_sarvam_api_key:
+            cfg.sarvam_api_key = updated.sarvam_api_key
+        if req.regenerate_auth_token and updated.jarvis_auth_token:
+            cfg.jarvis_auth_token = updated.jarvis_auth_token
+        elif updated.jarvis_auth_token and not cfg.jarvis_auth_token:
+            cfg.jarvis_auth_token = updated.jarvis_auth_token
+        if updated.gemini_model:
+            cfg.gemini_model = updated.gemini_model
+        if updated.ollama_base_url:
+            cfg.ollama_base_url = updated.ollama_base_url
+        if updated.ollama_model:
+            cfg.ollama_model = updated.ollama_model
+
+        if req.personality_mode is not None:
+            try:
+                personas.set_personality_mode(updated.personality_mode)
+                await dashboard.broadcast("persona", {"mode": updated.personality_mode})
+            except ValueError:
+                pass
+
+        if req.ai_brain_mode is not None:
+            try:
+                swarm_mode = "cloud" if updated.ai_brain_mode == "cloud" else "local"
+                swarm.set_mode(swarm_mode)
+            except Exception:  # noqa: BLE001
+                pass
+
+        autostart_result: dict[str, Any] | None = None
+        if req.launch_at_startup is not None:
+            autostart_result = set_autostart_enabled(req.launch_at_startup)
+
+        payload = _settings_response_payload()
+        if autostart_result is not None:
+            payload["autostart_ok"] = bool(autostart_result.get("ok"))
+            if autostart_result.get("error"):
+                payload["autostart_error"] = autostart_result["error"]
+        await dashboard.broadcast("settings_updated", payload)
+        return payload
+
+    @app.get("/api/dashboard/autostart")
+    async def get_dashboard_autostart() -> dict[str, Any]:
+        return {
+            "supported": is_autostart_supported(),
+            "enabled": is_autostart_enabled(),
+        }
+
+    @app.post("/api/dashboard/autostart")
+    async def set_dashboard_autostart(req: AutostartUpdateRequest) -> dict[str, Any]:
+        result = set_autostart_enabled(req.enabled)
+        return result
+
+    @app.get("/api/dashboard/updates/check")
+    async def check_dashboard_updates(feed_url: str | None = None) -> dict[str, Any]:
+        return check_for_updates(feed_url=feed_url)
+
+    @app.get("/api/dashboard/pairing-qr")
+    async def get_android_pairing_qr(ensure_token: bool = False, ip_override: str | None = None) -> dict[str, Any]:
+        token = cfg.jarvis_auth_token or settings_store.data.jarvis_auth_token
+        if not token and ensure_token:
+            token = settings_store.ensure_auth_token()
+            cfg.jarvis_auth_token = token
+        pairing = build_local_android_pairing(
+            port=cfg.server_port,
+            auth_token=token,
+            ip_override=ip_override,
+        )
+        pairing["auth_configured"] = bool(token)
+        return pairing
 
     # ---------------- Milestone 27: Self-Learning Skills Library ----------------
 
@@ -1922,6 +2081,9 @@ def create_app(
             "study": study.get_study_progress(),
             "time_travel_threads": time_travel.list_threads(),
             "robot": robot.status(),
+            "app_settings": _settings_response_payload(),
+            "brain_status_notice": v_agent.fallback_status.snapshot(),
+            "api_usage_today": v_agent.api_counter.get_today_counts() if v_agent.api_counter is not None else {},
         }
 
     # ---------------- Milestone 34: Study & Viva Coach ----------------

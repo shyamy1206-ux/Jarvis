@@ -29,10 +29,22 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
-from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+try:
+    from langchain_core.runnables import RunnableConfig
+    from langgraph.checkpoint.sqlite import SqliteSaver
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import Command, interrupt
+
+    _LANGGRAPH_AVAILABLE = True
+except ImportError:  # pragma: no cover - optional heavy dependency
+    RunnableConfig = Any  # type: ignore[assignment,misc]
+    SqliteSaver = None  # type: ignore[assignment,misc]
+    END = "__end__"  # type: ignore[assignment]
+    START = "__start__"  # type: ignore[assignment]
+    StateGraph = None  # type: ignore[assignment,misc]
+    Command = None  # type: ignore[assignment,misc]
+    interrupt = None  # type: ignore[assignment,misc]
+    _LANGGRAPH_AVAILABLE = False
 from typing_extensions import TypedDict
 
 from shared.protocol import utc_now_iso
@@ -443,8 +455,9 @@ class TimeTravelWorkflowEngine:
         # Separate connection for LangGraph SqliteSaver to avoid commit collisions across threads.
         self._cp_conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
 
-        self.checkpointer = SqliteSaver(self._cp_conn)
-        self.checkpointer.setup()
+        self.checkpointer = SqliteSaver(self._cp_conn) if _LANGGRAPH_AVAILABLE else None
+        if self.checkpointer is not None:
+            self.checkpointer.setup()
 
         self.receipts = ApprovalReceiptStore(self._conn, self._lock)
         self.safety_gate = safety_gate
@@ -457,7 +470,7 @@ class TimeTravelWorkflowEngine:
             "draft": draft_fn or _default_draft_node,
             "verify": verify_fn or _default_verify_node,
         }
-        self._graph = self._build_graph()
+        self._graph = self._build_graph() if _LANGGRAPH_AVAILABLE else None
 
     def _init_metadata_schema(self) -> None:
         with self._lock:

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import asyncio
+
 import httpx
 
 from brain.config import Settings
@@ -30,11 +32,13 @@ class SarvamSTTClient:
         self,
         settings: Settings,
         http_client: httpx.AsyncClient | None = None,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 20.0,
+        max_retries: int = 2,
     ) -> None:
         self.settings = settings
         self._http_client = http_client
         self.timeout_seconds = timeout_seconds
+        self.max_retries = max(0, int(max_retries))
 
     async def transcribe(
         self,
@@ -67,13 +71,30 @@ class SarvamSTTClient:
 
         owns_client = self._http_client is None
         client = self._http_client or httpx.AsyncClient(timeout=self.timeout_seconds)
+        response: httpx.Response | None = None
+        last_exc: Exception | None = None
         try:
-            response = await client.post(url, headers=headers, data=data, files=files)
-        except httpx.HTTPError as exc:
-            raise SarvamSTTError(f"Sarvam STT network error: {exc}") from exc
+            for attempt in range(self.max_retries + 1):
+                try:
+                    response = await asyncio.wait_for(
+                        client.post(url, headers=headers, data=data, files=files),
+                        timeout=self.timeout_seconds,
+                    )
+                    if response.status_code in {429, 502, 503, 504} and attempt < self.max_retries:
+                        await asyncio.sleep(0.35 * (2**attempt))
+                        continue
+                    break
+                except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+                    last_exc = exc
+                    if attempt < self.max_retries:
+                        await asyncio.sleep(0.35 * (2**attempt))
+                        continue
+                    raise SarvamSTTError(f"Sarvam STT network error: {exc}") from exc
         finally:
             if owns_client:
                 await client.aclose()
+        if response is None:
+            raise SarvamSTTError(f"Sarvam STT network error: {last_exc}")
 
         if response.status_code >= 400:
             raise SarvamSTTError(

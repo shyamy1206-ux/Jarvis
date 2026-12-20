@@ -8,6 +8,16 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from shared.app_paths import get_db_path, get_shared_dir, is_packaged
+
+
+def _default_db_path() -> str:
+    return str(get_db_path(create_parent=False)) if is_packaged() else "data/jarvis_memory.db"
+
+
+def _default_shared_dir() -> str:
+    return str(get_shared_dir(create=False)) if is_packaged() else "data/shared"
+
 
 class Settings(BaseSettings):
     """Application settings loaded from environment variables or .env file."""
@@ -30,7 +40,7 @@ class Settings(BaseSettings):
     jarvis_host: str = Field(default="0.0.0.0", alias="JARVIS_HOST")
     jarvis_port: int = Field(default=8000, alias="JARVIS_PORT", ge=1, le=65535)
     jarvis_tailscale_ip: str = Field(default="", alias="JARVIS_TAILSCALE_IP")
-    jarvis_db_path: str = Field(default="data/jarvis_memory.db", alias="JARVIS_DB_PATH")
+    jarvis_db_path: str = Field(default_factory=_default_db_path, alias="JARVIS_DB_PATH")
     jarvis_log_level: str = Field(default="INFO", alias="JARVIS_LOG_LEVEL")
     jarvis_confirm_ttl_seconds: int = Field(default=60, alias="JARVIS_CONFIRM_TTL_SECONDS", ge=10, le=3600)
 
@@ -75,7 +85,7 @@ class Settings(BaseSettings):
 
     # Multi-Device Registry & Safe Shared Folder (Milestone 7)
     jarvis_devices_config: str = Field(default="devices.json", alias="JARVIS_DEVICES_CONFIG")
-    jarvis_shared_dir: str = Field(default="data/shared", alias="JARVIS_SHARED_DIR")
+    jarvis_shared_dir: str = Field(default_factory=_default_shared_dir, alias="JARVIS_SHARED_DIR")
 
     # Home Assistant Smart TV (optional)
     hass_url: str = Field(default="", alias="HASS_URL")

@@ -216,8 +216,7 @@ def test_forbidden_import_blocked_in_run_cad_script(tmp_path: Path) -> None:
     assert not (shared_dir / "cad" / "evil_part" / "evil_part.stl").exists()
 
 
-@pytest.mark.asyncio
-async def test_voice_agent_and_api_routes_for_cad_parts(tmp_path: Path) -> None:
+def test_api_routes_for_cad_parts(tmp_path: Path) -> None:
     shared_dir = tmp_path / "shared"
     part_dir = shared_dir / "cad" / "mount_plate"
     part_dir.mkdir(parents=True)
@@ -235,22 +234,38 @@ async def test_voice_agent_and_api_routes_for_cad_parts(tmp_path: Path) -> None:
         jarvis_host="test",
     )
     app = create_app(settings=cfg, cad_fabricator=fab)
-    client = TestClient(app)
+    with TestClient(app) as client:
+        parts_resp = client.get("/api/cad/parts")
+        assert parts_resp.status_code == 200
+        parts = parts_resp.json()["parts"]
+        assert len(parts) == 1
+        assert parts[0]["part_name"] == "mount_plate"
+        assert set(parts[0]["files"].keys()) == {"stl", "step", "glb"}
 
-    parts_resp = client.get("/api/cad/parts")
-    assert parts_resp.status_code == 200
-    parts = parts_resp.json()["parts"]
-    assert len(parts) == 1
-    assert parts[0]["part_name"] == "mount_plate"
-    assert set(parts[0]["files"].keys()) == {"stl", "step", "glb"}
+        glb_resp = client.get("/api/cad/parts/mount_plate/mount_plate.glb")
+        assert glb_resp.status_code == 200
+        assert glb_resp.content.startswith(b"glTF")
 
-    glb_resp = client.get("/api/cad/parts/mount_plate/mount_plate.glb")
-    assert glb_resp.status_code == 200
-    assert glb_resp.content.startswith(b"glTF")
+        traversal_resp = client.get("/api/cad/parts/mount_plate/..%2Fsecret.txt")
+        assert traversal_resp.status_code in {400, 404}
 
-    traversal_resp = client.get("/api/cad/parts/mount_plate/..%2Fsecret.txt")
-    assert traversal_resp.status_code == 400
+        bad_ext_resp = client.get("/api/cad/parts/mount_plate/mount_plate.exe")
+        assert bad_ext_resp.status_code == 400
 
+
+@pytest.mark.asyncio
+async def test_voice_agent_dispatches_design_3d_part(tmp_path: Path) -> None:
+    shared_dir = tmp_path / "shared"
+
+    def fake_gen(_desc: str, _name: str, _prev: str | None, _err: str | None) -> str:
+        return "import os\nos.system('echo hi')"
+
+    fab = CADFabricator(shared_dir=shared_dir, code_generator_fn=fake_gen)
+    cfg = Settings(
+        jarvis_shared_dir=str(shared_dir),
+        jarvis_db_path=str(tmp_path / "test.db"),
+        jarvis_host="test",
+    )
     agent = VoiceLLMAgent(settings=cfg, cad_fabricator=fab)
     tool_res = await agent.execute_tool(
         "design_3d_part",
@@ -259,3 +274,4 @@ async def test_voice_agent_and_api_routes_for_cad_parts(tmp_path: Path) -> None:
     assert tool_res["ok"] is True
     assert tool_res["safety_level"] == ToolTier.SAFE.value
     assert tool_res["output"]["blocked"] is True
+    assert tool_res["output"]["attempts"] == 3

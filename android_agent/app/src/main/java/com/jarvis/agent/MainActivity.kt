@@ -1,289 +1,257 @@
 package com.jarvis.agent
 
+import android.Manifest
+import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
-import android.widget.Button
-import android.widget.EditText
-import android.widget.TextView
-import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatActivity
-import androidx.compose.material3.MaterialTheme
+import android.speech.RecognizerIntent
+import android.util.Base64
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.ComposeView
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.jarvis.agent.hud.PhoneHudSimulatorActivity
 import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.InetAddress
-import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
+import java.io.ByteArrayOutputStream
 
 /**
- * Configuration UI for JARVIS Android Agent.
- * Stores the Tailscale WebSocket URL and Bearer token inside EncryptedSharedPreferences.
+ * Main entry point for the JARVIS Android Companion App (Jetpack Compose, 4 tabs).
+ * Credentials are stored strictly inside EncryptedSharedPreferences.
  */
-class MainActivity : AppCompatActivity() {
+class MainActivity : ComponentActivity() {
 
-    private lateinit var wsUrlInput: EditText
-    private lateinit var tokenInput: EditText
-    private lateinit var deviceIdInput: EditText
-    private lateinit var macAddressInput: EditText
-    private lateinit var broadcastIpInput: EditText
-    private lateinit var pauseToggleButton: Button
-    private lateinit var statusText: TextView
-    private var isPaused: Boolean = false
+    companion object {
+        const val EXTRA_START_VOICE = "com.jarvis.agent.extra.START_VOICE"
+        const val EXTRA_WAKE_LAPTOP = "com.jarvis.agent.extra.WAKE_LAPTOP"
+    }
 
-    // Milestone 30: On-device LiteRT-LM manager + automatic Online/Offline HybridRouter
+    private lateinit var apiClient: JarvisApiClient
     private lateinit var localBrainManager: LocalBrainManager
     private lateinit var hybridRouter: HybridRouter
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
-    private var replyTextState by mutableStateOf("")
-    private var isStreamingState by mutableStateOf(false)
-    private var localUiErrorState by mutableStateOf<String?>(null)
+    private var meetingRecording = false
+
+    private var uiState by mutableStateOf(JarvisMainUiState())
+    private var pendingCameraAction: (() -> Unit)? = null
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            pendingCameraAction?.invoke()
+        } else {
+            uiState = uiState.copy(actionFeedback = "Camera permission is required for QR scanning and Show Jarvis.")
+        }
+        pendingCameraAction = null
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Service notification degrades gracefully if declined on Android 13+.
+    }
+
+    private val speechLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        uiState = uiState.copy(orbMode = VoiceOrbMode.IDLE)
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spoken = matches?.firstOrNull()?.trim().orEmpty()
+            if (spoken.isNotEmpty()) {
+                sendPrompt(spoken)
+            }
+        }
+    }
+
+    private val capturePhotoLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicturePreview()
+    ) { bitmap: Bitmap? ->
+        if (bitmap != null) {
+            uiState = uiState.copy(capturedBitmap = bitmap, visionReply = "")
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContentView(R.layout.activity_main)
 
-        wsUrlInput = findViewById(R.id.wsUrlInput)
-        tokenInput = findViewById(R.id.tokenInput)
-        deviceIdInput = findViewById(R.id.deviceIdInput)
-        macAddressInput = findViewById(R.id.macAddressInput)
-        broadcastIpInput = findViewById(R.id.broadcastIpInput)
-        pauseToggleButton = findViewById(R.id.pauseToggleButton)
-        statusText = findViewById(R.id.statusText)
-
+        apiClient = JarvisApiClient()
         val prefs = encryptedPrefs()
-        wsUrlInput.setText(prefs.getString("ws_url", BuildConfig.DEFAULT_WS_URL))
-        tokenInput.setText(prefs.getString("auth_token", ""))
-        deviceIdInput.setText(prefs.getString("device_id", "android-phone-main"))
-        macAddressInput.setText(prefs.getString("pc_mac", ""))
-        broadcastIpInput.setText(prefs.getString("broadcast_ip", "255.255.255.255"))
-        isPaused = prefs.getBoolean("team_paused", false)
-        pauseToggleButton.text = if (isPaused) "Resume Team Requests" else "Pause Team Requests"
+        val initialServer = prefs.getString("server_url", "")
+            ?.ifBlank { JarvisEndpoints.normalizeHttpBase(BuildConfig.DEFAULT_WS_URL).orEmpty() }
+            .orEmpty()
+        val initialToken = prefs.getString("auth_token", "").orEmpty()
+        val initialDeviceId = prefs.getString("device_id", "android-phone-main").orEmpty()
+            .ifBlank { "android-phone-main" }
+        val initialMac = prefs.getString("pc_mac", "").orEmpty()
+        val initialOfflinePref = prefs.getBoolean("offline_brain_preferred", false)
 
-        pauseToggleButton.setOnClickListener {
-            isPaused = !isPaused
-            prefs.edit().putBoolean("team_paused", isPaused).apply()
-            pauseToggleButton.text = if (isPaused) "Resume Team Requests" else "Pause Team Requests"
-            notifyServerPauseState(
-                wsUrl = wsUrlInput.text.toString().trim(),
-                token = tokenInput.text.toString().trim(),
-                deviceId = deviceIdInput.text.toString().trim().ifBlank { "android-phone-main" },
-                paused = isPaused
-            )
-        }
+        uiState = uiState.copy(
+            serverUrl = initialServer,
+            authToken = initialToken,
+            deviceId = initialDeviceId,
+            pcMacAddress = initialMac,
+            offlineBrainPreferred = initialOfflinePref
+        )
 
-        JarvisForegroundService.statusListener = { status ->
-            runOnUiThread { statusText.text = "Status: $status" }
-        }
+        initHybridRouter()
+        requestNotificationPermissionIfNeeded()
 
-        findViewById<Button>(R.id.emergencyStopButton).setOnClickListener {
-            triggerRobotEmergencyStop(
-                wsUrl = wsUrlInput.text.toString().trim(),
-                token = tokenInput.text.toString().trim()
-            )
-        }
+        setContent {
+            val connState by JarvisConnectionService.state.collectAsState()
+            val hybridState by hybridRouter.uiState.collectAsState()
+            val engineState by localBrainManager.state.collectAsState()
+            val activeModelPath by localBrainManager.activeModelPath.collectAsState()
+            val activeBackend by localBrainManager.activeBackend.collectAsState()
+            val engineError by localBrainManager.lastError.collectAsState()
 
-        findViewById<Button>(R.id.wakePcButton).setOnClickListener {
-            val mac = macAddressInput.text.toString().trim()
-            val broadcastIp = broadcastIpInput.text.toString().trim().ifBlank { "255.255.255.255" }
-            val wsUrl = wsUrlInput.text.toString().trim()
-            prefs.edit()
-                .putString("pc_mac", mac)
-                .putString("broadcast_ip", broadcastIp)
-                .apply()
-            wake_laptop(mac, broadcastIp, wsUrl)
-        }
-
-        findViewById<Button>(R.id.connectButton).setOnClickListener {
-            val wsUrl = wsUrlInput.text.toString().trim()
-            val token = tokenInput.text.toString().trim()
-            val deviceId = deviceIdInput.text.toString().trim().ifBlank { "android-phone-main" }
-
-            prefs.edit()
-                .putString("ws_url", wsUrl)
-                .putString("auth_token", token)
-                .putString("device_id", deviceId)
-                .apply()
-
-            val intent = Intent(this, JarvisForegroundService::class.java).apply {
-                putExtra(JarvisForegroundService.EXTRA_WS_URL, wsUrl)
-                putExtra(JarvisForegroundService.EXTRA_AUTH_TOKEN, token)
-                putExtra(JarvisForegroundService.EXTRA_DEVICE_ID, deviceId)
+            val effectiveOrb = when {
+                connState.isPaused -> VoiceOrbMode.PAUSED
+                uiState.isSendingPrompt -> VoiceOrbMode.THINKING
+                else -> uiState.orbMode
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
-            } else {
-                startService(intent)
-            }
-        }
 
-        findViewById<Button>(R.id.disconnectButton).setOnClickListener {
-            stopService(Intent(this, JarvisForegroundService::class.java))
-            statusText.text = "Status: Disconnected"
-        }
-
-        findViewById<Button>(R.id.accessibilityButton).setOnClickListener {
-            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-        }
-
-        setupMilestone30OfflineBrain()
-    }
-
-    private fun setupMilestone30OfflineBrain() {
-        localBrainManager = LocalBrainManager(preferGpu = true)
-        val noteStore = SharedPreferencesOfflineNoteStore(applicationContext)
-        val laptopClient = HttpLaptopBrainClient(
-            wsUrlProvider = { wsUrlInput.text.toString().trim() },
-            authTokenProvider = { tokenInput.text.toString().trim() },
-            deviceIdProvider = { deviceIdInput.text.toString().trim().ifBlank { "android-phone-main" } }
-        )
-        val actionHandler = AndroidOfflineActionHandler(
-            context = applicationContext,
-            deviceId = deviceIdInput.text.toString().trim().ifBlank { "android-phone-main" }
-        )
-        hybridRouter = HybridRouter(
-            laptopClient = laptopClient,
-            localBrainClient = LocalBrainManagerClientAdapter(localBrainManager),
-            offlineActionHandler = actionHandler,
-            noteStore = noteStore,
-            hasNetworkProvider = { isDeviceNetworkAvailable(applicationContext) }
-        )
-
-        val composeView = findViewById<ComposeView>(R.id.offlineBrainComposeView)
-        composeView.setContent {
-            MaterialTheme {
-                val hybridState by hybridRouter.uiState.collectAsState()
-                val engineState by localBrainManager.state.collectAsState()
-                val activeModelPath by localBrainManager.activeModelPath.collectAsState()
-                val activeBackend by localBrainManager.activeBackend.collectAsState()
-                val engineError by localBrainManager.lastError.collectAsState()
-
-                OfflineBrainPanel(
+            JarvisCompanionApp(
+                state = uiState.copy(
+                    connectionState = connState,
                     hybridState = hybridState,
                     engineState = engineState,
                     activeModelPath = activeModelPath,
                     activeBackend = activeBackend,
-                    lastError = localUiErrorState ?: engineError,
-                    replyText = replyTextState,
-                    isStreaming = isStreamingState,
-                    onLoadModel = { loadLocalModelFromAppStorage() },
-                    onRefreshMode = {
-                        lifecycleScope.launch {
-                            localUiErrorState = null
-                            hybridRouter.refreshConnectivityAndSync()
-                        }
-                    },
-                    onSyncNotes = {
-                        lifecycleScope.launch {
-                            localUiErrorState = null
-                            hybridRouter.syncPendingNotes()
-                        }
-                    },
-                    onSendPrompt = { prompt -> sendHybridPrompt(prompt) },
-                    onCancelReply = { hybridRouter.cancelActiveReply() },
-                    onQuickAction = { actionPrompt -> sendHybridPrompt(actionPrompt) }
-                )
-            }
+                    localUiError = uiState.localUiError ?: engineError,
+                    orbMode = effectiveOrb
+                ),
+                onSelectTab = { tab ->
+                    uiState = uiState.copy(selectedTab = tab)
+                    if (tab == JarvisTab.APPROVALS) {
+                        refreshApprovals()
+                    }
+                },
+                onPushToTalk = { startVoiceInput() },
+                onSendPrompt = { text -> sendPrompt(text) },
+                onCancelReply = { hybridRouter.cancelActiveReply() },
+                onRefreshApprovals = { refreshApprovals() },
+                onResolveApproval = { id, approved -> resolveApproval(id, approved) },
+                onWakeLaptop = { wakeLaptop() },
+                onToggleMeetingScribe = { toggleMeetingScribe() },
+                onSystemCheck = { runSystemCheck() },
+                onShowJarvisCapture = {
+                    withCameraPermission {
+                        capturePhotoLauncher.launch(null)
+                    }
+                },
+                onVisionQuestionChange = { q -> uiState = uiState.copy(visionQuestion = q) },
+                onAskVision = { analyzeCapturedPhoto() },
+                onOpenQrScanner = {
+                    withCameraPermission {
+                        uiState = uiState.copy(showQrScanner = true)
+                    }
+                },
+                onCloseQrScanner = { uiState = uiState.copy(showQrScanner = false) },
+                onQrDecoded = { payload ->
+                    saveConnectionConfig(
+                        serverUrl = payload.serverUrl,
+                        authToken = payload.authToken,
+                        deviceId = uiState.deviceId,
+                        pcMac = uiState.pcMacAddress
+                    )
+                    uiState = uiState.copy(
+                        showQrScanner = false,
+                        actionFeedback = "Paired with ${payload.deviceName} (${payload.serverUrl})."
+                    )
+                    startConnectionService()
+                    refreshApprovals()
+                },
+                onUpdateConnectionConfig = { url, token, devId, mac ->
+                    saveConnectionConfig(url, token, devId, mac)
+                },
+                onConnectService = { startConnectionService() },
+                onDisconnectService = { stopConnectionService() },
+                onTogglePauseService = { togglePauseService() },
+                onOpenAccessibilitySettings = {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                },
+                onOpenNotificationSettings = {
+                    startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                },
+                onToggleOfflineBrain = { enabled ->
+                    encryptedPrefs().edit().putBoolean("offline_brain_preferred", enabled).apply()
+                    uiState = uiState.copy(offlineBrainPreferred = enabled)
+                },
+                onLoadLocalModel = { loadLocalModelFromAppStorage() },
+                onRefreshHybridMode = {
+                    lifecycleScope.launch {
+                        uiState = uiState.copy(localUiError = null)
+                        hybridRouter.refreshConnectivityAndSync()
+                    }
+                },
+                onSyncNotes = {
+                    lifecycleScope.launch {
+                        uiState = uiState.copy(localUiError = null)
+                        hybridRouter.syncPendingNotes()
+                    }
+                },
+                onOpenHudSimulator = {
+                    startActivity(Intent(this, PhoneHudSimulatorActivity::class.java))
+                }
+            )
         }
 
-        // Initial connectivity probe + auto-sync if laptop is already reachable.
+        registerNetworkCallbackForAutoSync()
         lifecycleScope.launch {
             hybridRouter.refreshConnectivityAndSync()
         }
-        registerNetworkCallbackForAutoSync()
-    }
-
-    private fun loadLocalModelFromAppStorage() {
-        localUiErrorState = null
-        val modelFile = LocalModelStorage.resolveModelFile(applicationContext)
-        if (modelFile == null) {
-            val expectedDir = LocalModelStorage.expectedExternalModelsDir(applicationContext).absolutePath
-            localUiErrorState = "No .litertlm model found. Push ${LocalModelStorage.DEFAULT_MODEL_FILE} " +
-                "or ${LocalModelStorage.FALLBACK_MODEL_FILE} to $expectedDir"
-            return
+        if (initialServer.isNotBlank() && initialToken.isNotBlank()) {
+            startConnectionService()
         }
-        localBrainManager.initializeAsync(modelFile.absolutePath)
-            .thenAccept { result ->
-                runOnUiThread {
-                    result.onFailure { exc ->
-                        localUiErrorState = exc.message ?: "Failed to load local model."
-                    }
-                }
-            }
+        handleLaunchIntent(intent)
     }
 
-    private fun sendHybridPrompt(prompt: String) {
-        localUiErrorState = null
-        replyTextState = ""
-        isStreamingState = true
-        lifecycleScope.launch {
-            try {
-                val outcome = hybridRouter.routeCommand(
-                    text = prompt,
-                    sessionId = deviceIdInput.text.toString().trim().ifBlank { "android-phone-main" },
-                    onToken = { _, accumulated ->
-                        runOnUiThread { replyTextState = accumulated }
-                    }
-                )
-                runOnUiThread {
-                    if (outcome.error != null) {
-                        localUiErrorState = outcome.error
-                    }
-                    if (outcome.replyText.isNotBlank()) {
-                        replyTextState = outcome.replyText
-                    }
-                }
-            } finally {
-                runOnUiThread { isStreamingState = false }
-            }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(launchIntent: Intent?) {
+        if (launchIntent == null) return
+        if (launchIntent.getBooleanExtra(EXTRA_START_VOICE, false)) {
+            launchIntent.removeExtra(EXTRA_START_VOICE)
+            uiState = uiState.copy(selectedTab = JarvisTab.HOME)
+            startVoiceInput()
+        } else if (launchIntent.getBooleanExtra(EXTRA_WAKE_LAPTOP, false)) {
+            launchIntent.removeExtra(EXTRA_WAKE_LAPTOP)
+            uiState = uiState.copy(selectedTab = JarvisTab.APPROVALS)
+            wakeLaptop()
         }
     }
 
-    private fun registerNetworkCallbackForAutoSync() {
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        connectivityManager = cm
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) {
-                lifecycleScope.launch {
-                    hybridRouter.refreshConnectivityAndSync()
-                }
-            }
-
-            override fun onLost(network: Network) {
-                lifecycleScope.launch {
-                    hybridRouter.refreshConnectivityAndSync()
-                }
-            }
-        }
-        networkCallback = callback
-        try {
-            cm.registerNetworkCallback(NetworkRequest.Builder().build(), callback)
-        } catch (_: Exception) {
-            // Gracefully ignore if platform restricts background network callback registration.
-        }
+    override fun onResume() {
+        super.onResume()
+        refreshSystemPermissionFlags()
     }
 
     override fun onDestroy() {
-        JarvisForegroundService.statusListener = null
         networkCallback?.let { cb ->
             try {
                 connectivityManager?.unregisterNetworkCallback(cb)
@@ -298,181 +266,362 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun wake_laptop(macAddress: String, broadcastIp: String, wsUrl: String) {
-        val hex = macAddress.replace(Regex("[^0-9a-fA-F]"), "")
-        if (hex.length != 12) {
-            statusText.text = "Status: Invalid PC MAC address."
+    private fun initHybridRouter() {
+        localBrainManager = LocalBrainManager(preferGpu = true)
+        val noteStore = SharedPreferencesOfflineNoteStore(applicationContext)
+        val laptopClient = HttpLaptopBrainClient(
+            wsUrlProvider = { JarvisEndpoints.buildAgentWsUrl(uiState.serverUrl).orEmpty() },
+            authTokenProvider = { uiState.authToken },
+            deviceIdProvider = { uiState.deviceId }
+        )
+        val actionHandler = AndroidOfflineActionHandler(
+            context = applicationContext,
+            deviceId = uiState.deviceId
+        )
+        hybridRouter = HybridRouter(
+            laptopClient = laptopClient,
+            localBrainClient = LocalBrainManagerClientAdapter(localBrainManager),
+            offlineActionHandler = actionHandler,
+            noteStore = noteStore,
+            hasNetworkProvider = { isDeviceNetworkAvailable(applicationContext) }
+        )
+    }
+
+    private fun saveConnectionConfig(serverUrl: String, authToken: String, deviceId: String, pcMac: String) {
+        val cleanUrl = JarvisEndpoints.normalizeHttpBase(serverUrl) ?: serverUrl.trim()
+        val cleanToken = authToken.trim()
+        val cleanDevice = deviceId.trim().ifBlank { "android-phone-main" }
+        val cleanMac = pcMac.trim()
+
+        encryptedPrefs().edit()
+            .putString("server_url", cleanUrl)
+            .putString("auth_token", cleanToken)
+            .putString("device_id", cleanDevice)
+            .putString("pc_mac", cleanMac)
+            .apply()
+
+        uiState = uiState.copy(
+            serverUrl = cleanUrl,
+            authToken = cleanToken,
+            deviceId = cleanDevice,
+            pcMacAddress = cleanMac
+        )
+    }
+
+    private fun startConnectionService() {
+        val wsUrl = JarvisEndpoints.buildAgentWsUrl(uiState.serverUrl)
+        if (wsUrl == null || uiState.authToken.isBlank()) {
+            uiState = uiState.copy(actionFeedback = "Scan the QR code or enter Server URL and token first.")
             return
         }
-        statusText.text = "Status: Sending Wake-on-LAN packet..."
-        thread {
+        val intent = Intent(this, JarvisConnectionService::class.java).apply {
+            action = JarvisConnectionService.ACTION_CONNECT
+            putExtra(JarvisConnectionService.EXTRA_WS_URL, wsUrl)
+            putExtra(JarvisConnectionService.EXTRA_AUTH_TOKEN, uiState.authToken)
+            putExtra(JarvisConnectionService.EXTRA_DEVICE_ID, uiState.deviceId)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+    }
+
+    private fun stopConnectionService() {
+        val intent = Intent(this, JarvisConnectionService::class.java).apply {
+            action = JarvisConnectionService.ACTION_STOP
+        }
+        startService(intent)
+    }
+
+    private fun togglePauseService() {
+        if (!JarvisConnectionService.state.value.isRunning) {
+            startConnectionService()
+            return
+        }
+        val intent = Intent(this, JarvisConnectionService::class.java).apply {
+            action = JarvisConnectionService.ACTION_TOGGLE_PAUSE
+        }
+        startService(intent)
+    }
+
+    private fun startVoiceInput() {
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Jarvis (English / मराठी / हिंदी)")
+        }
+        try {
+            uiState = uiState.copy(orbMode = VoiceOrbMode.LISTENING)
+            speechLauncher.launch(intent)
+        } catch (_: Exception) {
+            uiState = uiState.copy(
+                orbMode = VoiceOrbMode.IDLE,
+                localUiError = "Voice recognizer unavailable on this device. Use the text box below."
+            )
+        }
+    }
+
+    private fun sendPrompt(prompt: String) {
+        uiState = uiState.copy(
+            lastUserTranscript = prompt,
+            lastAssistantReply = "",
+            localUiError = null,
+            isSendingPrompt = true,
+            orbMode = VoiceOrbMode.THINKING
+        )
+        lifecycleScope.launch {
             try {
-                val macBytes = ByteArray(6) { i ->
-                    hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-                }
-                val packet = ByteArray(102)
-                for (i in 0 until 6) packet[i] = 0xFF.toByte()
-                for (r in 0 until 16) {
-                    System.arraycopy(macBytes, 0, packet, 6 + r * 6, 6)
-                }
-
-                DatagramSocket().use { socket ->
-                    socket.broadcast = true
-                    val addr = InetAddress.getByName(broadcastIp)
-                    socket.send(DatagramPacket(packet, packet.size, addr, 9))
-                }
-
-                val healthUrl = buildHealthUrl(wsUrl)
-                if (healthUrl == null) {
-                    runOnUiThread { statusText.text = "Status: Wake packet sent (set Brain WS URL to verify)." }
-                    return@thread
-                }
-
-                val http = OkHttpClient.Builder()
-                    .connectTimeout(2, TimeUnit.SECONDS)
-                    .readTimeout(2, TimeUnit.SECONDS)
-                    .build()
-                val deadline = System.currentTimeMillis() + 30_000L
-                while (System.currentTimeMillis() < deadline) {
-                    try {
-                        val req = Request.Builder().url(healthUrl).build()
-                        http.newCall(req).execute().use { resp ->
-                            if (resp.isSuccessful && (resp.body?.string()?.contains("\"ok\"") == true)) {
-                                runOnUiThread { statusText.text = "Status: PC Online." }
-                                return@thread
-                            }
+                if (!uiState.offlineBrainPreferred && uiState.serverUrl.isNotBlank()) {
+                    val remote = apiClient.sendCommand(
+                        rawServerUrl = uiState.serverUrl,
+                        authToken = uiState.authToken,
+                        text = prompt,
+                        sessionId = uiState.deviceId
+                    )
+                    if (remote.ok) {
+                        uiState = uiState.copy(
+                            lastAssistantReply = remote.replyText,
+                            lastLanguage = remote.language,
+                            localUiError = remote.error,
+                            isSendingPrompt = false,
+                            orbMode = VoiceOrbMode.IDLE
+                        )
+                        if (remote.confirmationRequired) {
+                            refreshApprovals()
                         }
-                    } catch (_: Exception) {
-                        // Laptop still booting
+                        return@launch
                     }
-                    Thread.sleep(1500L)
                 }
-                runOnUiThread { statusText.text = "Status: Wake packet sent; PC did not answer /health yet." }
-            } catch (exc: Exception) {
-                runOnUiThread { statusText.text = "Status: Wake failed: ${exc.message}" }
+
+                // Fallback cleanly to HybridRouter / Offline Phone Brain
+                val outcome = hybridRouter.routeCommand(
+                    text = prompt,
+                    sessionId = uiState.deviceId,
+                    onToken = { _, accumulated ->
+                        runOnUiThread {
+                            uiState = uiState.copy(lastAssistantReply = accumulated)
+                        }
+                    }
+                )
+                uiState = uiState.copy(
+                    lastAssistantReply = outcome.replyText.ifBlank { uiState.lastAssistantReply },
+                    localUiError = outcome.error
+                )
+            } finally {
+                uiState = uiState.copy(isSendingPrompt = false, orbMode = VoiceOrbMode.IDLE)
             }
         }
     }
 
-    private fun showConsentDialog(
-        requesterName: String,
-        actionDescription: String,
-        onDecision: (Boolean) -> Unit
-    ) {
-        var decided = false
-        val handler = Handler(Looper.getMainLooper())
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("JARVIS Roommate Request")
-            .setMessage("$requesterName wants to:\n\n$actionDescription\n\nAuto-denies in 30 seconds.")
-            .setCancelable(false)
-            .setPositiveButton("Allow") { _, _ ->
-                if (!decided) {
-                    decided = true
-                    handler.removeCallbacksAndMessages(null)
-                    onDecision(true)
+    private fun refreshApprovals() {
+        if (uiState.serverUrl.isBlank()) {
+            uiState = uiState.copy(actionFeedback = "Pair with your PC in Settings to load approvals.")
+            return
+        }
+        uiState = uiState.copy(approvalsLoading = true)
+        lifecycleScope.launch {
+            val res = apiClient.fetchPendingApprovals(uiState.serverUrl, uiState.authToken)
+            res.onSuccess { items ->
+                uiState = uiState.copy(pendingApprovals = items, approvalsLoading = false)
+            }.onFailure { exc ->
+                uiState = uiState.copy(
+                    approvalsLoading = false,
+                    actionFeedback = "Could not load approvals: ${exc.message}"
+                )
+            }
+        }
+    }
+
+    private fun resolveApproval(approvalId: String, approved: Boolean) {
+        lifecycleScope.launch {
+            val res = apiClient.resolveApproval(uiState.serverUrl, uiState.authToken, approvalId, approved)
+            res.onSuccess { msg ->
+                uiState = uiState.copy(
+                    actionFeedback = msg,
+                    pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == approvalId }
+                )
+            }.onFailure { exc ->
+                uiState = uiState.copy(actionFeedback = exc.message ?: "Approval update failed.")
+            }
+        }
+    }
+
+    private fun wakeLaptop() {
+        wake_laptop(uiState.pcMacAddress, "255.255.255.255", uiState.serverUrl)
+    }
+
+    private fun wake_laptop(macAddress: String, broadcastIp: String, wsUrl: String) {
+        lifecycleScope.launch {
+            val res = apiClient.sendWakeOnLan(macAddress, broadcastIp)
+            res.onSuccess { msg ->
+                uiState = uiState.copy(actionFeedback = msg)
+                val base = JarvisEndpoints.normalizeHttpBase(wsUrl)
+                if (base != null) {
+                    val check = apiClient.runSystemCheck(base, uiState.authToken)
+                    if (check.isSuccess) {
+                        uiState = uiState.copy(actionFeedback = "PC Online.")
+                    }
                 }
+            }.onFailure { exc ->
+                uiState = uiState.copy(actionFeedback = exc.message)
             }
-            .setNegativeButton("Deny") { _, _ ->
-                if (!decided) {
-                    decided = true
-                    handler.removeCallbacksAndMessages(null)
-                    onDecision(false)
-                }
-            }
-            .create()
-        dialog.show()
-        handler.postDelayed({
-            if (!decided) {
-                decided = true
-                dialog.dismiss()
-                onDecision(false)
-            }
-        }, 30_000L)
+        }
     }
 
     private fun triggerRobotEmergencyStop(wsUrl: String, token: String) {
-        statusText.text = "Status: EMERGENCY STOP SENT!"
-        val base = buildHttpBase(wsUrl) ?: run {
-            statusText.text = "Status: Set Brain WS URL to send E-Stop."
+        uiState = uiState.copy(actionFeedback = "EMERGENCY STOP SENT!")
+        val base = JarvisEndpoints.normalizeHttpBase(wsUrl) ?: run {
+            uiState = uiState.copy(actionFeedback = "Set Server URL in Settings to send E-Stop.")
             return
         }
-        thread {
-            try {
-                val client = OkHttpClient.Builder()
-                    .connectTimeout(2, TimeUnit.SECONDS)
-                    .readTimeout(2, TimeUnit.SECONDS)
-                    .build()
-                val body = """{"reason":"Android red EMERGENCY STOP button tapped","source":"android"}"""
-                    .toRequestBody("application/json".toMediaType())
-                val reqBuilder = Request.Builder()
-                    .url("$base/api/robot/emergency-stop")
-                    .post(body)
-                if (token.isNotBlank()) {
-                    reqBuilder.addHeader("Authorization", "Bearer $token")
-                }
-                client.newCall(reqBuilder.build()).execute().use { resp ->
-                    runOnUiThread {
-                        statusText.text = if (resp.isSuccessful) {
-                            "Status: ROBOT E-STOP LATCHED (manual reset required)"
-                        } else {
-                            "Status: E-Stop HTTP ${resp.code}"
+        lifecycleScope.launch {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val client = OkHttpClient()
+                    val body = """{"reason":"Android EMERGENCY STOP button tapped","source":"android"}"""
+                        .toRequestBody("application/json".toMediaType())
+                    val reqBuilder = Request.Builder()
+                        .url("$base/api/robot/emergency-stop")
+                        .post(body)
+                    if (token.isNotBlank()) {
+                        reqBuilder.addHeader("Authorization", "Bearer $token")
+                    }
+                    client.newCall(reqBuilder.build()).execute().use { resp ->
+                        runOnUiThread {
+                            uiState = uiState.copy(
+                                actionFeedback = if (resp.isSuccessful) {
+                                    "ROBOT E-STOP LATCHED (manual reset required)"
+                                } else {
+                                    "E-Stop HTTP ${resp.code}"
+                                }
+                            )
                         }
                     }
+                } catch (exc: Exception) {
+                    runOnUiThread {
+                        uiState = uiState.copy(actionFeedback = "E-Stop error: ${exc.message}")
+                    }
                 }
-            } catch (exc: Exception) {
-                runOnUiThread { statusText.text = "Status: E-Stop error: ${exc.message}" }
             }
         }
     }
 
-    private fun notifyServerPauseState(
-        wsUrl: String,
-        token: String,
-        deviceId: String,
-        paused: Boolean
-    ) {
-        val base = buildHttpBase(wsUrl) ?: return
-        if (token.isBlank()) {
-            statusText.text = if (paused) "Status: Paused (local)" else "Status: Active (local)"
-            return
+    private fun toggleMeetingScribe() {
+        meetingRecording = !meetingRecording
+        val cmd = if (meetingRecording) "Start meeting scribe" else "Stop meeting scribe"
+        uiState = uiState.copy(
+            actionFeedback = if (meetingRecording) "Starting Meeting Scribe on PC…" else "Stopping Meeting Scribe…"
+        )
+        sendPrompt(cmd)
+    }
+
+    private fun runSystemCheck() {
+        lifecycleScope.launch {
+            uiState = uiState.copy(actionFeedback = "Running PC system check…")
+            val res = apiClient.runSystemCheck(uiState.serverUrl, uiState.authToken)
+            res.onSuccess { summary -> uiState = uiState.copy(actionFeedback = "System Check: $summary") }
+                .onFailure { exc -> uiState = uiState.copy(actionFeedback = "System Check failed: ${exc.message}") }
         }
-        thread {
-            try {
-                val client = OkHttpClient.Builder().connectTimeout(3, TimeUnit.SECONDS).build()
-                val body = """{"paused": $paused}""".toRequestBody("application/json".toMediaType())
-                val req = Request.Builder()
-                    .url("$base/team/devices/$deviceId/pause")
-                    .addHeader("Authorization", "Bearer $token")
-                    .post(body)
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    runOnUiThread {
-                        statusText.text = if (resp.isSuccessful) {
-                            if (paused) "Status: Paused (team requests blocked)" else "Status: Active"
-                        } else {
-                            "Status: Pause update failed (${resp.code})"
-                        }
-                    }
-                }
-            } catch (exc: Exception) {
-                runOnUiThread { statusText.text = "Status: Pause sync error: ${exc.message}" }
+    }
+
+    private fun analyzeCapturedPhoto() {
+        val bmp = uiState.capturedBitmap ?: return
+        uiState = uiState.copy(isVisionLoading = true, visionReply = "")
+        lifecycleScope.launch {
+            val b64 = bitmapToJpegBase64(bmp)
+            val res = apiClient.askVision(
+                rawServerUrl = uiState.serverUrl,
+                authToken = uiState.authToken,
+                imageBase64 = b64,
+                prompt = uiState.visionQuestion
+            )
+            res.onSuccess { reply ->
+                uiState = uiState.copy(visionReply = reply, isVisionLoading = false)
+            }.onFailure { exc ->
+                uiState = uiState.copy(
+                    visionReply = "Vision error: ${exc.message ?: "could not reach PC Brain"}",
+                    isVisionLoading = false
+                )
             }
         }
     }
 
-    private fun buildHttpBase(wsUrl: String): String? {
-        if (wsUrl.isBlank()) return null
-        val httpBase = wsUrl
-            .replaceFirst("wss://", "https://")
-            .replaceFirst("ws://", "http://")
-            .substringBefore("/ws/")
-            .trimEnd('/')
-        return if (httpBase.startsWith("http")) httpBase else null
+    private fun bitmapToJpegBase64(bitmap: Bitmap): String {
+        val stream = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 85, stream)
+        return Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
     }
 
-    private fun buildHealthUrl(wsUrl: String): String? {
-        val base = buildHttpBase(wsUrl) ?: return null
-        return "$base/health"
+    private fun withCameraPermission(onGranted: () -> Unit) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            onGranted()
+        } else {
+            pendingCameraAction = onGranted
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun refreshSystemPermissionFlags() {
+        val enabledServices = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ).orEmpty()
+        val accEnabled = enabledServices.contains(packageName, ignoreCase = true)
+        val notifEnabled = NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
+        uiState = uiState.copy(
+            accessibilityEnabled = accEnabled,
+            notificationShieldEnabled = notifEnabled
+        )
+    }
+
+    private fun loadLocalModelFromAppStorage() {
+        uiState = uiState.copy(localUiError = null)
+        val modelFile = LocalModelStorage.resolveModelFile(applicationContext)
+        if (modelFile == null) {
+            val expectedDir = LocalModelStorage.expectedExternalModelsDir(applicationContext).absolutePath
+            uiState = uiState.copy(
+                localUiError = "No .litertlm model found. Place ${LocalModelStorage.DEFAULT_MODEL_FILE} in $expectedDir"
+            )
+            return
+        }
+        localBrainManager.initializeAsync(modelFile.absolutePath)
+            .thenAccept { result ->
+                runOnUiThread {
+                    result.onFailure { exc ->
+                        uiState = uiState.copy(localUiError = exc.message ?: "Failed to load local model.")
+                    }
+                }
+            }
+    }
+
+    private fun registerNetworkCallbackForAutoSync() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        connectivityManager = cm
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                lifecycleScope.launch { hybridRouter.refreshConnectivityAndSync() }
+            }
+
+            override fun onLost(network: Network) {
+                lifecycleScope.launch { hybridRouter.refreshConnectivityAndSync() }
+            }
+        }
+        networkCallback = callback
+        try {
+            cm.registerNetworkCallback(NetworkRequest.Builder().build(), callback)
+        } catch (_: Exception) {
+            // Gracefully ignore if restricted.
+        }
     }
 
     private fun encryptedPrefs() = EncryptedSharedPreferences.create(

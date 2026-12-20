@@ -58,13 +58,24 @@ def build_qr_data_uri(payload: str) -> dict[str, Any]:
             "generator": "qrcode",
         }
     except Exception:  # noqa: BLE001
-        return {
-            "payload": payload,
-            "data_uri": "",
-            "format": "text_only",
-            "generator": "missing_qrcode_pkg",
-            "note": "Install 'qrcode' (pip install qrcode) for scannable SVG QR rendering.",
-        }
+        try:
+            from brain.qr_svg import build_svg_qr_data_uri
+
+            return {
+                "payload": payload,
+                "data_uri": build_svg_qr_data_uri(payload),
+                "format": "svg",
+                "generator": "builtin_qr_svg",
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("QR generation fallback failed: %s", exc)
+            return {
+                "payload": payload,
+                "data_uri": "",
+                "format": "text_only",
+                "generator": "missing_qrcode_pkg",
+                "note": "Install 'qrcode' (pip install qrcode) for scannable SVG QR rendering.",
+            }
 
 
 class FieldModeManager:
