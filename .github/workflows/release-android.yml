@@ -1,0 +1,93 @@
+name: Release Android
+
+on:
+  push:
+    tags:
+      - "android-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: true
+        default: "1.0.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve tag and version
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VER="$(echo "${{ inputs.version }}" | sed 's/^[vV]//')"
+            TAG="android-v${VER}"
+          else
+            TAG="${{ github.ref_name }}"
+            VER="${TAG#android-v}"
+          fi
+          if ! echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$'; then
+            echo "Invalid version format '$VER'. Expected semantic version like 1.0.0." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "Building Android release: tag=${TAG} version=${VER}"
+
+      - name: Set up Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Android APK (signed release if secrets exist, else debug)
+        working-directory: android_agent
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          mkdir -p ../release
+          TAG="${{ steps.meta.outputs.tag }}"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Signing secrets detected — building signed release APK."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > release.jks
+            cat > keystore.properties <<EOF
+          storeFile=release.jks
+          storePassword=${ANDROID_KEYSTORE_PASSWORD}
+          keyAlias=${ANDROID_KEY_ALIAS}
+          keyPassword=${ANDROID_KEY_PASSWORD}
+          EOF
+            ./gradlew testDebugUnitTest assembleRelease
+            cp app/build/outputs/apk/release/app-release.apk "../release/Jarvis-Android-${TAG}.apk"
+          else
+            echo "No Android signing secrets configured — building debug APK."
+            ./gradlew testDebugUnitTest assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk "../release/Jarvis-Android-${TAG}.apk"
+          fi
+          ls -lh "../release/Jarvis-Android-${TAG}.apk"
+
+      - name: Clean up temporary signing files
+        if: always()
+        working-directory: android_agent
+        run: rm -f release.jks keystore.properties
+
+      - name: Publish Android GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Jarvis Android ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release/Jarvis-Android-${{ steps.meta.outputs.tag }}.apk

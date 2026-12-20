@@ -210,14 +210,25 @@ def test_server_health_watchdog_restarts_and_logs_crash(tmp_path: Path) -> None:
 
 
 def test_update_checker_github_and_velopack_feeds() -> None:
-    """check_for_updates parses GitHub Releases & Velopack JSON and handles offline safely."""
-    assert is_newer_version("1.0.0", "v1.2.0") is True
-    assert is_newer_version("1.2.0", "1.2.0") is False
+    """check_for_updates filters strictly for windows-v* tags and ignores android-v* releases."""
+    assert is_newer_version("1.0.0", "windows-v1.2.0") is True
+    assert is_newer_version("1.2.0", "windows-v1.2.0") is False
 
+    # Single GitHub release with windows-v prefix succeeds; android-v is ignored
     gh_ver, gh_url, gh_notes = parse_update_feed(
-        {"tag_name": "v1.3.0", "html_url": "https://example.com/r/1.3.0", "body": "Bug fixes"}
+        {"tag_name": "windows-v1.3.0", "html_url": "https://example.com/r/1.3.0", "body": "Bug fixes"}
     )
     assert (gh_ver, gh_url, gh_notes) == ("1.3.0", "https://example.com/r/1.3.0", "Bug fixes")
+    assert parse_update_feed({"tag_name": "android-v9.9.9", "html_url": "https://example.com/a/9.9.9"}) == ("", "", "")
+
+    # GitHub releases LIST ignores newer Android release and selects highest non-draft Windows release
+    releases_list = [
+        {"tag_name": "android-v9.9.9", "html_url": "https://example.com/android", "body": "Android only"},
+        {"tag_name": "windows-v2.5.0", "draft": True, "html_url": "https://example.com/draft"},
+        {"tag_name": "windows-v1.4.0", "html_url": "https://example.com/win14", "body": "Windows 1.4"},
+        {"tag_name": "windows-v1.1.0", "html_url": "https://example.com/win11", "body": "Older"},
+    ]
+    assert parse_update_feed(releases_list) == ("1.4.0", "https://example.com/win14", "Windows 1.4")
 
     vp_ver, vp_url, vp_notes = parse_update_feed(
         {"TargetFullRelease": {"Version": "1.4.0", "FileName": "Jarvis-1.4.0.nupkg"}, "notes": "Faster"}
@@ -225,17 +236,18 @@ def test_update_checker_github_and_velopack_feeds() -> None:
     assert vp_ver == "1.4.0" and "1.4.0" in vp_url and vp_notes == "Faster"
 
     def _mock_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"tag_name": "v2.0.0", "html_url": "https://example.com/v2", "body": "Major"})
+        return httpx.Response(200, json=releases_list)
 
     with httpx.Client(transport=httpx.MockTransport(_mock_handler)) as client:
         res = check_for_updates(
             current_version="1.0.0",
-            feed_url="https://example.com/releases/latest",
+            feed_url="https://api.github.com/repos/shyamy1206-ux/Jarvis/releases",
             http_client=client,
         )
     assert res["ok"] is True
     assert res["update_available"] is True
-    assert res["latest_version"] == "2.0.0"
+    assert res["latest_version"] == "1.4.0"
+    assert res["release_url"] == "https://example.com/win14"
 
     unconfigured = check_for_updates(current_version="1.0.0", feed_url="")
     assert unconfigured["ok"] is True
