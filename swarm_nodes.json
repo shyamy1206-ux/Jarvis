@@ -1,0 +1,34 @@
+{
+  "pinned_llama_cpp_release": "b5200",
+  "model_name": "qwen2.5:32b-q4_k_m",
+  "model_path": "models/qwen2.5-32b-instruct-q4_k_m.gguf",
+  "host_memory_limit_mb": 16384,
+  "llama_server_bin": "llama-server",
+  "llama_server_host": "127.0.0.1",
+  "llama_server_port": 8080,
+  "default_rpc_port": 50052,
+  "default_health_port": 50053,
+  "health_timeout_seconds": 2.0,
+  "nodes": [
+    {
+      "node_id": "roommate_laptop_1",
+      "label": "Roommate Laptop 1",
+      "owner": "Roommate 1",
+      "host": "100.64.0.11",
+      "port": 50052,
+      "health_port": 50053,
+      "max_memory_mb": 16384,
+      "enabled": false
+    },
+    {
+      "node_id": "roommate_laptop_2",
+      "label": "Roommate Laptop 2",
+      "owner": "Roommate 2",
+      "host": "100.64.0.12",
+      "port": 50052,
+      "health_port": 50053,
+      "max_memory_mb": 10240,
+      "enabled": false
+    }
+  ]
+}

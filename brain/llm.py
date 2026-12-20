@@ -1,0 +1,2376 @@
+"""Gemini 3.5 Flash Lite voice agent with starter brain tools, Windows PC tools, and two-tier confirmation."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import httpx
+
+from brain.a2a_client import A2AClient
+from brain.ar_hologram import ARHologramManager
+from brain.briefing import run_morning_briefing
+from brain.cad_fabricator import CADFabricator
+from brain.config import Settings, get_settings
+from brain.device_hub import DeviceHub
+from brain.graph_memory import TemporalGraphMemory
+from brain.home_assistant import HomeAssistantTVController
+from brain.iot_mqtt import MQTTBridge
+from brain.knowledge_base import ProjectKnowledgeBase
+from brain.meeting_scribe import MeetingScribe
+from brain.language import (
+    build_confirmation_prompt,
+    detect_language,
+    sanitize_spoken_reply,
+    to_sarvam_tts_language,
+)
+from brain.memory import MemoryStore
+from brain.notifications import NotificationTriageEngine
+from brain.offline import OfflineOllamaFallback, is_connectivity_error
+from brain.overnight import OvernightEngine
+from brain.personas import PersonaManager
+from brain.robot_bridge import (
+    HARD_MAX_DURATION_SEC,
+    HARD_MAX_SPEED_PCT,
+    RobotBridge,
+    is_emergency_stop_utterance,
+)
+from brain.sandbox import CodeSandbox
+from brain.scenes import SceneRunner
+from brain.scheduler import ReminderScheduler
+from brain.skills_manager import SkillsManager
+from brain.study_coach import StudyCoach
+from brain.telemetry import estimate_tokens
+from brain.time_travel import TimeTravelWorkflowEngine
+from brain.workers import BackgroundJobManager
+from pc_agent.session import LOCKED_USER_MESSAGE, is_tool_blocked_while_locked, is_windows_locked
+from shared.protocol import LanguageCode
+from shared.safety import (
+    ConfirmationManager,
+    PendingAction,
+    SafetyGate,
+    ToolSpec,
+    ToolTier,
+    check_permanent_denylist,
+)
+
+logger = logging.getLogger(__name__)
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+VOICE_SYSTEM_INSTRUCTION = """You are JARVIS, a sharp, concise multilingual voice assistant controlling a Windows PC.
+
+Rules:
+1. Detect and match the user's spoken language/code-mix exactly: English, Marathi, Hindi, Hinglish, or Minglish.
+2. Keep spoken answers crisp and under 2 to 3 short sentences unless the user explicitly asks for detail.
+3. Never use markdown symbols (*, _, #, `, bullets, links, or code blocks) in spoken responses.
+4. Use structured tool calls whenever a time check, web search, or Windows PC action is requested.
+5. High-risk CONFIRM_REQUIRED tools are gated by the server ConfirmationManager. Never pretend they ran before confirmation.
+6. Never invent tool outputs; if a tool returns an error or the PC agent is offline, report it briefly and honestly in the user's language.
+"""
+
+
+def get_current_time() -> dict[str, str]:
+    """Return the real current IST and UTC time and date."""
+    now_utc = datetime.now(timezone.utc)
+    now_ist = now_utc.astimezone(IST)
+    return {
+        "ist_time": now_ist.strftime("%I:%M %p"),
+        "ist_date": now_ist.strftime("%A, %d %B %Y"),
+        "ist_iso": now_ist.isoformat(),
+        "utc_iso": now_utc.isoformat(),
+    }
+
+
+def web_search_summary(query: str, *, http_client: httpx.Client | None = None, timeout: float = 10.0) -> dict[str, Any]:
+    """Query DuckDuckGo Instant Answer API for a concise real web summary."""
+    cleaned_query = (query or "").strip()
+    if not cleaned_query:
+        raise ValueError("Search query must not be empty.")
+
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=timeout, follow_redirects=True)
+    try:
+        resp = client.get(
+            "https://api.duckduckgo.com/",
+            params={
+                "q": cleaned_query,
+                "format": "json",
+                "no_html": "1",
+                "skip_disambig": "1",
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Web search request failed: {exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError("Web search returned invalid JSON.") from exc
+    finally:
+        if owns_client:
+            client.close()
+
+    abstract = str(data.get("AbstractText") or "").strip()
+    answer = str(data.get("Answer") or "").strip()
+    heading = str(data.get("Heading") or "").strip()
+    source_url = str(data.get("AbstractURL") or "").strip()
+
+    if not abstract and not answer:
+        related = data.get("RelatedTopics") or []
+        for item in related:
+            if isinstance(item, dict) and item.get("Text"):
+                abstract = str(item["Text"]).strip()
+                source_url = str(item.get("FirstURL") or "").strip()
+                break
+
+    summary = answer or abstract
+    if not summary:
+        return {
+            "query": cleaned_query,
+            "found": False,
+            "summary": f"No instant summary found for '{cleaned_query}'.",
+            "source_url": "",
+        }
+
+    return {
+        "query": cleaned_query,
+        "found": True,
+        "heading": heading,
+        "summary": summary[:600],
+        "source_url": source_url,
+    }
+
+
+STARTER_TOOL_SPECS: dict[str, ToolSpec] = {
+    "get_current_time": ToolSpec(
+        name="get_current_time",
+        description="Get the current date and time in IST and UTC.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    "web_search_summary": ToolSpec(
+        name="web_search_summary",
+        description="Look up a concise factual summary from the web for a query.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Short search query."},
+            },
+            "required": ["query"],
+        },
+    ),
+}
+
+PC_TOOL_SPECS: dict[str, ToolSpec] = {
+    # apps.py (SAFE)
+    "open_application": ToolSpec(
+        name="open_application",
+        description="Open a Windows application (chrome, vscode, spotify, notepad, file explorer, calculator, or custom path).",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "app_name": {"type": "string", "description": "Application name or executable path."},
+            },
+            "required": ["app_name"],
+        },
+    ),
+    "list_running_apps": ToolSpec(
+        name="list_running_apps",
+        description="List currently running Windows applications with visible windows.",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    # system.py (SAFE)
+    "get_battery_and_cpu": ToolSpec(
+        name="get_battery_and_cpu",
+        description="Read Windows battery percentage, CPU usage, RAM, and disk free space.",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    "set_volume": ToolSpec(
+        name="set_volume",
+        description="Set Windows master volume level (0 to 100).",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "level": {"type": "integer", "description": "Volume percentage 0-100."},
+            },
+            "required": ["level"],
+        },
+    ),
+    "media_control": ToolSpec(
+        name="media_control",
+        description="Control Windows media playback (play, pause, next, prev, or mute).",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["play", "pause", "next", "prev", "mute"]},
+            },
+            "required": ["action"],
+        },
+    ),
+    "set_brightness": ToolSpec(
+        name="set_brightness",
+        description="Set Windows display brightness level (0 to 100).",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "level": {"type": "integer", "description": "Brightness percentage 0-100."},
+            },
+            "required": ["level"],
+        },
+    ),
+    # system.py (CONFIRM_REQUIRED)
+    "run_powershell": ToolSpec(
+        name="run_powershell",
+        description="Run a PowerShell command on Windows. Permanently rejects format/registry-wipe/shutdown-force commands.",
+        target="pc",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "PowerShell command string."},
+            },
+            "required": ["command"],
+        },
+    ),
+    "lock_or_shutdown": ToolSpec(
+        name="lock_or_shutdown",
+        description="Lock, sleep, restart, or shut down the Windows PC.",
+        target="pc",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["lock", "sleep", "restart", "shutdown"]},
+            },
+            "required": ["action"],
+        },
+    ),
+    "delete_file": ToolSpec(
+        name="delete_file",
+        description="Delete a single file on the Windows PC.",
+        target="pc",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute path to file."},
+            },
+            "required": ["path"],
+        },
+    ),
+    # browser.py (SAFE)
+    "browser_open_url": ToolSpec(
+        name="browser_open_url",
+        description="Open an HTTP or HTTPS URL in the Windows browser.",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "URL to open."},
+            },
+            "required": ["url"],
+        },
+    ),
+    "browser_search": ToolSpec(
+        name="browser_search",
+        description="Search Google or YouTube in the Windows browser.",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query."},
+                "engine": {"type": "string", "enum": ["google", "youtube"]},
+            },
+            "required": ["query"],
+        },
+    ),
+    "browser_extract_text": ToolSpec(
+        name="browser_extract_text",
+        description="Use Playwright to extract visible text from a web page URL.",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Target webpage URL."},
+            },
+            "required": ["url"],
+        },
+    ),
+    # gui.py (SAFE screenshot, CONFIRM_REQUIRED click/type)
+    "gui_screenshot": ToolSpec(
+        name="gui_screenshot",
+        description="Capture a screenshot of the active Windows screen.",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Optional filename."},
+            },
+            "required": [],
+        },
+    ),
+    "gui_type_text": ToolSpec(
+        name="gui_type_text",
+        description="Type text into the currently focused Windows window using PyAutoGUI.",
+        target="pc",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Text to type."},
+                "press_enter": {"type": "boolean", "description": "Press Enter after typing."},
+            },
+            "required": ["text"],
+        },
+    ),
+    "gui_click": ToolSpec(
+        name="gui_click",
+        description="Click screen coordinates using PyAutoGUI.",
+        target="pc",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "X screen coordinate."},
+                "y": {"type": "integer", "description": "Y screen coordinate."},
+                "button": {"type": "string", "enum": ["left", "right", "middle"]},
+            },
+            "required": ["x", "y"],
+        },
+    ),
+}
+
+MEMORY_TOOL_SPECS: dict[str, ToolSpec] = {
+    "remember_fact": ToolSpec(
+        name="remember_fact",
+        description="Store a persistent user preference, contact, project path, or custom fact in SQLite memory.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "Short unique fact key."},
+                "value": {"type": "string", "description": "Value to remember."},
+                "category": {"type": "string", "description": "Category (preference, contact, path, fact)."},
+            },
+            "required": ["key", "value"],
+        },
+    ),
+    "recall_facts": ToolSpec(
+        name="recall_facts",
+        description="Search or list remembered user facts from SQLite memory.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Optional search keyword."},
+            },
+            "required": [],
+        },
+    ),
+    "forget_fact": ToolSpec(
+        name="forget_fact",
+        description="Delete a stored fact from persistent SQLite memory.",
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "Fact key to forget."},
+            },
+            "required": ["key"],
+        },
+    ),
+}
+
+MULTI_DEVICE_AND_HOME_TOOL_SPECS: dict[str, ToolSpec] = {
+    "list_connected_devices": ToolSpec(
+        name="list_connected_devices",
+        description="List all paired devices (laptops, phones) that are currently online.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    "get_tv_status": ToolSpec(
+        name="get_tv_status",
+        description="Read status of an exposed Home Assistant Smart TV entity (media_player.*).",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "entity_id": {"type": "string", "description": "Home Assistant media_player entity ID."},
+            },
+            "required": ["entity_id"],
+        },
+    ),
+    "tv_media_control": ToolSpec(
+        name="tv_media_control",
+        description="Control an exposed Smart TV (play, pause, volume_up, volume_down, mute).",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "entity_id": {"type": "string", "description": "Home Assistant media_player entity ID."},
+                "action": {
+                    "type": "string",
+                    "enum": ["play", "pause", "volume_up", "volume_down", "mute"],
+                },
+            },
+            "required": ["entity_id", "action"],
+        },
+    ),
+    "tv_power": ToolSpec(
+        name="tv_power",
+        description="Turn an exposed Smart TV on or off via Home Assistant.",
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "entity_id": {"type": "string", "description": "Home Assistant media_player entity ID."},
+                "state": {"type": "string", "enum": ["turn_on", "turn_off"]},
+            },
+            "required": ["entity_id", "state"],
+        },
+    ),
+    "list_shared_files": ToolSpec(
+        name="list_shared_files",
+        description="List files strictly inside JARVIS_SHARED_DIR on a paired device.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "device_name": {"type": "string", "description": "Paired device ID (e.g., main_laptop)."},
+            },
+            "required": ["device_name"],
+        },
+    ),
+    "transfer_shared_file": ToolSpec(
+        name="transfer_shared_file",
+        description="Transfer a file strictly inside JARVIS_SHARED_DIR from source_device to target_device.",
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "source_device": {"type": "string", "description": "Source paired device ID."},
+                "target_device": {"type": "string", "description": "Target paired device ID."},
+                "filename": {"type": "string", "description": "Relative filename inside JARVIS_SHARED_DIR."},
+            },
+            "required": ["source_device", "target_device", "filename"],
+        },
+    ),
+    "explain_my_screen": ToolSpec(
+        name="explain_my_screen",
+        description="On-demand single screenshot explanation for the user's OWN screen only (blocked across roommates).",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "What to explain or debug on screen."},
+            },
+            "required": ["question"],
+        },
+    ),
+    "read_project_document": ToolSpec(
+        name="read_project_document",
+        description="Read and summarize a .pdf, .txt, .md, or .docx file strictly inside JARVIS_SHARED_DIR.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "filename": {"type": "string", "description": "Relative filename inside JARVIS_SHARED_DIR."},
+                "question": {"type": "string", "description": "Optional specific question about the document."},
+            },
+            "required": ["filename"],
+        },
+    ),
+}
+
+AUTOMATION_TOOL_SPECS: dict[str, ToolSpec] = {
+    "set_reminder": ToolSpec(
+        name="set_reminder",
+        description="Schedule a one-off or recurring reminder persisted in SQLite.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "description": "Reminder message."},
+                "run_at_iso": {"type": "string", "description": "ISO-8601 datetime in local timezone."},
+                "target_device": {"type": "string", "description": "Target device name (default pc)."},
+                "scope": {"type": "string", "enum": ["personal", "team"]},
+                "recurrence": {"type": "string", "description": "Optional 'cron:<expr>' or 'interval:<minutes>'."},
+            },
+            "required": ["message", "run_at_iso"],
+        },
+    ),
+    "list_reminders": ToolSpec(
+        name="list_reminders",
+        description="List scheduled reminders filtered by scope (personal or team).",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["personal", "team"]},
+            },
+            "required": [],
+        },
+    ),
+    "cancel_reminder": ToolSpec(
+        name="cancel_reminder",
+        description="Cancel a scheduled reminder by its ID.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "reminder_id": {"type": "string", "description": "Reminder ID to cancel."},
+            },
+            "required": ["reminder_id"],
+        },
+    ),
+    "run_morning_briefing": ToolSpec(
+        name="run_morning_briefing",
+        description="Speak a crisp 20-second morning summary (time, battery, today's reminders, team tasks).",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "language": {"type": "string", "enum": ["en", "hi", "mr"]},
+            },
+            "required": [],
+        },
+    ),
+    "run_scene": ToolSpec(
+        name="run_scene",
+        description="Run a named multi-step Scene macro from scenes.json (study_mode, project_mode, sleep_mode).",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "scene_name": {"type": "string", "description": "Scene name from scenes.json."},
+            },
+            "required": ["scene_name"],
+        },
+    ),
+    "search_project_knowledge": ToolSpec(
+        name="search_project_knowledge",
+        description="Search the indexed local Project Library (JARVIS_SHARED_DIR) and return top chunks with file and line citations.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "Question to search across indexed project files."},
+                "scope": {"type": "string", "enum": ["team", "personal"]},
+            },
+            "required": ["question"],
+        },
+    ),
+    "start_background_job": ToolSpec(
+        name="start_background_job",
+        description="Start a safe async Specialist Worker (researcher, code_reviewer, or project_planner) without blocking voice chat.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "worker_type": {"type": "string", "enum": ["researcher", "code_reviewer", "project_planner"]},
+                "goal": {"type": "string", "description": "Task goal for the worker."},
+            },
+            "required": ["worker_type", "goal"],
+        },
+    ),
+    "check_background_jobs": ToolSpec(
+        name="check_background_jobs",
+        description="Check the status and report paths of recent background specialist worker jobs.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    "cancel_background_job": ToolSpec(
+        name="cancel_background_job",
+        description="Cancel a running or queued background worker job by ID.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Background job ID to cancel."},
+            },
+            "required": ["job_id"],
+        },
+    ),
+    "set_gesture_mode": ToolSpec(
+        name="set_gesture_mode",
+        description=(
+            "Turn local offline webcam hand-gesture mode on or off (for example: 'Jarvis, gesture mode on'). "
+            "OFF by default for privacy; releases webcam immediately when turned off."
+        ),
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "enabled": {"type": "boolean", "description": "True to turn Gesture Mode ON, False to turn it OFF."},
+            },
+            "required": ["enabled"],
+        },
+    ),
+    "list_serial_ports": ToolSpec(
+        name="list_serial_ports",
+        description="List connected USB serial / COM ports for Arduino and ESP32 boards.",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    "read_serial_snapshot": ToolSpec(
+        name="read_serial_snapshot",
+        description="Read the latest N lines from a connected Arduino or ESP32 USB serial port.",
+        target="pc",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "port": {"type": "string", "description": "COM port name (e.g. COM3)."},
+                "baudrate": {"type": "integer", "description": "Baud rate (default 115200)."},
+                "lines": {"type": "integer", "description": "Maximum number of lines to read (default 20)."},
+            },
+            "required": ["port"],
+        },
+    ),
+    "send_serial_command": ToolSpec(
+        name="send_serial_command",
+        description="Send a short text command to a connected Arduino or ESP32 board over USB serial (requires confirmation).",
+        target="pc",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "port": {"type": "string", "description": "COM port name (e.g. COM3)."},
+                "command": {"type": "string", "description": "Short command text to send."},
+            },
+            "required": ["port", "command"],
+        },
+    ),
+    "get_sensor_readings": ToolSpec(
+        name="get_sensor_readings",
+        description="Read cached live IoT sensor values from subscribed MQTT topics.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "topic_filter": {"type": "string", "description": "MQTT wildcard filter (default project/sensors/#)."},
+            },
+            "required": [],
+        },
+    ),
+    "set_sensor_alert": ToolSpec(
+        name="set_sensor_alert",
+        description="Register a one-shot spoken alert if a live MQTT sensor crosses a threshold.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "sensor_topic": {"type": "string", "description": "Exact or wildcard MQTT sensor topic."},
+                "threshold": {"type": "number", "description": "Numeric threshold value."},
+                "condition": {"type": "string", "enum": ["above", "below", "gte", "lte"]},
+            },
+            "required": ["sensor_topic", "threshold", "condition"],
+        },
+    ),
+    "publish_device_command": ToolSpec(
+        name="publish_device_command",
+        description="Publish an MQTT control command to switch a relay, motor, or LED on an ESP32 (requires confirmation).",
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "MQTT command topic."},
+                "payload": {"type": "string", "description": "Command payload (e.g. ON, OFF, 1, 0)."},
+            },
+            "required": ["topic", "payload"],
+        },
+    ),
+    "start_meeting": ToolSpec(
+        name="start_meeting",
+        description="Announce 'Meeting recording started', show Dashboard banner, and start recording a team meeting.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Short meeting title."},
+            },
+            "required": ["title"],
+        },
+    ),
+    "stop_meeting": ToolSpec(
+        name="stop_meeting",
+        description="Stop the active meeting, save Markdown notes, delete raw temp audio, and ask before saving tasks.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    "save_meeting_action_items": ToolSpec(
+        name="save_meeting_action_items",
+        description="Copy extracted meeting action items to the shared team board and set reminders (requires confirmation).",
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "meeting_id": {"type": "string", "description": "Meeting ID returned by stop_meeting."},
+            },
+            "required": ["meeting_id"],
+        },
+    ),
+    "set_personality_mode": ToolSpec(
+        name="set_personality_mode",
+        description="Switch JARVIS personality mode ('default', 'study_buddy', or 'demo_mode'). Saved in SQLite.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["default", "study_buddy", "demo_mode"]},
+            },
+            "required": ["mode"],
+        },
+    ),
+    "run_analysis_script": ToolSpec(
+        name="run_analysis_script",
+        description="Write and run a safe sandboxed Python script for calculations or Matplotlib charts (up to 3 self-healing retries).",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "task_description": {"type": "string", "description": "Calculation or chart goal."},
+                "input_filename": {"type": "string", "description": "Optional CSV/JSON filename inside JARVIS_SHARED_DIR."},
+            },
+            "required": ["task_description"],
+        },
+    ),
+    "run_system_diagnostics": ToolSpec(
+        name="run_system_diagnostics",
+        description="Run a plain-English self-checkup across AI Brain, voice, audio, database, storage, and connected devices.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    "draft_new_skill": ToolSpec(
+        name="draft_new_skill",
+        description="Draft a reusable Markdown skill recipe (approved: false) and queue it for user approval on the Dashboard.",
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "description": {"type": "string"},
+                "steps_markdown": {"type": "string"},
+                "scope": {"type": "string", "enum": ["personal", "team"]},
+                "trigger_phrases": {"type": "array", "items": {"type": "string"}},
+                "allowed_tools": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["name", "description", "steps_markdown"],
+        },
+    ),
+    "list_skills": ToolSpec(
+        name="list_skills",
+        description="List approved reusable skills available in the given scope ('team' or 'personal').",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["team", "personal"]},
+            },
+            "required": [],
+        },
+    ),
+    "delete_skill": ToolSpec(
+        name="delete_skill",
+        description="Delete an outdated skill file from skills/ (requires confirmation).",
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+            },
+            "required": ["name"],
+        },
+    ),
+    "record_fact_update": ToolSpec(
+        name="record_fact_update",
+        description="Record a changing project or personal fact into the temporal knowledge graph (expires older conflicting edges automatically).",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "statement": {"type": "string", "description": "Natural-language fact update (e.g. 'Demo moved to Thursday')."},
+                "scope": {"type": "string", "enum": ["team", "personal"]},
+            },
+            "required": ["statement"],
+        },
+    ),
+    "ask_fact_history": ToolSpec(
+        name="ask_fact_history",
+        description="Query currently active facts (valid_until IS NULL) or the full change timeline for an entity.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "entity_name": {"type": "string"},
+                "include_past": {"type": "boolean"},
+                "scope": {"type": "string", "enum": ["team", "personal"]},
+            },
+            "required": ["entity_name"],
+        },
+    ),
+    "ask_teammate_agent": ToolSpec(
+        name="ask_teammate_agent",
+        description="Query a trusted teammate's separate JARVIS instance over A2A (team-safe skills only, zero private data).",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "peer_name": {"type": "string", "description": "Trusted peer name from a2a_peers.json."},
+                "question": {"type": "string", "description": "Team project question or availability check."},
+                "skill": {"type": "string", "enum": ["check_project_status", "check_availability", "propose_handoff"]},
+            },
+            "required": ["peer_name", "question"],
+        },
+    ),
+    "project_hologram": ToolSpec(
+        name="project_hologram",
+        description="Generate or load a safe 3D AR hologram (.glb from JARVIS_SHARED_DIR/models/ or declarative Three.js scene) and project it to the Android WebXR AR viewer (/dashboard/ar).",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "description": {"type": "string", "description": "What 3D object or architecture hologram to display."},
+                "model_filename": {"type": "string", "description": "Optional .glb filename directly inside JARVIS_SHARED_DIR/models/."},
+            },
+            "required": ["description"],
+        },
+    ),
+    "schedule_overnight_job": ToolSpec(
+        name="schedule_overnight_job",
+        description=(
+            "Schedule a checkpointed autonomous overnight research/analysis job inside a locked read-only sandbox "
+            "(shows planned scope and time limit before starting; ALWAYS requires confirmation)."
+        ),
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "description": "Research or analysis goal to run overnight."},
+                "start_time_iso": {"type": "string", "description": "Optional ISO-8601 start timestamp."},
+            },
+            "required": ["goal"],
+        },
+    ),
+    "get_overnight_job_status": ToolSpec(
+        name="get_overnight_job_status",
+        description="Get checkpoint progress, verification notes, and report path for an overnight job.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Overnight job ID."},
+            },
+            "required": ["job_id"],
+        },
+    ),
+    "pause_overnight_job": ToolSpec(
+        name="pause_overnight_job",
+        description="Pause a running or scheduled overnight job cleanly at its last SQLite checkpoint.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Overnight job ID to pause."},
+            },
+            "required": ["job_id"],
+        },
+    ),
+    "resume_overnight_job": ToolSpec(
+        name="resume_overnight_job",
+        description="Resume a paused or interrupted overnight job from its last saved SQLite checkpoint.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Overnight job ID to resume."},
+            },
+            "required": ["job_id"],
+        },
+    ),
+    "cancel_overnight_job": ToolSpec(
+        name="cancel_overnight_job",
+        description="Instantly cancel a scheduled, paused, or running overnight job.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "description": "Overnight job ID to cancel."},
+            },
+            "required": ["job_id"],
+        },
+    ),
+    "generate_study_cards": ToolSpec(
+        name="generate_study_cards",
+        description="Pull relevant facts from JARVIS_SHARED_DIR (Milestone 16 search) and create short FSRS viva Q&A cards with file citations.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "Study topic to search and build viva flashcards for."},
+                "count": {"type": "integer", "description": "Number of Q&A cards to create (default 5)."},
+                "language": {"type": "string", "enum": ["en", "mr", "hi"]},
+                "scope": {"type": "string", "enum": ["personal", "team"]},
+            },
+            "required": ["topic"],
+        },
+    ),
+    "start_viva_session": ToolSpec(
+        name="start_viva_session",
+        description="Start a spoken Study & Viva quiz asking due FSRS cards one by one in English, Marathi, or Hindi with 2-sentence feedback and rating.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "Optional topic filter; omit to quiz all due cards."},
+                "max_questions": {"type": "integer", "description": "Maximum due cards to ask (default 5)."},
+                "language": {"type": "string", "enum": ["en", "mr", "hi"]},
+            },
+            "required": [],
+        },
+    ),
+    "get_study_progress": ToolSpec(
+        name="get_study_progress",
+        description="Report how many FSRS flashcards are due today, weak topics to revise, and current study streak.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+    "summarize_missed_notifications": ToolSpec(
+        name="summarize_missed_notifications",
+        description="Speak a clean grouped summary of missed batched notifications in English, Marathi, or Hindi and auto-prune items older than 24 hours.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "language": {
+                    "type": "string",
+                    "enum": ["en", "mr", "hi"],
+                    "description": "Output language for the spoken summary.",
+                },
+                "mark_summarized": {
+                    "type": "boolean",
+                    "description": "Optional flag to mark returned notifications as summarized.",
+                },
+            },
+            "required": [],
+        },
+    ),
+    "add_vip_contact": ToolSpec(
+        name="add_vip_contact",
+        description="Add a contact name to vip_contacts in notification_rules.json so their alerts trigger URGENT priority.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Contact name to mark as VIP."},
+            },
+            "required": ["name"],
+        },
+    ),
+    "mute_app_notifications": ToolSpec(
+        name="mute_app_notifications",
+        description="Add an app name to muted_apps in notification_rules.json so its notifications batch silently as low-priority.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "app_name": {"type": "string", "description": "App display name to mute."},
+            },
+            "required": ["app_name"],
+        },
+    ),
+    "list_workflow_checkpoints": ToolSpec(
+        name="list_workflow_checkpoints",
+        description="List the numbered SQLite checkpoint timeline and branches for a multi-step workflow thread.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "thread_id": {"type": "string", "description": "Workflow thread ID to inspect."},
+            },
+            "required": ["thread_id"],
+        },
+    ),
+    "fork_workflow_from_step": ToolSpec(
+        name="fork_workflow_from_step",
+        description=(
+            "Fork a checkpointed workflow from a past step number with a correction, "
+            "keeping the original branch intact and comparing new vs old results."
+        ),
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "thread_id": {"type": "string", "description": "Workflow thread ID to fork."},
+                "step_number": {"type": "integer", "description": "1-based step number (1=Plan, 2=Research, 3=Draft, 4=Verify)."},
+                "correction_text": {"type": "string", "description": "Assumption change or correction to apply at that step."},
+            },
+            "required": ["thread_id", "step_number", "correction_text"],
+        },
+    ),
+    "design_3d_part": ToolSpec(
+        name="design_3d_part",
+        description=(
+            "Generate a variable-driven parametric 3D part in Python build123d (millimeter dimensions), "
+            "run it inside the isolated sandbox with up to 3 self-fix attempts, export .stl/.step/.glb into "
+            "JARVIS_SHARED_DIR/cad/<part_name>/, and report exact mm bounding box and cm^3 volume."
+        ),
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string",
+                    "description": "Part geometry and millimeter dimensions (e.g. 'L-bracket 60x40x30 mm, 4 mm thick, two 5 mm holes').",
+                },
+                "part_name": {
+                    "type": "string",
+                    "description": "Short safe part slug (e.g. 'sensor_bracket').",
+                },
+            },
+            "required": ["description", "part_name"],
+        },
+    ),
+    # Milestone 43: Physical Robot Bridge (strictly capped, E-Stop always SAFE & instant)
+    "move_robot": ToolSpec(
+        name="move_robot",
+        description=(
+            f"Move the wheeled rover in a bounded direction with hard code caps "
+            f"(speed_pct <= {int(HARD_MAX_SPEED_PCT)}, duration_sec <= {HARD_MAX_DURATION_SEC}). "
+            "Auto-stops when the timer expires. CONFIRM_REQUIRED unless 5-minute Live Lab Test Mode is active."
+        ),
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "direction": {
+                    "type": "string",
+                    "enum": ["forward", "backward", "left", "right", "strafe_left", "strafe_right", "stop"],
+                    "description": "Motion direction.",
+                },
+                "speed_pct": {
+                    "type": "number",
+                    "description": "Speed percentage (0-50 max; higher values are clamped).",
+                },
+                "duration_sec": {
+                    "type": "number",
+                    "description": "Duration in seconds (>0 to 3.0 max; auto-stops when timer ends).",
+                },
+            },
+            "required": ["direction", "speed_pct", "duration_sec"],
+        },
+    ),
+    "move_servo": ToolSpec(
+        name="move_servo",
+        description=(
+            "Move a robotic arm or pan/tilt servo joint to an angle clamped to safe joint min/max bounds. "
+            "CONFIRM_REQUIRED unless 5-minute Live Lab Test Mode is active."
+        ),
+        target="brain",
+        safety_level=ToolTier.CONFIRM_REQUIRED,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "joint_name": {
+                    "type": "string",
+                    "description": "Joint name (base, shoulder, elbow, wrist, gripper, pan, tilt).",
+                },
+                "angle_deg": {
+                    "type": "number",
+                    "description": "Target angle in degrees (clamped to joint safe bounds).",
+                },
+            },
+            "required": ["joint_name", "angle_deg"],
+        },
+    ),
+    "robot_emergency_stop": ToolSpec(
+        name="robot_emergency_stop",
+        description="Immediate zero-confirmation Emergency Stop that sends a zero-velocity packet and locks robot motion until manual reset.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Optional reason for stopping."},
+            },
+            "required": [],
+        },
+    ),
+    "get_robot_status": ToolSpec(
+        name="get_robot_status",
+        description="Return current robot backend, virtual pose (x, y, heading), servo angles, lab mode status, and E-Stop state.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={"type": "object", "properties": {}, "required": []},
+    ),
+}
+
+ALL_VOICE_TOOL_SPECS: dict[str, ToolSpec] = {
+    **STARTER_TOOL_SPECS,
+    **MEMORY_TOOL_SPECS,
+    **MULTI_DEVICE_AND_HOME_TOOL_SPECS,
+    **AUTOMATION_TOOL_SPECS,
+    **PC_TOOL_SPECS,
+}
+
+# Harmless Q&A tools allowed for unrecognized 'guest' voices (ZERO device/file/memory access)
+GUEST_ALLOWED_TOOLS: frozenset[str] = frozenset({"get_current_time", "web_search_summary"})
+
+# Team-scoped tools allowed when a verified 'teammate' speaks
+TEAMMATE_VOICE_ALLOWED_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_current_time",
+        "web_search_summary",
+        "list_connected_devices",
+        "list_shared_files",
+        "read_project_document",
+        "search_project_knowledge",
+        "recall_facts",
+        "remember_fact",
+        "list_reminders",
+        "set_reminder",
+        "list_skills",
+        "record_fact_update",
+        "ask_fact_history",
+    }
+)
+
+
+@dataclass
+class VoiceLLMResult:
+    """Structured output returned by VoiceLLMAgent."""
+
+    assistant_text: str
+    detected_language: LanguageCode
+    language_code: str
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    confirmation_required: bool = False
+    pending_confirmation: dict[str, Any] | None = None
+    offline_mode: bool = False
+    error: str | None = None
+    llm_ms: float = 0.0
+    tool_ms: float = 0.0
+    provider: str = "gemini"
+    estimated_tokens: int = 0
+
+
+class VoiceLLMAgent:
+    """Gemini 3.5 Flash Lite agent with two-tier confirmation, SQLite memory, PC dispatch, and Ollama fallback."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        genai_client: Any | None = None,
+        search_http_client: httpx.Client | None = None,
+        device_hub: DeviceHub | None = None,
+        confirmation_manager: ConfirmationManager | None = None,
+        memory_store: MemoryStore | None = None,
+        offline_fallback: OfflineOllamaFallback | None = None,
+        is_locked_fn: Any | None = None,
+        hass_controller: HomeAssistantTVController | None = None,
+        scheduler: ReminderScheduler | None = None,
+        scene_runner: SceneRunner | None = None,
+        knowledge_base: ProjectKnowledgeBase | None = None,
+        worker_manager: BackgroundJobManager | None = None,
+        gesture_toggle_fn: Any | None = None,
+        mqtt_bridge: MQTTBridge | None = None,
+        meeting_scribe: MeetingScribe | None = None,
+        persona_manager: PersonaManager | None = None,
+        code_sandbox: CodeSandbox | None = None,
+        diagnostics_fn: Any | None = None,
+        skills_manager: SkillsManager | None = None,
+        graph_memory: TemporalGraphMemory | None = None,
+        a2a_client: A2AClient | None = None,
+        ar_hologram: ARHologramManager | None = None,
+        overnight_engine: OvernightEngine | None = None,
+        study_coach: StudyCoach | None = None,
+        notification_engine: NotificationTriageEngine | None = None,
+        time_travel_engine: TimeTravelWorkflowEngine | None = None,
+        cad_fabricator: CADFabricator | None = None,
+        robot_bridge: RobotBridge | None = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self._client = genai_client
+        self._search_http_client = search_http_client
+        self.device_hub = device_hub
+        self.memory = memory_store
+        self.offline = offline_fallback or OfflineOllamaFallback(self.settings)
+        self.hass = hass_controller or HomeAssistantTVController(self.settings)
+        self.scheduler = scheduler
+        self.scene_runner = scene_runner or SceneRunner()
+        self.knowledge_base = knowledge_base
+        self.workers = worker_manager
+        self._gesture_toggle_fn = gesture_toggle_fn
+        self.mqtt = mqtt_bridge or MQTTBridge(self.settings)
+        self.robot = robot_bridge or RobotBridge(self.settings, mqtt_bridge=self.mqtt)
+        self.meeting_scribe = meeting_scribe
+        self.personas = persona_manager
+        self.sandbox = code_sandbox
+        self._diagnostics_fn = diagnostics_fn
+        self.skills = skills_manager
+        self.graph_memory = graph_memory
+        self.a2a_client = a2a_client
+        self.ar_hologram = ar_hologram
+        self.overnight = overnight_engine
+        self.study_coach = study_coach
+        self.notifications = notification_engine
+        self.time_travel = time_travel_engine
+        self.cad_fabricator = cad_fabricator
+        self._is_locked_fn = is_locked_fn or is_windows_locked
+        self.safety_gate = SafetyGate(ALL_VOICE_TOOL_SPECS)
+        self.confirmations = confirmation_manager or ConfirmationManager(ttl_seconds=60.0)
+
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        if not self.settings.gemini_api_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured. Set it in .env.")
+        from google import genai
+
+        self._client = genai.Client(api_key=self.settings.gemini_api_key)
+        return self._client
+
+    def _build_tools(self) -> list[Any]:
+        declarations = [
+            {
+                "name": spec.name,
+                "description": f"[{spec.target.upper()} | {spec.safety_level.value}] {spec.description}",
+                "parameters": spec.parameters_schema,
+            }
+            for spec in ALL_VOICE_TOOL_SPECS.values()
+        ]
+        try:
+            from google.genai import types
+
+            return [types.Tool(function_declarations=declarations)]
+        except Exception:  # noqa: BLE001
+            return [{"function_declarations": declarations}]
+
+    def _extract_function_calls(self, response: Any) -> list[tuple[str, dict[str, Any]]]:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        direct_calls = getattr(response, "function_calls", None)
+        if direct_calls:
+            for fc in direct_calls:
+                name = getattr(fc, "name", None)
+                args = dict(getattr(fc, "args", None) or {})
+                if name:
+                    calls.append((name, args))
+            return calls
+
+        for candidate in getattr(response, "candidates", None) or []:
+            content = getattr(candidate, "content", None)
+            for part in getattr(content, "parts", None) or []:
+                fc = getattr(part, "function_call", None)
+                if fc and getattr(fc, "name", None):
+                    calls.append((fc.name, dict(getattr(fc, "args", None) or {})))
+        return calls
+
+    async def execute_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a brain or PC tool (never bypasses permanent deny-list)."""
+        spec = ALL_VOICE_TOOL_SPECS.get(tool_name)
+        tier = spec.safety_level if spec else ToolTier.CONFIRM_REQUIRED
+
+        if tool_name == "run_powershell":
+            denied = check_permanent_denylist(str(arguments.get("command", "")))
+            if denied:
+                return {
+                    "name": tool_name,
+                    "args": arguments,
+                    "safety_level": tier.value,
+                    "ok": False,
+                    "output": None,
+                    "error": denied,
+                }
+
+        if spec is None:
+            return {
+                "name": tool_name,
+                "args": arguments,
+                "safety_level": tier.value,
+                "ok": False,
+                "output": None,
+                "error": f"Unknown tool '{tool_name}'.",
+            }
+
+        if spec.target == "brain":
+            try:
+                if tool_name == "get_current_time":
+                    output = get_current_time()
+                elif tool_name == "web_search_summary":
+                    output = web_search_summary(
+                        str(arguments.get("query", "")),
+                        http_client=self._search_http_client,
+                    )
+                elif tool_name == "remember_fact":
+                    if self.memory is None:
+                        raise RuntimeError("Persistent memory store is not configured.")
+                    output = self.memory.remember_fact(
+                        str(arguments["key"]),
+                        str(arguments["value"]),
+                        str(arguments.get("category", "general")),
+                    )
+                elif tool_name == "recall_facts":
+                    if self.memory is None:
+                        raise RuntimeError("Persistent memory store is not configured.")
+                    output = {"facts": self.memory.recall_facts(str(arguments.get("query", "")))}
+                elif tool_name == "forget_fact":
+                    if self.memory is None:
+                        raise RuntimeError("Persistent memory store is not configured.")
+                    key = str(arguments["key"])
+                    removed = self.memory.forget_fact(key)
+                    if not removed:
+                        raise KeyError(f"No stored fact found for key '{key}'.")
+                    output = {"deleted": key}
+                elif tool_name == "list_connected_devices":
+                    if self.device_hub is None:
+                        output = {"devices": []}
+                    elif hasattr(self.device_hub, "list_connected_summary"):
+                        output = {"devices": await self.device_hub.list_connected_summary()}
+                    else:
+                        devs = await self.device_hub.list_devices()
+                        output = {"devices": [d.model_dump(mode="json") for d in devs]}
+                elif tool_name == "get_tv_status":
+                    output = await self.hass.get_tv_status(str(arguments["entity_id"]))
+                elif tool_name == "tv_media_control":
+                    output = await self.hass.tv_media_control(
+                        str(arguments["entity_id"]),
+                        str(arguments["action"]),
+                    )
+                elif tool_name == "tv_power":
+                    output = await self.hass.tv_power(
+                        str(arguments["entity_id"]),
+                        str(arguments["state"]),
+                    )
+                elif tool_name == "list_shared_files":
+                    if self.device_hub is None:
+                        raise RuntimeError("No device router is configured.")
+                    dev_name = str(arguments.get("device_name", "pc")).strip()
+                    res = await self.device_hub.dispatch_tool(
+                        target=dev_name,
+                        tool_name="list_shared_files",
+                        arguments={},
+                        safety_level=ToolTier.SAFE,
+                        confirmed=False,
+                    )
+                    if not res.ok:
+                        raise RuntimeError(res.error or f"Failed to list shared files on '{dev_name}'.")
+                    output = {"device_name": dev_name, **(res.output or {})}
+                elif tool_name == "transfer_shared_file":
+                    if self.device_hub is None:
+                        raise RuntimeError("No device router is configured.")
+                    src = str(arguments["source_device"]).strip()
+                    dst = str(arguments["target_device"]).strip()
+                    filename = str(arguments["filename"]).strip()
+                    read_res = await self.device_hub.dispatch_tool(
+                        target=src,
+                        tool_name="read_shared_file",
+                        arguments={"filename": filename},
+                        safety_level=ToolTier.SAFE,
+                        confirmed=False,
+                    )
+                    if not read_res.ok or not isinstance(read_res.output, dict):
+                        raise RuntimeError(read_res.error or f"Failed to read '{filename}' from '{src}'.")
+                    write_res = await self.device_hub.dispatch_tool(
+                        target=dst,
+                        tool_name="write_shared_file",
+                        arguments={
+                            "filename": read_res.output["filename"],
+                            "content_base64": read_res.output["content_base64"],
+                        },
+                        safety_level=ToolTier.CONFIRM_REQUIRED,
+                        confirmed=True,
+                    )
+                    if not write_res.ok:
+                        raise RuntimeError(write_res.error or f"Failed to write '{filename}' to '{dst}'.")
+                    output = {
+                        "source_device": src,
+                        "target_device": dst,
+                        "filename": read_res.output["filename"],
+                        "size_bytes": read_res.output["size_bytes"],
+                    }
+                elif tool_name == "read_project_document":
+                    from pc_agent.tools.study_helper import read_project_document
+
+                    output = read_project_document(
+                        str(arguments["filename"]),
+                        str(arguments.get("question", "Summarize the key points of this document.")),
+                        shared_dir=self.settings.jarvis_shared_dir,
+                    )
+                elif tool_name == "set_reminder":
+                    if self.scheduler is None:
+                        raise RuntimeError("Reminder scheduler is not configured.")
+                    output = self.scheduler.set_reminder(
+                        str(arguments["message"]),
+                        str(arguments["run_at_iso"]),
+                        target_device=str(arguments.get("target_device", "pc")),
+                        scope=str(arguments.get("scope", "personal")),
+                        recurrence=arguments.get("recurrence"),
+                    )
+                elif tool_name == "list_reminders":
+                    if self.scheduler is None:
+                        raise RuntimeError("Reminder scheduler is not configured.")
+                    output = {
+                        "reminders": self.scheduler.list_reminders(
+                            scope=str(arguments.get("scope", "personal"))
+                        )
+                    }
+                elif tool_name == "cancel_reminder":
+                    if self.scheduler is None:
+                        raise RuntimeError("Reminder scheduler is not configured.")
+                    rid = str(arguments["reminder_id"])
+                    ok_del = self.scheduler.cancel_reminder(rid)
+                    if not ok_del:
+                        raise KeyError(f"Reminder '{rid}' not found or already cancelled/fired.")
+                    output = {"cancelled": rid}
+                elif tool_name == "run_morning_briefing":
+                    output = run_morning_briefing(
+                        memory_store=self.memory,
+                        scheduler=self.scheduler,
+                        overnight_engine=self.overnight,
+                        language=str(arguments.get("language", "en")),
+                    )
+                elif tool_name == "run_scene":
+                    output = await self.scene_runner.run_scene(
+                        str(arguments["scene_name"]),
+                        safety_gate=self.safety_gate,
+                        execute_step=lambda t_name, t_args: self.execute_tool(
+                            t_name, t_args, confirmed=False
+                        ),
+                    )
+                elif tool_name == "search_project_knowledge":
+                    if self.knowledge_base is None:
+                        raise RuntimeError("Project knowledge base is not configured.")
+                    output = self.knowledge_base.search_project_knowledge(
+                        str(arguments["question"]),
+                        scope=str(arguments.get("scope", "team")),
+                    )
+                elif tool_name == "start_background_job":
+                    if self.workers is None:
+                        raise RuntimeError("Background worker manager is not configured.")
+                    output = self.workers.start_background_job(
+                        str(arguments["worker_type"]),
+                        str(arguments["goal"]),
+                    )
+                elif tool_name == "check_background_jobs":
+                    if self.workers is None:
+                        raise RuntimeError("Background worker manager is not configured.")
+                    output = {"jobs": self.workers.check_background_jobs()}
+                elif tool_name == "cancel_background_job":
+                    if self.workers is None:
+                        raise RuntimeError("Background worker manager is not configured.")
+                    res = await self.workers.cancel_background_job(str(arguments["job_id"]))
+                    if not res["ok"]:
+                        raise KeyError(res["error"])
+                    output = res
+                elif tool_name == "set_gesture_mode":
+                    if self._gesture_toggle_fn is None:
+                        raise RuntimeError("Gesture controller is not configured on this Brain.")
+                    enabled = bool(arguments.get("enabled", False))
+                    maybe_res = self._gesture_toggle_fn(enabled)
+                    if hasattr(maybe_res, "__await__"):
+                        maybe_res = await maybe_res
+                    output = maybe_res
+                elif tool_name == "get_sensor_readings":
+                    output = self.mqtt.get_sensor_readings(
+                        str(arguments.get("topic_filter", "project/sensors/#"))
+                    )
+                elif tool_name == "set_sensor_alert":
+                    output = self.mqtt.set_sensor_alert(
+                        str(arguments["sensor_topic"]),
+                        float(arguments["threshold"]),
+                        str(arguments.get("condition", "above")),
+                    )
+                elif tool_name == "publish_device_command":
+                    output = await self.mqtt.publish_device_command(
+                        str(arguments["topic"]),
+                        str(arguments.get("payload", "")),
+                        confirmed=confirmed,
+                    )
+                elif tool_name == "start_meeting":
+                    if self.meeting_scribe is None:
+                        raise RuntimeError("Meeting scribe is not configured.")
+                    output = await self.meeting_scribe.start_meeting(str(arguments.get("title", "")))
+                elif tool_name == "stop_meeting":
+                    if self.meeting_scribe is None:
+                        raise RuntimeError("Meeting scribe is not configured.")
+                    output = await self.meeting_scribe.stop_meeting()
+                elif tool_name == "save_meeting_action_items":
+                    if self.meeting_scribe is None:
+                        raise RuntimeError("Meeting scribe is not configured.")
+                    output = self.meeting_scribe.apply_meeting_actions(
+                        str(arguments.get("meeting_id", "")),
+                        confirmed=confirmed,
+                    )
+                elif tool_name == "set_personality_mode":
+                    if self.personas is None:
+                        raise RuntimeError("Persona manager is not configured.")
+                    output = self.personas.set_personality_mode(str(arguments.get("mode", "default")))
+                elif tool_name == "run_analysis_script":
+                    if self.sandbox is None:
+                        raise RuntimeError("Code sandbox is not configured.")
+                    output = self.sandbox.run_analysis_script(
+                        str(arguments.get("task_description", "")),
+                        input_filename=arguments.get("input_filename"),
+                    )
+                elif tool_name == "run_system_diagnostics":
+                    if self._diagnostics_fn is None:
+                        raise RuntimeError("Diagnostics handler is not configured.")
+                    maybe = self._diagnostics_fn()
+                    output = await maybe if hasattr(maybe, "__await__") else maybe
+                elif tool_name == "draft_new_skill":
+                    if self.skills is None:
+                        raise RuntimeError("Skills manager is not configured.")
+                    output = self.skills.draft_new_skill(
+                        str(arguments.get("name", "")),
+                        str(arguments.get("description", "")),
+                        str(arguments.get("steps_markdown", "")),
+                        scope=str(arguments.get("scope", "personal")),
+                        trigger_phrases=arguments.get("trigger_phrases"),
+                        allowed_tools=arguments.get("allowed_tools"),
+                    )
+                elif tool_name == "list_skills":
+                    if self.skills is None:
+                        raise RuntimeError("Skills manager is not configured.")
+                    output = {"skills": self.skills.list_skills(scope=str(arguments.get("scope", "team")))}
+                elif tool_name == "delete_skill":
+                    if self.skills is None:
+                        raise RuntimeError("Skills manager is not configured.")
+                    deleted = self.skills.delete_skill(str(arguments.get("name", "")))
+                    if not deleted:
+                        raise KeyError(f"Skill '{arguments.get('name', '')}' not found.")
+                    output = {"deleted": True, "name": str(arguments.get("name", ""))}
+                elif tool_name == "record_fact_update":
+                    if self.graph_memory is None:
+                        raise RuntimeError("Temporal graph memory is not configured.")
+                    output = self.graph_memory.record_fact_update(
+                        str(arguments.get("statement", "")),
+                        scope=str(arguments.get("scope", "team")),
+                    )
+                elif tool_name == "ask_fact_history":
+                    if self.graph_memory is None:
+                        raise RuntimeError("Temporal graph memory is not configured.")
+                    output = self.graph_memory.ask_fact_history(
+                        str(arguments.get("entity_name", "")),
+                        include_past=bool(arguments.get("include_past", False)),
+                        scope=str(arguments.get("scope", "team")),
+                    )
+                elif tool_name == "ask_teammate_agent":
+                    if self.a2a_client is None:
+                        raise RuntimeError("A2A client is not configured.")
+                    output = await self.a2a_client.ask_teammate_agent(
+                        str(arguments.get("peer_name", "")),
+                        str(arguments.get("question", "")),
+                        skill=str(arguments.get("skill", "check_project_status")),
+                    )
+                elif tool_name == "project_hologram":
+                    if self.ar_hologram is None:
+                        raise RuntimeError("AR hologram manager is not configured.")
+                    raw_model = arguments.get("model_filename")
+                    output = await self.ar_hologram.project_hologram(
+                        str(arguments.get("description", "")),
+                        model_filename=str(raw_model).strip() if raw_model else None,
+                    )
+                elif tool_name == "schedule_overnight_job":
+                    if self.overnight is None:
+                        raise RuntimeError("Overnight engine is not configured.")
+                    if not confirmed:
+                        raise PermissionError("schedule_overnight_job requires explicit user confirmation.")
+                    job = self.overnight.schedule_overnight_job(
+                        str(arguments.get("goal", "")),
+                        start_time_iso=arguments.get("start_time_iso"),
+                    )
+                    await self.overnight.start_job_async(job["job_id"])
+                    output = job
+                elif tool_name == "get_overnight_job_status":
+                    if self.overnight is None:
+                        raise RuntimeError("Overnight engine is not configured.")
+                    output = self.overnight.get_overnight_job_status(str(arguments.get("job_id", "")))
+                elif tool_name == "pause_overnight_job":
+                    if self.overnight is None:
+                        raise RuntimeError("Overnight engine is not configured.")
+                    res = self.overnight.pause_overnight_job(str(arguments.get("job_id", "")))
+                    if not res.get("ok"):
+                        raise KeyError(res.get("error", "Could not pause overnight job."))
+                    output = res
+                elif tool_name == "resume_overnight_job":
+                    if self.overnight is None:
+                        raise RuntimeError("Overnight engine is not configured.")
+                    job_id = str(arguments.get("job_id", "")).strip()
+                    if self.overnight.get_job(job_id) is None:
+                        raise KeyError(f"Overnight job '{job_id}' not found.")
+                    await self.overnight.start_job_async(job_id)
+                    output = {"ok": True, **self.overnight.get_overnight_job_status(job_id)}
+                elif tool_name == "cancel_overnight_job":
+                    if self.overnight is None:
+                        raise RuntimeError("Overnight engine is not configured.")
+                    res = self.overnight.cancel_overnight_job(str(arguments.get("job_id", "")))
+                    if not res.get("ok"):
+                        raise KeyError(res.get("error", "Could not cancel overnight job."))
+                    output = res
+                elif tool_name == "generate_study_cards":
+                    if self.study_coach is None:
+                        raise RuntimeError("Study coach is not configured.")
+                    output = self.study_coach.generate_study_cards(
+                        str(arguments.get("topic", "")),
+                        count=int(arguments.get("count", 5)),
+                        scope=str(arguments.get("scope", "personal")),
+                        language=str(arguments.get("language", "en")),
+                    )
+                elif tool_name == "start_viva_session":
+                    if self.study_coach is None:
+                        raise RuntimeError("Study coach is not configured.")
+                    output = await self.study_coach.start_viva_session(
+                        topic=arguments.get("topic") or None,
+                        max_questions=int(arguments.get("max_questions", 5)),
+                        language=str(arguments.get("language", "en")),
+                    )
+                elif tool_name == "get_study_progress":
+                    if self.study_coach is None:
+                        raise RuntimeError("Study coach is not configured.")
+                    output = self.study_coach.get_study_progress()
+                elif tool_name == "summarize_missed_notifications":
+                    if self.notifications is None:
+                        raise RuntimeError("Notification triage engine is not configured.")
+                    output = self.notifications.summarize_missed_notifications(
+                        language=str(arguments.get("language", "en")),
+                        mark_summarized=bool(arguments.get("mark_summarized", False)),
+                    )
+                elif tool_name == "add_vip_contact":
+                    if self.notifications is None:
+                        raise RuntimeError("Notification triage engine is not configured.")
+                    output = self.notifications.add_vip_contact(str(arguments.get("name", "")))
+                elif tool_name == "mute_app_notifications":
+                    if self.notifications is None:
+                        raise RuntimeError("Notification triage engine is not configured.")
+                    output = self.notifications.mute_app_notifications(str(arguments.get("app_name", "")))
+                elif tool_name == "list_workflow_checkpoints":
+                    if self.time_travel is None:
+                        raise RuntimeError("Time-travel workflow engine is not configured.")
+                    output = self.time_travel.list_workflow_checkpoints(str(arguments.get("thread_id", "")))
+                elif tool_name == "fork_workflow_from_step":
+                    if self.time_travel is None:
+                        raise RuntimeError("Time-travel workflow engine is not configured.")
+                    output = self.time_travel.fork_workflow_from_step(
+                        str(arguments.get("thread_id", "")),
+                        int(arguments.get("step_number", 1)),
+                        str(arguments.get("correction_text", "")),
+                    )
+                elif tool_name == "design_3d_part":
+                    if self.cad_fabricator is None:
+                        raise RuntimeError("CAD fabricator is not configured.")
+                    output = self.cad_fabricator.design_3d_part(
+                        str(arguments.get("description", "")),
+                        str(arguments.get("part_name", "")),
+                    )
+                elif tool_name == "move_robot":
+                    output = await self.robot.move_robot(
+                        str(arguments.get("direction", "")),
+                        float(arguments.get("speed_pct", 25.0)),
+                        float(arguments.get("duration_sec", 1.0)),
+                        confirmed=confirmed,
+                    )
+                elif tool_name == "move_servo":
+                    output = await self.robot.move_servo(
+                        str(arguments.get("joint_name", "")),
+                        float(arguments.get("angle_deg", 90.0)),
+                        confirmed=confirmed,
+                    )
+                elif tool_name == "robot_emergency_stop":
+                    output = await self.robot.EMERGENCY_STOP(
+                        reason=str(arguments.get("reason") or "Voice tool emergency stop"),
+                        source="voice_tool",
+                    )
+                elif tool_name == "get_robot_status":
+                    output = self.robot.status()
+                else:
+                    raise ValueError(f"Unsupported brain tool '{tool_name}'.")
+                return {
+                    "name": tool_name,
+                    "args": arguments,
+                    "safety_level": tier.value,
+                    "ok": True,
+                    "output": output,
+                    "error": None,
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "name": tool_name,
+                    "args": arguments,
+                    "safety_level": tier.value,
+                    "ok": False,
+                    "output": None,
+                    "error": str(exc),
+                }
+
+        # Dispatch PC tool to connected WebSocket agent (device_id="pc")
+        if self.device_hub is None:
+            return {
+                "name": tool_name,
+                "args": arguments,
+                "safety_level": tier.value,
+                "ok": False,
+                "output": None,
+                "error": "No PC device hub is configured on Brain.",
+            }
+
+        res = await self.device_hub.dispatch_tool(
+            target="pc",
+            tool_name=tool_name,
+            arguments=arguments,
+            safety_level=tier,
+            confirmed=confirmed,
+        )
+        return {
+            "name": tool_name,
+            "args": arguments,
+            "safety_level": tier.value,
+            "ok": res.ok,
+            "output": res.output,
+            "error": res.error,
+        }
+
+    def execute_starter_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Synchronous helper kept for direct unit testing of starter SAFE tools."""
+        decision = self.safety_gate.evaluate(tool_name, arguments)
+        if decision.requires_confirmation:
+            return {
+                "name": tool_name,
+                "args": arguments,
+                "safety_level": decision.safety_level.value,
+                "ok": False,
+                "output": None,
+                "error": decision.reason,
+            }
+        try:
+            if tool_name == "get_current_time":
+                output = get_current_time()
+            elif tool_name == "web_search_summary":
+                output = web_search_summary(
+                    str(arguments.get("query", "")),
+                    http_client=self._search_http_client,
+                )
+            else:
+                raise ValueError(f"Unknown starter tool '{tool_name}'.")
+            return {
+                "name": tool_name,
+                "args": arguments,
+                "safety_level": decision.safety_level.value,
+                "ok": True,
+                "output": output,
+                "error": None,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "name": tool_name,
+                "args": arguments,
+                "safety_level": decision.safety_level.value,
+                "ok": False,
+                "output": None,
+                "error": str(exc),
+            }
+
+    def _format_cancelled_reply(self, lang: LanguageCode, reason: str = "cancelled") -> str:
+        if reason == "expired":
+            if lang == LanguageCode.HI:
+                return "पुष्टि का समय समाप्त हो गया, इसलिए एक्शन रद्द कर दिया गया।"
+            if lang == LanguageCode.MR:
+                return "पुष्टीकरणाची वेळ संपली, त्यामुळे कृती रद्द केली आहे."
+            if lang == LanguageCode.HINGLISH:
+                return "Confirmation expire ho gaya, action cancel kar diya."
+            if lang == LanguageCode.MINGLISH:
+                return "Confirmation expire zhala, action cancel kela."
+            return "That confirmation expired, so I cancelled the action."
+
+        if lang == LanguageCode.HI:
+            return "ठीक है, एक्शन रद्द कर दिया गया।"
+        if lang == LanguageCode.MR:
+            return "ठीक आहे, कृती रद्द केली आहे."
+        if lang == LanguageCode.HINGLISH:
+            return "Theek hai, action cancel kar diya."
+        if lang == LanguageCode.MINGLISH:
+            return "Bara, action cancel kela."
+        return "Okay, I cancelled that action."
+
+    def _format_fallback_tool_summary(self, lang: LanguageCode, tool_results: list[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        for item in tool_results:
+            clean_name = item["name"].replace("_", " ")
+            if not item["ok"]:
+                err = sanitize_spoken_reply(str(item["error"] or "tool error"))
+                parts.append(f"{clean_name} failed: {err}")
+                continue
+            out = item["output"] or {}
+            if item["name"] == "get_current_time":
+                t_str = out.get("ist_time", "")
+                d_str = out.get("ist_date", "")
+                if lang == LanguageCode.HI:
+                    parts.append(f"अभी {t_str} बजे हैं, तारीख {d_str} है।")
+                elif lang == LanguageCode.MR:
+                    parts.append(f"सध्या {t_str} वाजले आहेत, तारीख {d_str} आहे.")
+                elif lang == LanguageCode.HINGLISH:
+                    parts.append(f"Abhi {t_str} baje hain, aaj {d_str} hai.")
+                elif lang == LanguageCode.MINGLISH:
+                    parts.append(f"Aata {t_str} vajle aahet, aaj {d_str} aahe.")
+                else:
+                    parts.append(f"It is {t_str} IST on {d_str}.")
+            elif item["name"] == "web_search_summary":
+                parts.append(sanitize_spoken_reply(str(out.get("summary", ""))))
+            else:
+                if lang == LanguageCode.HI:
+                    parts.append(f"{clean_name} हो गया।")
+                elif lang == LanguageCode.MR:
+                    parts.append(f"{clean_name} पूर्ण झाले.")
+                elif lang == LanguageCode.HINGLISH:
+                    parts.append(f"{clean_name} ho gaya.")
+                elif lang == LanguageCode.MINGLISH:
+                    parts.append(f"{clean_name} zhala.")
+                else:
+                    parts.append(f"Done, {clean_name} completed.")
+        return sanitize_spoken_reply(" ".join(parts))
+
+    async def generate_reply(
+        self,
+        user_text: str,
+        *,
+        session_id: str = "default",
+        sarvam_language_code: str | None = None,
+        speaker_role: str = "host",
+        speaker_name: str | None = None,
+    ) -> VoiceLLMResult:
+        """Process a user turn: check pending confirmation first, then route via Gemini 3.5 Flash Lite."""
+        detected = detect_language(user_text, sarvam_language_code=sarvam_language_code)
+        tts_lang = to_sarvam_tts_language(detected)
+
+        # 0. HIGHEST PRIORITY: Zero-confirmation Emergency Stop bypasses confirmations AND LLM queue!
+        if is_emergency_stop_utterance(user_text):
+            self.confirmations.discard(session_id)
+            estop_res = await self.robot.EMERGENCY_STOP(
+                reason=f"Voice trigger: {user_text.strip()}",
+                source="voice",
+            )
+            if detected == LanguageCode.HI:
+                reply = "इमरजेंसी स्टॉप एक्टिव! रोबोट तुरंत रोक दिया गया है और मैन्युअल रीसेट तक लॉक है।"
+            elif detected == LanguageCode.MR:
+                reply = "इमर्जन्सी स्टॉप सुरू! रोबोट तात्काळ थांबवला आहे आणि मॅन्युअल रीसेट होईपर्यंत लॉक राहील."
+            elif detected == LanguageCode.HINGLISH:
+                reply = "Emergency stop active! Robot turant ruk gaya hai aur manual reset tak locked rahega."
+            elif detected == LanguageCode.MINGLISH:
+                reply = "Emergency stop active! Robot lagech thambla aahe ani manual reset paryant locked rahil."
+            else:
+                reply = "Emergency stop activated. Robot halted immediately and locked until manual reset."
+            return VoiceLLMResult(
+                assistant_text=sanitize_spoken_reply(reply),
+                detected_language=detected,
+                language_code=tts_lang,
+                tool_calls=[
+                    {
+                        "name": "robot_emergency_stop",
+                        "args": {"reason": user_text.strip()},
+                        "safety_level": ToolTier.SAFE.value,
+                        "ok": True,
+                        "output": estop_res,
+                        "error": None,
+                    }
+                ],
+                llm_ms=0.0,
+                tool_ms=0.0,
+                provider="emergency_stop",
+                estimated_tokens=0,
+            )
+
+        # 1. Check if a CONFIRM_REQUIRED action is waiting for this session.
+        status, pending_action = self.confirmations.consume_decision(session_id, user_text)
+        if status == "expired" and pending_action is not None:
+            lang = LanguageCode(pending_action.language)
+            return VoiceLLMResult(
+                assistant_text=self._format_cancelled_reply(lang, reason="expired"),
+                detected_language=lang,
+                language_code=to_sarvam_tts_language(lang),
+                tool_calls=[],
+            )
+        if status == "cancelled" and pending_action is not None:
+            lang = LanguageCode(pending_action.language)
+            return VoiceLLMResult(
+                assistant_text=self._format_cancelled_reply(lang, reason="cancelled"),
+                detected_language=lang,
+                language_code=to_sarvam_tts_language(lang),
+                tool_calls=[],
+            )
+        if status == "confirmed" and pending_action is not None:
+            lang = LanguageCode(pending_action.language)
+            tool_t0 = time.perf_counter()
+            res = await self.execute_tool(
+                pending_action.tool_name,
+                pending_action.arguments,
+                confirmed=True,
+            )
+            tool_ms = round((time.perf_counter() - tool_t0) * 1000.0, 2)
+            summary = self._format_fallback_tool_summary(lang, [res])
+            return VoiceLLMResult(
+                assistant_text=summary,
+                detected_language=lang,
+                language_code=to_sarvam_tts_language(lang),
+                tool_calls=[res],
+                error=res["error"] if not res["ok"] else None,
+                tool_ms=tool_ms,
+                provider="confirmation",
+                estimated_tokens=estimate_tokens(user_text, summary),
+            )
+
+        # 2. Normal turn: use Gemini when configured, else route directly to Zero-Key local Ollama.
+        role = (speaker_role or "host").strip().lower()
+        memory_context = ""
+        if self.memory is not None:
+            if role == "host":
+                memory_context = self.memory.format_memories_for_prompt(user_text, limit=8)
+            elif role == "teammate":
+                # Teammates ONLY receive scope='team' memories — personal memories never leak
+                memory_context = self.memory.format_memories_for_prompt(user_text, limit=8, scope="team")
+            # 'guest' receives ZERO stored memories
+
+        if self._client is None and not self.settings.gemini_api_key:
+            logger.info("GEMINI_API_KEY not set; routing turn to Zero-Key local Ollama model '%s'.", self.settings.ollama_model)
+            return await self._run_offline_fallback(
+                user_text=user_text,
+                detected=detected,
+                tts_lang=tts_lang,
+                memory_context=memory_context,
+            )
+
+        try:
+            client = self._get_client()
+        except RuntimeError as exc:
+            err = str(exc)
+            return VoiceLLMResult(
+                assistant_text=sanitize_spoken_reply(err),
+                detected_language=detected,
+                language_code=tts_lang,
+                error=err,
+            )
+        system_instruction = (
+            f"{VOICE_SYSTEM_INSTRUCTION}\n"
+            f"Detected user language style: {detected.value} (TTS code: {tts_lang}).\n"
+            f"Active speaker role: {role}"
+            + (f" ({speaker_name})" if speaker_name else "")
+            + "."
+        )
+        if memory_context:
+            system_instruction = f"{system_instruction}\n\n{memory_context}"
+        if self.personas is not None:
+            persona_addon = self.personas.get_prompt_addon()
+            if persona_addon:
+                system_instruction = f"{system_instruction}\n\n{persona_addon}"
+        if self.skills is not None:
+            skill_block = self.skills.format_prompt_injection(user_text, speaker_role=role)
+            if skill_block:
+                system_instruction = f"{system_instruction}\n\n{skill_block}"
+
+        config: dict[str, Any] = {
+            "system_instruction": system_instruction,
+            "tools": self._build_tools(),
+        }
+
+        llm_elapsed_ms = 0.0
+        tool_elapsed_ms = 0.0
+        llm_t0 = time.perf_counter()
+        try:
+            first_resp = client.models.generate_content(
+                model=self.settings.gemini_model,
+                contents=[{"role": "user", "parts": [{"text": user_text}]}],
+                config=config,
+            )
+            llm_elapsed_ms += (time.perf_counter() - llm_t0) * 1000.0
+        except Exception as exc:  # noqa: BLE001
+            llm_elapsed_ms += (time.perf_counter() - llm_t0) * 1000.0
+            if is_connectivity_error(exc):
+                logger.warning("Gemini unreachable (%s); switching to offline Ollama fallback.", exc)
+                return await self._run_offline_fallback(
+                    user_text=user_text,
+                    detected=detected,
+                    tts_lang=tts_lang,
+                    memory_context=memory_context,
+                )
+            err = f"Gemini error: {exc}"
+            logger.exception("Gemini generate_content failed")
+            return VoiceLLMResult(
+                assistant_text=sanitize_spoken_reply(err),
+                detected_language=detected,
+                language_code=tts_lang,
+                error=err,
+                llm_ms=round(llm_elapsed_ms, 2),
+                provider=self.settings.gemini_model or "gemini",
+                estimated_tokens=estimate_tokens(system_instruction, user_text),
+            )
+
+        calls = self._extract_function_calls(first_resp)
+        if not calls:
+            reply = sanitize_spoken_reply(getattr(first_resp, "text", None) or "")
+            if not reply:
+                return VoiceLLMResult(
+                    assistant_text="I did not get a response from Gemini.",
+                    detected_language=detected,
+                    language_code=tts_lang,
+                    error="Empty Gemini response.",
+                    llm_ms=round(llm_elapsed_ms, 2),
+                    provider=self.settings.gemini_model or "gemini",
+                    estimated_tokens=estimate_tokens(system_instruction, user_text),
+                )
+            return VoiceLLMResult(
+                assistant_text=reply,
+                detected_language=detected,
+                language_code=tts_lang,
+                llm_ms=round(llm_elapsed_ms, 2),
+                provider=self.settings.gemini_model or "gemini",
+                estimated_tokens=estimate_tokens(system_instruction, user_text, reply),
+            )
+
+        tool_results: list[dict[str, Any]] = []
+        session_locked = bool(self._is_locked_fn())
+        for name, args in calls:
+            if role == "guest" and name not in GUEST_ALLOWED_TOOLS:
+                msg = "Guest mode only allows general Q&A like time and web summaries."
+                return VoiceLLMResult(
+                    assistant_text=msg,
+                    detected_language=detected,
+                    language_code=tts_lang,
+                    tool_calls=[
+                        {
+                            "name": name,
+                            "args": args,
+                            "safety_level": ToolTier.CONFIRM_REQUIRED.value,
+                            "ok": False,
+                            "output": None,
+                            "error": msg,
+                        }
+                    ],
+                    error=msg,
+                )
+            if role == "teammate" and name not in TEAMMATE_VOICE_ALLOWED_TOOLS:
+                msg = f"Teammate voice role cannot execute '{name}'."
+                return VoiceLLMResult(
+                    assistant_text=msg,
+                    detected_language=detected,
+                    language_code=tts_lang,
+                    tool_calls=[
+                        {
+                            "name": name,
+                            "args": args,
+                            "safety_level": ToolTier.CONFIRM_REQUIRED.value,
+                            "ok": False,
+                            "output": None,
+                            "error": msg,
+                        }
+                    ],
+                    error=msg,
+                )
+            if role == "teammate" and name in {"remember_fact", "recall_facts"}:
+                args = {**args, "scope": "team"}
+            if role == "teammate" and name in {"set_reminder", "list_reminders", "search_project_knowledge"}:
+                args = {**args, "scope": "team"}
+
+            if is_tool_blocked_while_locked(name, locked=session_locked):
+                return VoiceLLMResult(
+                    assistant_text=LOCKED_USER_MESSAGE,
+                    detected_language=detected,
+                    language_code=tts_lang,
+                    tool_calls=[
+                        {
+                            "name": name,
+                            "args": args,
+                            "safety_level": (
+                                ALL_VOICE_TOOL_SPECS[name].safety_level.value
+                                if name in ALL_VOICE_TOOL_SPECS
+                                else ToolTier.CONFIRM_REQUIRED.value
+                            ),
+                            "ok": False,
+                            "output": None,
+                            "error": LOCKED_USER_MESSAGE,
+                        }
+                    ],
+                    error=LOCKED_USER_MESSAGE,
+                )
+
+            if name == "run_powershell":
+                denied = check_permanent_denylist(str(args.get("command", "")))
+                if denied:
+                    return VoiceLLMResult(
+                        assistant_text=sanitize_spoken_reply(denied),
+                        detected_language=detected,
+                        language_code=tts_lang,
+                        tool_calls=[
+                            {
+                                "name": name,
+                                "args": args,
+                                "safety_level": ToolTier.CONFIRM_REQUIRED.value,
+                                "ok": False,
+                                "output": None,
+                                "error": denied,
+                            }
+                        ],
+                        error=denied,
+                    )
+
+            decision = self.safety_gate.evaluate(name, args)
+            # Milestone 43: Hard-block physical robot commands while E-Stop is latched,
+            # and skip confirmation prompt ONLY during timed 5-minute Live Lab Test Mode.
+            if name in {"move_robot", "move_servo"}:
+                if self.robot.estop_active:
+                    msg = f"Robot motion blocked by active EMERGENCY_STOP ({self.robot._estop_reason}). Reset manually first."
+                    return VoiceLLMResult(
+                        assistant_text=sanitize_spoken_reply(msg),
+                        detected_language=detected,
+                        language_code=tts_lang,
+                        tool_calls=[
+                            {
+                                "name": name,
+                                "args": args,
+                                "safety_level": ToolTier.CONFIRM_REQUIRED.value,
+                                "ok": False,
+                                "output": None,
+                                "error": msg,
+                            }
+                        ],
+                        error=msg,
+                    )
+                if self.robot.is_lab_mode_active():
+                    decision = decision.model_copy(update={"requires_confirmation": False})
+            if decision.requires_confirmation:
+                spec = ALL_VOICE_TOOL_SPECS.get(name)
+                reason = decision.reason
+                if name == "schedule_overnight_job" and self.overnight is not None:
+                    preview = self.overnight.preview_job_scope(
+                        str(args.get("goal", "")),
+                        start_time_iso=args.get("start_time_iso"),
+                    )
+                    scope_titles = ", ".join(preview["step_titles"][:6])
+                    start_note = (
+                        f" scheduled for {preview['start_time_iso']}"
+                        if preview.get("start_time_iso")
+                        else " starting now"
+                    )
+                    reason = (
+                        f"Overnight job '{preview['goal']}'{start_note}: "
+                        f"{preview['planned_steps']} planned steps ({scope_titles}), "
+                        f"hard cap {preview['max_steps']} steps and {preview['max_minutes']} minutes, "
+                        "read-only sandbox with no internet or shell."
+                    )
+                    prompt = sanitize_spoken_reply(
+                        f"{build_confirmation_prompt(detected, name, reason)} "
+                        f"Scope: {preview['planned_steps']} steps ({scope_titles}), "
+                        f"limit {preview['max_steps']} steps and {preview['max_minutes']} minutes, "
+                        "sandboxed with no internet or shell."
+                    )
+                else:
+                    prompt = sanitize_spoken_reply(
+                        build_confirmation_prompt(detected, name, reason)
+                    )
+                pending: PendingAction = self.confirmations.create_pending(
+                    session_id=session_id,
+                    tool_name=name,
+                    arguments=args,
+                    target=spec.target if spec else "pc",
+                    reason=reason,
+                    risk_tags=decision.risk_tags,
+                    spoken_prompt=prompt,
+                    language=detected.value,
+                )
+                return VoiceLLMResult(
+                    assistant_text=prompt,
+                    detected_language=detected,
+                    language_code=tts_lang,
+                    tool_calls=tool_results,
+                    confirmation_required=True,
+                    pending_confirmation=pending.to_dict(),
+                    llm_ms=round(llm_elapsed_ms, 2),
+                    tool_ms=round(tool_elapsed_ms, 2),
+                    provider=self.settings.gemini_model or "gemini",
+                    estimated_tokens=estimate_tokens(system_instruction, user_text, prompt),
+                )
+
+            tool_t0 = time.perf_counter()
+            res = await self.execute_tool(name, args, confirmed=False)
+            tool_elapsed_ms += (time.perf_counter() - tool_t0) * 1000.0
+            tool_results.append(res)
+
+        followup_prompt = (
+            f"User said ({detected.value}): {user_text}\n"
+            f"Tool results: {tool_results}\n"
+            f"Reply naturally in {detected.value} in under 2 to 3 short spoken sentences with no markdown."
+        )
+        final_text = ""
+        followup_t0 = time.perf_counter()
+        try:
+            second_resp = client.models.generate_content(
+                model=self.settings.gemini_model,
+                contents=[{"role": "user", "parts": [{"text": followup_prompt}]}],
+                config={
+                    "system_instruction": VOICE_SYSTEM_INSTRUCTION,
+                },
+            )
+            final_text = sanitize_spoken_reply(getattr(second_resp, "text", None) or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Gemini follow-up formatting failed, using tool summary: %s", exc)
+        finally:
+            llm_elapsed_ms += (time.perf_counter() - followup_t0) * 1000.0
+
+        if not final_text:
+            final_text = self._format_fallback_tool_summary(detected, tool_results)
+
+        first_err = next((item["error"] for item in tool_results if not item["ok"]), None)
+        return VoiceLLMResult(
+            assistant_text=final_text,
+            detected_language=detected,
+            language_code=tts_lang,
+            tool_calls=tool_results,
+            error=first_err,
+            llm_ms=round(llm_elapsed_ms, 2),
+            tool_ms=round(tool_elapsed_ms, 2),
+            provider=self.settings.gemini_model or "gemini",
+            estimated_tokens=estimate_tokens(system_instruction, user_text, followup_prompt, final_text),
+        )
+
+    async def _run_offline_fallback(
+        self,
+        *,
+        user_text: str,
+        detected: LanguageCode,
+        tts_lang: str,
+        memory_context: str,
+    ) -> VoiceLLMResult:
+        """Execute offline Ollama fallback restricted to SAFE basic tools."""
+        llm_t0 = time.perf_counter()
+        decision = await self.offline.route(user_text, memory_context=memory_context)
+        llm_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
+        if decision.error and not decision.tool_name:
+            return VoiceLLMResult(
+                assistant_text=sanitize_spoken_reply(decision.reply_text),
+                detected_language=detected,
+                language_code=tts_lang,
+                offline_mode=True,
+                error=decision.error,
+                llm_ms=llm_ms,
+                provider="ollama",
+                estimated_tokens=estimate_tokens(user_text, decision.reply_text),
+            )
+
+        tool_results: list[dict[str, Any]] = []
+        reply = sanitize_spoken_reply(decision.reply_text)
+        err: str | None = None
+        tool_ms = 0.0
+        if decision.tool_name:
+            if is_tool_blocked_while_locked(decision.tool_name, locked=bool(self._is_locked_fn())):
+                return VoiceLLMResult(
+                    assistant_text=LOCKED_USER_MESSAGE,
+                    detected_language=detected,
+                    language_code=tts_lang,
+                    tool_calls=[],
+                    offline_mode=True,
+                    error=LOCKED_USER_MESSAGE,
+                    llm_ms=llm_ms,
+                    provider="ollama",
+                    estimated_tokens=estimate_tokens(user_text, LOCKED_USER_MESSAGE),
+                )
+            tool_t0 = time.perf_counter()
+            res = await self.execute_tool(decision.tool_name, decision.arguments, confirmed=False)
+            tool_ms = round((time.perf_counter() - tool_t0) * 1000.0, 2)
+            tool_results.append(res)
+            if not res["ok"]:
+                err = res["error"]
+                reply = sanitize_spoken_reply(f"{reply} {err}")
+            elif not reply:
+                reply = self._format_fallback_tool_summary(detected, tool_results)
+
+        return VoiceLLMResult(
+            assistant_text=reply,
+            detected_language=detected,
+            language_code=tts_lang,
+            tool_calls=tool_results,
+            offline_mode=True,
+            error=err,
+            llm_ms=llm_ms,
+            tool_ms=tool_ms,
+            provider="ollama",
+            estimated_tokens=estimate_tokens(user_text, reply),
+        )

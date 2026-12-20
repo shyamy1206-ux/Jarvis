@@ -1,0 +1,27 @@
+{
+  "vip_contacts": [
+    "Mom",
+    "Dad",
+    "Aman",
+    "HOD"
+  ],
+  "project_keywords": [
+    "wiring",
+    "pcb",
+    "deadline",
+    "demo",
+    "urgent",
+    "emergency",
+    "server down",
+    "viva",
+    "submission"
+  ],
+  "muted_apps": [
+    "Instagram",
+    "YouTube",
+    "Snapchat",
+    "Games"
+  ],
+  "retention_hours": 24,
+  "max_snippet_chars": 160
+}

@@ -1,0 +1,31 @@
+{
+  "scenes": {
+    "study_mode": {
+      "description": "Calm focus setup for studying or coding.",
+      "steps": [
+        {"tool": "set_volume", "arguments": {"level": 25}, "target": "pc"},
+        {"tool": "set_brightness", "arguments": {"level": 65}, "target": "pc"},
+        {"tool": "open_application", "arguments": {"app_name": "vscode"}, "target": "pc"},
+        {"tool": "tv_media_control", "arguments": {"entity_id": "media_player.living_room_tv", "action": "pause"}, "target": "brain"}
+      ]
+    },
+    "project_mode": {
+      "description": "Prepare workspace for team project collaboration.",
+      "steps": [
+        {"tool": "open_application", "arguments": {"app_name": "vscode"}, "target": "pc"},
+        {"tool": "open_application", "arguments": {"app_name": "chrome"}, "target": "pc"},
+        {"tool": "list_connected_devices", "arguments": {}, "target": "brain"},
+        {"tool": "list_shared_files", "arguments": {"device_name": "main_laptop"}, "target": "brain"}
+      ]
+    },
+    "sleep_mode": {
+      "description": "Quiet down media and dim brightness for the night.",
+      "steps": [
+        {"tool": "set_volume", "arguments": {"level": 0}, "target": "pc"},
+        {"tool": "set_brightness", "arguments": {"level": 10}, "target": "pc"},
+        {"tool": "media_control", "arguments": {"action": "mute"}, "target": "pc"},
+        {"tool": "tv_media_control", "arguments": {"entity_id": "media_player.living_room_tv", "action": "pause"}, "target": "brain"}
+      ]
+    }
+  }
+}

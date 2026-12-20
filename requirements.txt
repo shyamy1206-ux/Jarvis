@@ -1,0 +1,101 @@
+# --- Core Brain Server ---
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.9.0,<3.0.0
+pydantic-settings>=2.6.0,<3.0.0
+python-dotenv>=1.0.1,<2.0.0
+python-multipart>=0.0.12,<1.0.0
+httpx>=0.27.2,<1.0.0
+websockets>=13.1
+aiosqlite>=0.20.0
+typing_extensions>=4.12.0
+zeroconf>=0.132.0
+
+# --- Zero-Key Local Voice (Optional for Cloud-Free Mode) ---
+faster-whisper>=1.0.3
+edge-tts>=6.1.12
+pyttsx3>=2.90; sys_platform == "win32"
+
+# --- Document Reading (Milestone 10) ---
+pypdf>=5.0.0
+python-docx>=1.1.2
+
+# --- Windows System Tray App (Milestone 11) ---
+pystray>=0.19.5; sys_platform == "win32"
+Pillow>=10.4.0
+
+# --- Persistent Scheduler (Milestone 12) ---
+APScheduler>=3.11.0,<4.0.0
+
+# --- Plug-and-Play MCP Bridge (Milestone 13) ---
+fastmcp>=2.0.0
+
+# --- Offline Speaker Recognition / Voice ID (Milestone 14) ---
+sherpa-onnx>=1.10.30
+
+# --- Local Knowledge Base / Project Library (Milestone 16) ---
+sqlite-vec>=0.1.6
+watchdog>=5.0.0
+
+# --- LLM Router ---
+google-genai>=1.0.0
+
+# --- Windows PC Control ---
+pywinauto>=0.6.8; sys_platform == "win32"
+PyAutoGUI>=0.9.54; sys_platform == "win32"
+playwright>=1.48.0
+
+# --- Windows Audio & Wake Word ---
+sounddevice>=0.5.0
+numpy>=1.26.0
+# Optional wake-word engine (install separately if desired):
+# openwakeword>=0.6.0
+
+# --- Offline Hand-Gesture Control (Milestone 19, Optional) ---
+# mediapipe>=0.10.14
+# opencv-python>=4.10.0
+
+# --- Hardware & IoT Lab Bridge (Milestone 20) ---
+pyserial>=3.5
+# aiomqtt>=2.2.0
+
+# --- Milestones 23-26 Optional Enhancements ---
+# PySide6>=6.7.0
+# matplotlib>=3.9.0
+# keyboard>=0.13.5
+# qrcode>=7.4.2
+
+# --- A2A Agent-to-Agent (Milestone 29, Optional) ---
+# a2a-sdk>=0.2.0
+
+# --- Flight Recorder OpenTelemetry Export (Milestone 35) ---
+opentelemetry-api>=1.28.0
+# Optional OTLP exporter SDK:
+# opentelemetry-sdk>=1.28.0
+
+# --- Study & Viva Coach (Milestone 34) ---
+fsrs>=6.0.0
+
+# --- Time-Travel Checkpointed Workflows (Milestone 39) ---
+langgraph>=0.2.0
+langgraph-checkpoint-sqlite>=2.0.0
+langchain-core>=0.3.0
+
+# --- Windows Integration (Optional helpers) ---
+pywin32>=306; sys_platform == "win32"
+pyperclip>=1.9.0
+
+# --- Expressive Local Indian-Language TTS (Milestone 31, Optional) ---
+# torch>=2.4.0
+# transformers>=4.46.0
+# parler-tts>=0.2.0
+
+# --- Biometric Focus & Fatigue Adapter (Milestone 44, Optional) ---
+# brainflow>=5.12.0
+
+# --- Voice-to-CAD Part Fabricator (Milestone 42, Optional) ---
+# build123d>=0.8.0
+
+# --- Testing ---
+pytest>=8.3.0
+pytest-asyncio>=0.24.0

@@ -1,0 +1,35 @@
+{
+  "enabled_by_default": false,
+  "model_path": "models/gesture_recognizer.task",
+  "camera_index": 0,
+  "hold_seconds": 0.5,
+  "cooldown_seconds": 1.5,
+  "min_confidence": 0.65,
+  "gestures": {
+    "Open_Palm": {
+      "action": "pause_or_cancel_audio",
+      "description": "Pause/mute audio or cancel Jarvis speech",
+      "safety_level": "SAFE"
+    },
+    "Thumbs_Up": {
+      "action": "confirm_pending",
+      "description": "Confirm pending CONFIRM_REQUIRED popup",
+      "safety_level": "SAFE"
+    },
+    "Thumbs_Down": {
+      "action": "reject_pending",
+      "description": "Reject pending CONFIRM_REQUIRED popup",
+      "safety_level": "SAFE"
+    },
+    "Victory": {
+      "action": "press_right_arrow",
+      "description": "Press Right Arrow (next slide / next media track)",
+      "safety_level": "SAFE"
+    },
+    "Closed_Fist": {
+      "action": "press_space",
+      "description": "Press Space (play/pause video or presentation)",
+      "safety_level": "SAFE"
+    }
+  }
+}

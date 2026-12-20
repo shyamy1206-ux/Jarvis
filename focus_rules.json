@@ -1,0 +1,28 @@
+{
+  "disclaimer": "Strictly a study-habit and comfort helper, NOT a medical or health diagnostic tool.",
+  "privacy": {
+    "raw_in_ram_only": true,
+    "store_biometric_history": false,
+    "share_with_team_scope": false,
+    "raw_window_seconds": 30
+  },
+  "rules": {
+    "deep_focus_auto_shield": {
+      "enabled": false,
+      "description": "When focus_score stays above 75 for 5+ minutes, automatically set Milestone 33 Notification Shield to quiet batch mode so nothing breaks your concentration.",
+      "focus_threshold": 75,
+      "min_sustained_seconds": 300,
+      "restore_below_threshold": 70,
+      "restore_grace_seconds": 60
+    },
+    "study_fatigue_nudge": {
+      "enabled": false,
+      "description": "When sustained fatigue is detected after 45+ minutes of continuous desk presence (Milestone 38), send one gentle, non-intrusive Dashboard/voice nudge suggesting a 5-minute stretch or water break (max once per hour).",
+      "min_desk_presence_seconds": 2700,
+      "min_fatigue_sustained_seconds": 120,
+      "cooldown_seconds": 3600,
+      "fatigue_focus_threshold": 38,
+      "nudge_message": "You have been studying steadily for a while and seem tired. Maybe take a gentle 5-minute stretch or water break."
+    }
+  }
+}

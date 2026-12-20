@@ -1,0 +1,34 @@
+{
+  "devices": {
+    "main_laptop": {
+      "device_type": "pc",
+      "label": "Main Windows Laptop",
+      "enabled": true
+    },
+    "second_laptop": {
+      "device_type": "pc",
+      "label": "Second Windows Laptop",
+      "enabled": true
+    },
+    "my_phone": {
+      "device_type": "android",
+      "label": "Primary Android Phone",
+      "enabled": true
+    },
+    "spare_phone": {
+      "device_type": "android",
+      "label": "Spare Android Phone",
+      "enabled": true
+    },
+    "pc": {
+      "device_type": "pc",
+      "label": "Default PC Alias",
+      "enabled": true
+    },
+    "android": {
+      "device_type": "android",
+      "label": "Default Android Alias",
+      "enabled": true
+    }
+  }
+}

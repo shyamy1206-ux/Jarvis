@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JARVIS Agent</string>
+    <string name="accessibility_service_description">Allows JARVIS to read screen text and perform approved navigation actions on your device.</string>
+    <string name="notification_channel_name">JARVIS Connection</string>
+</resources>

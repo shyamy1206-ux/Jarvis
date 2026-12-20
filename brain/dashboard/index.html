@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JARVIS — Live Dashboard</title>
+  <link rel="stylesheet" href="/dashboard/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot" id="stateDot"></div>
+      <div>
+        <h1>JARVIS</h1>
+        <p class="subtitle">Local Wi-Fi Control Dashboard</p>
+      </div>
+      <nav class="dashboard-tabs" aria-label="Dashboard views">
+        <button type="button" class="dashboard-tab active" id="tabOverview" data-tab="overview" aria-current="page">Overview</button>
+        <button type="button" class="dashboard-tab" id="tabHealthSpeed" data-tab="health-speed">Health &amp; Speed</button>
+        <a class="dashboard-tab" href="/dashboard/hud3d">3D HUD</a>
+      </nav>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button type="button" class="btn btn-deny" id="emergencyStopBtn" title="Stop Computer Use browser operator immediately (Ctrl+Shift+Esc)">Emergency Stop</button>
+      <div class="status-pill" id="stateBadge" aria-live="polite">Idle</div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Health & Speed Telemetry Tab (Milestone 35: Flight Recorder) -->
+    <section id="healthSpeedView" class="hs-view" hidden aria-label="Health & Speed Telemetry">
+      <div class="card hs-hero-card">
+        <div class="card-header">
+          <div>
+            <h2>Health &amp; Speed</h2>
+            <p class="muted" style="margin:2px 0 0;">Local Flight Recorder — redacted timings &amp; usage only (no secrets, prompts, or clipboard content stored).</p>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="scope-tag" id="hsOtelPill">OTEL: Off (SQLite Local)</span>
+            <button type="button" class="btn btn-primary" id="hsRefreshBtn">Refresh</button>
+          </div>
+        </div>
+
+        <div class="hs-kpi-grid">
+          <div class="hs-kpi-card">
+            <div class="hs-kpi-label">Avg Turn Latency</div>
+            <div class="hs-kpi-value" id="hsAvgTotal">0 ms</div>
+            <div class="hs-kpi-sub" id="hsTotalTurns">0 recorded turns</div>
+          </div>
+          <div class="hs-kpi-card">
+            <div class="hs-kpi-label">Today's Free-Tier Usage</div>
+            <div class="hs-kpi-value" id="hsTodayTokens">0 tok</div>
+            <div class="hs-progress-track" aria-label="Daily free-tier usage">
+              <div class="hs-progress-fill" id="hsUsageBar" style="width:0%"></div>
+            </div>
+            <div class="hs-kpi-sub" id="hsUsageMeta">0% of 250,000 daily est. • ₹0.0000</div>
+          </div>
+          <div class="hs-kpi-card">
+            <div class="hs-kpi-label">Recent Errors (24h)</div>
+            <div class="hs-kpi-value" id="hsErrorCount">0</div>
+            <div class="hs-kpi-sub" id="hsErrorMeta">All clear • 0 total errors</div>
+          </div>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Average Response Time: Hearing → Thinking → Speaking</h2>
+          <span class="muted" id="hsToolAvgChip">Tools: 0 ms avg</span>
+        </div>
+        <div class="hs-pipeline" id="hsPipeline">
+          <div class="hs-stage">
+            <div class="hs-stage-title">Hearing (STT)</div>
+            <div class="hs-stage-ms" id="hsAvgStt">0 ms</div>
+          </div>
+          <div class="hs-arrow" aria-hidden="true">→</div>
+          <div class="hs-stage">
+            <div class="hs-stage-title">Thinking (LLM)</div>
+            <div class="hs-stage-ms" id="hsAvgLlm">0 ms</div>
+          </div>
+          <div class="hs-arrow" aria-hidden="true">→</div>
+          <div class="hs-stage">
+            <div class="hs-stage-title">Speaking (TTS)</div>
+            <div class="hs-stage-ms" id="hsAvgTts">0 ms</div>
+          </div>
+        </div>
+        <div class="hs-stacked-bar" aria-label="Pipeline latency split">
+          <div class="hs-seg hs-seg-stt" id="hsBarStt" style="width:33%" title="Hearing (STT)"></div>
+          <div class="hs-seg hs-seg-llm" id="hsBarLlm" style="width:34%" title="Thinking (LLM)"></div>
+          <div class="hs-seg hs-seg-tts" id="hsBarTts" style="width:33%" title="Speaking (TTS)"></div>
+        </div>
+        <div class="hs-legend">
+          <span><i class="hs-dot hs-seg-stt"></i>Hearing (STT)</span>
+          <span><i class="hs-dot hs-seg-llm"></i>Thinking (LLM)</span>
+          <span><i class="hs-dot hs-seg-tts"></i>Speaking (TTS)</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Recent Flight Recorder Traces</h2>
+          <span class="muted" id="hsTracesMeta">Last 10 turns</span>
+        </div>
+        <div class="hs-table-wrap">
+          <table class="hs-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Provider</th>
+                <th>Hear</th>
+                <th>Think</th>
+                <th>Tool</th>
+                <th>Speak</th>
+                <th>Total</th>
+                <th>Tokens</th>
+                <th>Cost (₹)</th>
+                <th>Tools</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="hsTracesBody">
+              <tr><td colspan="11" class="empty-state">No traces recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <div id="overviewView" class="overview-view">
+    <!-- Bright Meeting Recording Banner (Milestone 22) -->
+    <section class="meeting-banner" id="meetingBanner" hidden aria-live="assertive">
+      <span class="rec-dot"></span>
+      <span id="meetingBannerText">MEETING RECORDING — JARVIS is listening</span>
+    </section>
+
+    <!-- Urgent Notification Highlight (Milestone 33) -->
+    <section class="card urgent-alerts-section" id="urgentAlertsSection" hidden aria-live="assertive">
+      <div class="card-header">
+        <h2>Urgent Alerts</h2>
+        <span class="count-badge urgent-badge" id="urgentAlertsCount">0</span>
+      </div>
+      <div id="urgentAlertsList" class="urgent-alerts-list"></div>
+    </section>
+
+    <!-- Clickable Approval Queue (shown prominently at top) -->
+    <section class="card approval-section" id="approvalSection" hidden>
+      <div class="card-header">
+        <h2>Pending Approvals</h2>
+        <span class="count-badge" id="approvalCount">0</span>
+      </div>
+      <div id="approvalList" class="approval-list"></div>
+    </section>
+
+    <div class="grid">
+      <!-- Connected Devices Panel -->
+      <section class="card">
+        <div class="card-header">
+          <h2>Connected Devices</h2>
+          <span class="muted" id="onlineCount">0 online</span>
+        </div>
+        <div id="deviceList" class="device-list"></div>
+      </section>
+
+      <!-- Shared Team Board ("team" memories only) -->
+      <section class="card">
+        <div class="card-header">
+          <h2>Shared Team Board</h2>
+          <span class="scope-tag">Team Only</span>
+        </div>
+        <form id="teamMemoryForm" class="memory-form">
+          <input type="text" id="memKey" placeholder="Key (e.g. demo_deadline)" required maxlength="120" />
+          <input type="text" id="memValue" placeholder="Note or value" required maxlength="500" />
+          <select id="memCategory" aria-label="Category">
+            <option value="project">Project</option>
+            <option value="deadline">Deadline</option>
+            <option value="pinout">Pinout</option>
+            <option value="task">Task</option>
+          </select>
+          <button type="submit" class="btn btn-primary">Add</button>
+        </form>
+        <div id="teamMemoryList" class="memory-list"></div>
+      </section>
+    </div>
+
+    <!-- Roommate Swarm Brain Card (Milestone 41) -->
+    <section class="card" id="swarmCard">
+      <div class="card-header">
+        <div>
+          <h2>Roommate Swarm Brain</h2>
+          <p class="muted" id="swarmPoolSummary" style="margin:2px 0 0;">1 Laptop Online — 16 GB Shared Pool</p>
+        </div>
+        <span class="scope-tag" id="swarmActiveModelBadge">Model: qwen2.5:7b</span>
+      </div>
+      <div class="swarm-controls">
+        <div class="brain-mode-toggle" id="brainModeToggle" role="group" aria-label="JARVIS Brain Mode">
+          <button type="button" class="mode-btn active" data-brain-mode="local">Local Single Laptop</button>
+          <button type="button" class="mode-btn" data-brain-mode="swarm">Roommate Swarm</button>
+          <button type="button" class="mode-btn" data-brain-mode="cloud">Cloud</button>
+        </div>
+        <div class="swarm-meta-actions">
+          <span class="muted" id="swarmReleaseTag">llama.cpp pinned: b5200</span>
+          <button type="button" class="btn btn-primary" id="swarmRetryBtn" style="padding:6px 12px;font-size:0.8rem;">Check &amp; Retry</button>
+        </div>
+      </div>
+      <div id="swarmWarningBanner" class="swarm-warning" hidden></div>
+      <div id="swarmNodeList" class="device-list" style="margin-top:10px;">
+        <p class="empty-state">No helper roommate laptops configured yet.</p>
+      </div>
+    </section>
+
+    <!-- Connected MCP Servers Card (Milestone 13) -->
+    <section class="card">
+      <div class="card-header">
+        <h2>MCP Servers</h2>
+        <span class="muted" id="mcpSummary">0 servers</span>
+      </div>
+      <div id="mcpServerList" class="device-list">
+        <p class="empty-state">No external MCP servers configured yet.</p>
+      </div>
+    </section>
+
+    <!-- Offline Voice ID Profiles Card (Milestone 14) -->
+    <section class="card">
+      <div class="card-header">
+        <h2>Voice ID Profiles</h2>
+        <span class="muted" id="speakerSummary">0 enrolled</span>
+      </div>
+      <p class="muted" style="margin-top:0;">
+        Convenience helper only — never replaces CONFIRM_REQUIRED approval popups for high-risk actions.
+      </p>
+      <div id="speakerList" class="device-list">
+        <p class="empty-state">No voices enrolled. Run <code>python scripts/enroll_voice.py</code> to enroll.</p>
+      </div>
+    </section>
+
+    <!-- Offline Hand-Gesture Control Card (Milestone 19) -->
+    <section class="card" id="gestureCard">
+      <div class="card-header">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <h2>Hand-Gesture Control</h2>
+          <span class="webcam-pill" id="gestureStatusPill">OFF (Privacy Default)</span>
+        </div>
+        <button type="button" class="btn btn-primary" id="gestureToggleBtn">Turn On</button>
+      </div>
+      <p class="muted" id="gestureMeta" style="margin-top:0;">
+        Webcam stays OFF until explicitly enabled. Hold a gesture for 0.5s (1.5s cooldown).
+      </p>
+      <div id="gestureMappingList" class="device-list"></div>
+    </section>
+
+    <!-- Personality, Field Mode, Charts & Diagnostics (Milestones 23, 24, 26) -->
+    <section class="card" id="fieldCard">
+      <div class="card-header">
+        <h2>Persona, Field Mode &amp; Checkup</h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <select id="personaSelect" aria-label="Personality mode">
+            <option value="default">Default Assistant</option>
+            <option value="study_buddy">Study Buddy</option>
+            <option value="demo_mode">Demo Mode</option>
+          </select>
+          <select id="voicePresetSelect" aria-label="Voice tone preset" title="Expressive local TTS tone preset">
+            <option value="calm">Calm</option>
+            <option value="energetic">Energetic</option>
+            <option value="formal">Formal</option>
+            <option value="alert">Alert</option>
+          </select>
+          <button type="button" class="btn btn-primary" id="fieldModeBtn">Field Mode</button>
+          <button type="button" class="btn btn-primary" id="runCheckupBtn">Run Checkup</button>
+        </div>
+      </div>
+      <div id="fieldModeInfo" class="muted"></div>
+      <div id="diagnosticsOutput" class="device-list" style="margin-top:8px;"></div>
+      <div id="chartsGallery" style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap;"></div>
+    </section>
+
+    <!-- Self-Learning Skills Library Card (Milestone 27) -->
+    <section class="card" id="skillsCard">
+      <div class="card-header">
+        <h2>Skills Library</h2>
+        <span class="muted" id="skillsSummary">0 skills</span>
+      </div>
+      <div id="skillsList" class="device-list">
+        <p class="empty-state">No skills drafted yet.</p>
+      </div>
+    </section>
+
+    <!-- Overnight Delegation Card (Milestone 32) -->
+    <section class="card" id="overnightCard">
+      <div class="card-header">
+        <h2>Overnight Delegation</h2>
+        <span class="muted" id="overnightSummary">0 jobs</span>
+      </div>
+      <div id="overnightList" class="device-list">
+        <p class="empty-state">No overnight jobs scheduled.</p>
+      </div>
+    </section>
+
+    <!-- Physical Robot Bridge Card (Milestone 43) -->
+    <section class="card" id="robotCard">
+      <div class="card-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2>Physical Robot Bridge</h2>
+          <span class="scope-tag" id="robotBackendBadge">simulator</span>
+          <span class="badge-paused" id="robotLabModeBadge" hidden>Lab Mode</span>
+          <span class="count-badge" id="robotEstopBadge" hidden>E-STOP LATCHED</span>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" id="robotLabModeBtn" title="Temporarily allow robot moves without per-command confirmation for 5 minutes">Enable 5-Min Lab Mode</button>
+          <button type="button" class="btn btn-deny" id="robotEstopBtn" title="Immediate zero-velocity stop and lock (Spacebar)">EMERGENCY STOP</button>
+          <button type="button" class="btn btn-ghost" id="robotResetBtn" hidden>Reset E-Stop</button>
+        </div>
+      </div>
+      <p class="muted" id="robotStatusMeta" style="margin-top:0;">
+        Hard caps: speed &le; 50%, duration &le; 3.0s, auto-stop timer always active. Press <strong>Spacebar</strong> anytime (outside text fields) for instant Emergency Stop.
+      </p>
+      <div id="robotPoseReadout" class="device-list"></div>
+    </section>
+
+    <!-- Ambient Room Presence Card (Milestone 38: ESP32 + HLK-LD2410) -->
+    <section class="card" id="presenceCard">
+      <div class="card-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2>Ambient Room Presence</h2>
+          <span class="scope-tag" id="presenceStateBadge">empty</span>
+          <span class="muted" id="presenceMeta">0 cm • 0% still • In-memory only (no camera, no logs)</span>
+        </div>
+        <span class="badge-paused" id="presenceModeBadge" hidden>Quiet Study</span>
+      </div>
+      <div id="presenceSilentBanner" class="presence-silent-banner" hidden aria-live="polite"></div>
+      <div id="presenceRulesList" class="device-list"></div>
+    </section>
+
+    <!-- Optional Focus & Fatigue Helper Card (Milestone 44) -->
+    <section class="card" id="focusCard">
+      <div class="card-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2>Focus &amp; Fatigue Helper (Optional)</h2>
+          <span class="scope-tag" id="focusScoreBadge">OFF</span>
+          <span class="badge-paused" id="focusShieldBadge" hidden>Deep Focus Shield</span>
+        </div>
+        <button type="button" class="btn btn-primary" id="focusToggleBtn">Turn On</button>
+      </div>
+      <p class="muted" id="focusDisclaimer" style="margin-top:0;">
+        Strictly a study-habit and comfort helper, NOT a medical or health diagnostic tool. Raw sensor waveforms stay in short-lived RAM only and are never saved to disk or shared with teammates.
+      </p>
+      <div id="focusNudgeBanner" class="presence-silent-banner" hidden aria-live="polite"></div>
+      <div id="focusRulesList" class="device-list"></div>
+    </section>
+
+    <!-- Study & Viva Coach Card (Milestone 34) -->
+    <section class="card" id="studyCard">
+      <div class="card-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2>Study &amp; Viva</h2>
+          <span class="count-badge" id="studyDueCount">0 due</span>
+          <span class="scope-tag" id="studyStreakBadge">0-day streak</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <select id="studyLangSelect" aria-label="Quiz language" class="study-select">
+            <option value="en">English</option>
+            <option value="mr">Marathi</option>
+            <option value="hi">Hindi</option>
+          </select>
+          <button type="button" class="btn btn-primary" id="startQuizBtn">Start 5-Min Quiz</button>
+        </div>
+      </div>
+      <p class="muted" id="studySummary" style="margin-top:0;">
+        Powered by FSRS spaced repetition and your ProjectFiles notes.
+      </p>
+      <div id="studyWeakTopics" class="device-list">
+        <p class="empty-state">No weak topics yet.</p>
+      </div>
+      <div id="studyQuizPanel" class="study-quiz-panel" hidden>
+        <div class="study-quiz-meta">
+          <span id="studyQuizProgress">Question 1 of 5</span>
+          <span class="tool-chip" id="studyQuizCitation"></span>
+        </div>
+        <div class="study-quiz-question" id="studyQuizQuestion"></div>
+        <form id="studyAnswerForm" class="command-bar">
+          <input
+            type="text"
+            id="studyAnswerInput"
+            placeholder="Type your spoken or written viva answer..."
+            autocomplete="off"
+            required
+          />
+          <button type="submit" class="btn btn-allow" id="studySubmitBtn">Check</button>
+        </form>
+        <div id="studyQuizFeedback" class="study-feedback" hidden></div>
+      </div>
+    </section>
+
+    <!-- Time-Travel Timeline Branch View (Milestone 39) -->
+    <section class="card" id="timeTravelCard">
+      <div class="card-header">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <h2>Timeline Branch</h2>
+          <span class="scope-tag" id="timeTravelCount">0 workflows</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <select id="timeTravelThreadSelect" aria-label="Workflow thread" class="study-select">
+            <option value="">Select workflow...</option>
+          </select>
+          <button type="button" class="btn btn-primary" id="timeTravelRefreshBtn">Refresh</button>
+        </div>
+      </div>
+      <p class="muted" style="margin-top:0;">
+        Click any past step to <strong>Fork From Here</strong> without re-running earlier steps.
+        Side-effect tools always ask for fresh CONFIRM_REQUIRED approval.
+      </p>
+      <form id="timeTravelStartForm" class="command-bar" style="margin-bottom:12px;">
+        <input type="text" id="timeTravelGoalInput" placeholder="Start a new checkpointed workflow goal (Plan → Research → Draft → Verify)..." maxlength="500" />
+        <button type="submit" class="btn btn-primary">Run Workflow</button>
+      </form>
+      <div id="timeTravelApprovals" class="approval-list" style="margin-bottom:10px;"></div>
+      <div id="timeTravelSteps" class="tt-timeline">
+        <p class="empty-state">No checkpointed workflow selected yet.</p>
+      </div>
+      <div id="timeTravelForkBox" class="tt-fork-box" hidden>
+        <div class="tt-fork-title" id="timeTravelForkTitle">Fork From Step</div>
+        <form id="timeTravelForkForm" class="command-bar">
+          <input type="text" id="timeTravelCorrectionInput" placeholder="Describe the assumption change or fix..." required maxlength="500" />
+          <button type="submit" class="btn btn-primary">Fork From Here</button>
+          <button type="button" class="btn btn-ghost" id="timeTravelForkCancelBtn">Cancel</button>
+        </form>
+      </div>
+      <div id="timeTravelBranches" class="tt-branches"></div>
+    </section>
+
+    <!-- Live Voice & Activity Feed -->
+    <section class="card activity-card">
+      <div class="card-header">
+        <h2>Live Voice &amp; Activity Feed</h2>
+        <span class="muted">Last 20 commands</span>
+      </div>
+      <div id="activityFeed" class="activity-feed">
+        <p class="empty-state">No commands yet. Type below or speak to JARVIS.</p>
+      </div>
+      <form id="commandForm" class="command-bar">
+        <input
+          type="text"
+          id="commandInput"
+          placeholder="Type a command for JARVIS (English, Marathi, Hindi, Hinglish, Minglish)..."
+          autocomplete="off"
+          required
+        />
+        <button type="submit" class="btn btn-primary">Send</button>
+      </form>
+    </section>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span id="wsStatus">Connecting to live feed...</span>
+  </footer>
+
+  <script src="/dashboard/static/app.js"></script>
+</body>
+</html>

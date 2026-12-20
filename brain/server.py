@@ -1,0 +1,2616 @@
+"""FastAPI application for JARVIS Brain server."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from brain.a2a_client import A2AClient
+from brain.a2a_server import A2APeerRegistry, create_a2a_router
+from brain.ambient_presence import AmbientPresenceManager
+from brain.ar_hologram import ARHologramManager, list_glb_models, resolve_glb_model_path
+from brain.auth import require_http_auth, verify_websocket_auth
+from brain.backup import create_backup_zip
+from brain.cad_fabricator import CADFabricator, list_cad_parts, resolve_cad_part_file
+from brain.config import Settings, get_settings
+from brain.dashboard_hub import (
+    DashboardApproval,
+    DashboardEventHub,
+    list_safe_glb_models,
+    resolve_safe_glb_path,
+)
+from brain.devices import PairedDeviceRegistry
+from brain.diagnostics import run_system_diagnostics
+from brain.discovery import JarvisMDNSAdvertiser
+from brain.expressive_tts import ExpressiveTTSEngine, ExpressiveTTSError, VoiceCloneConsentError
+from brain.field_mode import FieldModeManager
+from brain.focus_sense import FocusSenseEngine
+from brain.gemini_router import GeminiRouter
+from brain.graph_memory import TemporalGraphMemory
+from brain.hud_formatter import HudEventHub
+from brain.iot_mqtt import MQTTBridge
+from brain.knowledge_base import ProjectKnowledgeBase
+from brain.llm import ALL_VOICE_TOOL_SPECS, VoiceLLMAgent
+from brain.skills_manager import SkillsManager
+from brain.mcp_bridge import MCPBridgeHub
+from brain.meeting_scribe import MeetingScribe
+from brain.memory import MemoryStore
+from brain.notifications import NotificationTriageEngine
+from brain.overnight import OvernightEngine
+from brain.personas import PersonaManager
+from brain.robot_bridge import (
+    RobotBridge,
+    RobotEmergencyStopError,
+    RobotSafetyError,
+    is_emergency_stop_utterance,
+)
+from brain.router import MultiDeviceRouter
+from brain.sandbox import CodeSandbox
+from brain.sarvam_stt import SarvamSTTClient, SarvamSTTError
+from brain.sarvam_tts import SarvamTTSClient, SarvamTTSError
+from brain.scheduler import ReminderScheduler
+from brain.speaker_id import SpeakerIDEngine, SpeakerIdentity
+from brain.study_coach import StudyCoach
+from brain.swarm_cluster import SwarmClusterManager, SwarmNodeConfig
+from brain.team import TeamManager
+from brain.telemetry import TraceLogger, estimate_tokens
+from brain.time_travel import TimeTravelWorkflowEngine
+from brain.vision_camera import CameraVisionProcessor
+from brain.workers import BackgroundJobManager
+from brain.tools_registry import create_default_safety_gate
+from brain.voice import ensure_wav_bytes, synthesize_speech, transcribe_audio
+from pc_agent.computer_use import EmergencyStopFlag
+from pc_agent.gestures import GestureController
+from pc_agent.quick_bar import build_quick_action_prompt, detect_clipboard_secret
+from shared.protocol import (
+    CommandRequest,
+    CommandResponse,
+    ConfirmationDecisionRequest,
+    DeviceInfo,
+    LanguageCode,
+    MessageType,
+    ToolExecutionResult,
+    WSFrame,
+)
+from shared.safety import ToolTier
+
+logger = logging.getLogger(__name__)
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2500)
+    language: LanguageCode = LanguageCode.EN
+    speaker: str | None = None
+    codec: str | None = None
+
+
+class FactRequest(BaseModel):
+    key: str = Field(..., min_length=1, max_length=120)
+    value: str = Field(..., min_length=1, max_length=2000)
+    category: str = Field(default="general", max_length=80)
+
+
+class FileTransferRequest(BaseModel):
+    source_device: str = Field(..., min_length=1, max_length=120)
+    target_device: str = Field(..., min_length=1, max_length=120)
+    filename: str = Field(..., min_length=1, max_length=500)
+    confirmed: bool = False
+
+
+class JoinTeamRequest(BaseModel):
+    device_name: str = Field(..., min_length=1, max_length=120)
+    owner_name: str = Field(..., min_length=1, max_length=120)
+    timeout_seconds: float = Field(default=30.0, ge=0.05, le=120.0)
+
+
+class JoinDecisionRequest(BaseModel):
+    approved: bool
+
+
+class PauseDeviceRequest(BaseModel):
+    paused: bool
+
+
+class ConsentDecisionRequest(BaseModel):
+    approved: bool
+
+
+class GestureModeRequest(BaseModel):
+    enabled: bool
+
+
+class PersonaRequest(BaseModel):
+    mode: str = Field(..., min_length=1, max_length=60)
+
+
+class VoicePresetRequest(BaseModel):
+    preset: str = Field(..., min_length=1, max_length=40)
+
+
+class ExpressiveTTSRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+    language: str = Field(default="en-IN", max_length=20)
+    preset: str | None = Field(default=None, max_length=40)
+    mood: str | None = Field(default=None, max_length=40)
+    is_alert: bool = False
+    caption: str | None = Field(default=None, max_length=400)
+
+
+class QuickBarRequest(BaseModel):
+    action: str = Field(default="explain", max_length=40)
+    text: str = Field(..., min_length=1, max_length=8000)
+    custom_question: str = Field(default="", max_length=500)
+    target_language: str = Field(default="mr", max_length=10)
+
+
+class FieldModeRequest(BaseModel):
+    enabled: bool
+    ip_override: str | None = None
+
+
+class SkillToggleRequest(BaseModel):
+    approved: bool
+
+
+class TeamMemoryRequest(BaseModel):
+    key: str = Field(..., min_length=1, max_length=120)
+    value: str = Field(..., min_length=1, max_length=2000)
+    category: str = Field(default="project", max_length=80)
+    owner_name: str = Field(default="team", max_length=120)
+
+
+class ARProjectRequest(BaseModel):
+    description: str = Field(..., min_length=1, max_length=500)
+    model_filename: str | None = Field(default=None, max_length=200)
+
+
+class ARCommandRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=300)
+
+
+class TelemetryIngestRequest(BaseModel):
+    topic: str = Field(..., min_length=1, max_length=200)
+    payload: str | int | float | dict[str, Any]
+
+
+class RobotMoveRequest(BaseModel):
+    direction: str = Field(..., min_length=1, max_length=40)
+    speed_pct: float = Field(default=25.0)
+    duration_sec: float = Field(default=1.0)
+    confirmed: bool = False
+    clamp: bool = True
+
+
+class RobotServoRequest(BaseModel):
+    joint_name: str = Field(..., min_length=1, max_length=40)
+    angle_deg: float
+    confirmed: bool = False
+    clamp: bool = True
+
+
+class RobotEmergencyStopRequest(BaseModel):
+    reason: str = Field(default="Emergency stop triggered", max_length=200)
+    source: str = Field(default="api", max_length=40)
+
+
+class RobotLabModeRequest(BaseModel):
+    enabled: bool
+    duration_sec: float | None = Field(default=None, gt=0.0, le=300.0)
+
+
+class PresenceMockRequest(BaseModel):
+    state: str = Field(default="empty", max_length=20)
+    distance_cm: int = Field(default=0, ge=0, le=600)
+    stillness_confidence: int | None = Field(default=None, ge=0, le=100)
+
+
+class NotificationIngestRequest(BaseModel):
+    app_name: str = Field(..., min_length=1, max_length=80)
+    title: str = Field(default="", max_length=100)
+    short_snippet: str = Field(default="", max_length=500)
+    timestamp: float | int | str | None = None
+    package_name: str = Field(default="", max_length=140)
+    language: str = Field(default="en", max_length=16)
+
+
+class NotificationSummaryRequest(BaseModel):
+    language: str = Field(default="en", max_length=16)
+    mark_summarized: bool = False
+
+
+class StudyQuizStartRequest(BaseModel):
+    topic: str | None = Field(default=None, max_length=120)
+    max_questions: int = Field(default=5, ge=1, le=20)
+    language: str = Field(default="en", max_length=16)
+
+
+class StudyQuizAnswerRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=64)
+    answer: str = Field(..., max_length=2000)
+    rating: str | int | None = None
+
+
+class StudyGenerateRequest(BaseModel):
+    topic: str = Field(..., min_length=1, max_length=120)
+    count: int = Field(default=5, ge=1, le=20)
+    language: str = Field(default="en", max_length=16)
+    scope: str = Field(default="personal", max_length=20)
+
+
+class HudModeRequest(BaseModel):
+    mode: str = Field(..., min_length=1, max_length=40)
+
+
+class HudGuideRequest(BaseModel):
+    title: str = Field(default="Guide", max_length=80)
+    steps: list[str] = Field(..., min_length=1, max_length=50)
+    start_index: int = Field(default=0, ge=0)
+    activate: bool = True
+
+
+class HudPushRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+    kind: str = Field(default="reply", max_length=32)
+    title: str = Field(default="Notification", max_length=80)
+    source_language: str | None = Field(default=None, max_length=16)
+    target_language: str = Field(default="en", max_length=16)
+    translated_text: str | None = Field(default=None, max_length=2000)
+    priority: str = Field(default="normal", max_length=24)
+    is_urgent: bool = False
+
+
+class HudVoiceCommandRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=200)
+
+
+class SwarmModeRequest(BaseModel):
+    mode: str = Field(..., min_length=1, max_length=40)
+
+
+class SwarmNodeRequest(BaseModel):
+    node_id: str = Field(..., min_length=1, max_length=80)
+    label: str = Field(default="", max_length=120)
+    owner: str = Field(default="", max_length=120)
+    host: str = Field(..., min_length=1, max_length=120)
+    port: int = Field(default=50052, ge=1, le=65535)
+    health_port: int = Field(default=50053, ge=1, le=65535)
+    max_memory_mb: int = Field(default=8192, ge=512, le=524288)
+    enabled: bool = True
+
+
+class FocusToggleRequest(BaseModel):
+    enabled: bool
+
+
+class FocusHrIngestRequest(BaseModel):
+    topic: str = Field(default="project/wearable/hr", max_length=120)
+    bpm: float | None = None
+    payload: str | int | float | dict[str, Any] | None = None
+
+
+class WorkflowStartRequest(BaseModel):
+    goal: str = Field(..., min_length=1, max_length=1000)
+    thread_id: str | None = Field(default=None, max_length=120)
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkflowReplayRequest(BaseModel):
+    checkpoint_id: str = Field(..., min_length=1, max_length=200)
+
+
+class WorkflowForkRequest(BaseModel):
+    step_number: int = Field(..., ge=1, le=4)
+    correction_text: str = Field(..., min_length=1, max_length=1000)
+    parent_branch_id: str | None = Field(default=None, max_length=200)
+
+
+class WorkflowApprovalRequest(BaseModel):
+    approved: bool
+    branch_id: str | None = Field(default=None, max_length=200)
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    genai_client: Any | None = None,
+    stt_client: SarvamSTTClient | None = None,
+    tts_client: SarvamTTSClient | None = None,
+    voice_agent: VoiceLLMAgent | None = None,
+    device_registry: PairedDeviceRegistry | None = None,
+    team_manager: TeamManager | None = None,
+    mcp_bridge: MCPBridgeHub | None = None,
+    speaker_id_engine: SpeakerIDEngine | None = None,
+    knowledge_base: ProjectKnowledgeBase | None = None,
+    worker_manager: BackgroundJobManager | None = None,
+    camera_vision: CameraVisionProcessor | None = None,
+    gesture_controller: GestureController | None = None,
+    mqtt_bridge: MQTTBridge | None = None,
+    computer_use_stop_flag: EmergencyStopFlag | None = None,
+    meeting_scribe: MeetingScribe | None = None,
+    skills_manager: SkillsManager | None = None,
+    graph_memory: TemporalGraphMemory | None = None,
+    a2a_peer_registry: A2APeerRegistry | None = None,
+    expressive_tts: ExpressiveTTSEngine | None = None,
+    ar_hologram_manager: ARHologramManager | None = None,
+    overnight_engine: OvernightEngine | None = None,
+    notification_engine: NotificationTriageEngine | None = None,
+    hud_hub: HudEventHub | None = None,
+    ambient_presence: AmbientPresenceManager | None = None,
+    swarm_manager: SwarmClusterManager | None = None,
+    study_coach: StudyCoach | None = None,
+    cad_fabricator: CADFabricator | None = None,
+    telemetry_logger: TraceLogger | None = None,
+    focus_sense_engine: FocusSenseEngine | None = None,
+    robot_bridge: RobotBridge | None = None,
+    time_travel_engine: TimeTravelWorkflowEngine | None = None,
+) -> FastAPI:
+    """Create and configure the JARVIS Brain FastAPI app."""
+    cfg = settings or get_settings()
+    safety_gate = create_default_safety_gate()
+    registry = device_registry or PairedDeviceRegistry.from_json_file(cfg.jarvis_devices_config)
+    device_hub = MultiDeviceRouter(registry)
+    memory = MemoryStore(cfg.jarvis_db_path)
+    team = team_manager or TeamManager(cfg.jarvis_db_path)
+    dashboard = DashboardEventHub(max_activity=20)
+    mcp_hub = mcp_bridge or MCPBridgeHub(config_path="mcp_servers.json")
+    speaker_id = speaker_id_engine or SpeakerIDEngine(
+        cfg.jarvis_db_path,
+        model_path=cfg.speaker_model_path,
+        similarity_threshold=cfg.speaker_similarity_threshold,
+    )
+    kb = knowledge_base or ProjectKnowledgeBase(
+        cfg.jarvis_db_path,
+        ollama_base_url=cfg.ollama_base_url,
+        embed_model=cfg.ollama_embed_model,
+    )
+    async def _on_job_complete(evt: dict[str, Any]) -> None:
+        await dashboard.broadcast("job_update", evt)
+
+    workers = worker_manager or BackgroundJobManager(
+        cfg.jarvis_db_path,
+        shared_dir=cfg.jarvis_shared_dir,
+        knowledge_base=kb,
+        memory_store=memory,
+        on_complete=_on_job_complete,
+        is_paused_fn=lambda owner: any(
+            d.owner_name.lower() == owner.lower() and d.is_paused for d in team.list_devices()
+        ),
+    )
+    cam_vision = camera_vision or CameraVisionProcessor(
+        cfg,
+        shared_dir=cfg.jarvis_shared_dir,
+        is_device_paused_fn=lambda dev_name: bool(
+            (d := team.get_device(dev_name)) and d.is_paused
+        ),
+    )
+    scheduler = ReminderScheduler(
+        cfg.jarvis_db_path,
+        is_device_paused_fn=lambda dev_name: bool(
+            (d := team.get_device(dev_name)) and d.is_paused
+        ),
+    )
+    router = GeminiRouter(
+        settings=cfg,
+        memory=memory,
+        safety_gate=safety_gate,
+        device_hub=device_hub,
+        genai_client=genai_client,
+    )
+    stt = stt_client or SarvamSTTClient(cfg)
+    tts = tts_client or SarvamTTSClient(cfg)
+    loop_ref: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}
+
+    def _schedule_coro(coro: Any) -> None:
+        loop = loop_ref["loop"]
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        else:
+            coro.close()
+
+    async def _resolve_pending_from_gesture(approved: bool) -> dict[str, Any]:
+        pending_items = dashboard.list_approvals()
+        if pending_items:
+            target = pending_items[0]
+            aid = str(target["approval_id"])
+            res = await dashboard_resolve_approval(aid, ConsentDecisionRequest(approved=approved))
+            return {"ok": True, "approval_id": aid, "approved": approved, "result": res}
+
+        # Fall back to active VoiceLLMAgent pending confirmation if not queued on dashboard
+        for sid, act in list(v_agent.confirmations._pending.items()):  # noqa: SLF001
+            word = "yes" if approved else "no"
+            llm_res = await v_agent.generate_reply(word, session_id=sid)
+            await dashboard.add_activity(
+                user_text=f"[Gesture {'Thumbs_Up' if approved else 'Thumbs_Down'}] {act.tool_name}",
+                assistant_text=llm_res.assistant_text,
+                device=act.target,
+                tools=[t.get("name", "") for t in llm_res.tool_calls if t.get("name")],
+                language=llm_res.detected_language.value,
+                status="error" if llm_res.error else "completed",
+            )
+            return {
+                "ok": True,
+                "confirmation_id": act.confirmation_id,
+                "approved": approved,
+                "assistant_text": llm_res.assistant_text,
+            }
+        return {"ok": False, "error": "No pending confirmation to resolve."}
+
+    gestures = gesture_controller or GestureController(
+        on_pause_or_cancel_audio=lambda: (
+            _schedule_coro(dashboard.broadcast("cancel_audio", {"reason": "gesture_open_palm"})),
+            {"ok": True, "action": "pause_or_cancel_audio"},
+        )[1],
+        on_confirm_pending=lambda: (
+            _schedule_coro(_resolve_pending_from_gesture(True)),
+            {"ok": True, "action": "confirm_pending"},
+        )[1],
+        on_reject_pending=lambda: (
+            _schedule_coro(_resolve_pending_from_gesture(False)),
+            {"ok": True, "action": "reject_pending"},
+        )[1],
+        on_state_change=lambda active, detail: _schedule_coro(
+            dashboard.set_gesture_mode(active, detail=detail)
+        ),
+    )
+
+    async def _toggle_gesture_mode(enabled: bool) -> dict[str, Any]:
+        res = gestures.set_enabled(enabled)
+        await dashboard.set_gesture_mode(
+            bool(res.get("camera_active")),
+            detail=str(res.get("error") or ("Webcam active" if res.get("camera_active") else "Gesture mode off")),
+            last_action=str(res.get("last_action") or ""),
+        )
+        return res
+
+    hud = hud_hub or HudEventHub()
+
+    async def _broadcast_sensor_alert(spoken: str, evt: dict[str, Any]) -> None:
+        await dashboard.broadcast("sensor_alert", {"spoken_message": spoken, **evt})
+        await hud.push_sensor_alert(spoken, evt)
+
+    mqtt = mqtt_bridge or MQTTBridge(
+        cfg,
+        on_alert=lambda spoken, evt: _schedule_coro(_broadcast_sensor_alert(spoken, evt)),
+        on_reading=lambda reading: _schedule_coro(
+            dashboard.publish_telemetry(reading)
+        ),
+    )
+    if mqtt_bridge is not None and mqtt._on_alert is None:  # noqa: SLF001
+        mqtt._on_alert = lambda spoken, evt: _schedule_coro(  # noqa: SLF001
+            _broadcast_sensor_alert(spoken, evt)
+        )
+    if mqtt_bridge is not None and mqtt._on_reading is None:  # noqa: SLF001
+        mqtt._on_reading = lambda reading: _schedule_coro(  # noqa: SLF001
+            dashboard.publish_telemetry(reading)
+        )
+
+    robot = robot_bridge or RobotBridge(
+        cfg,
+        mqtt_bridge=mqtt,
+        on_state_change=lambda evt_type, payload: _schedule_coro(
+            dashboard.broadcast(evt_type, payload)
+        ),
+    )
+    if robot_bridge is not None and robot._on_state_change is None:  # noqa: SLF001
+        robot._on_state_change = lambda evt_type, payload: _schedule_coro(  # noqa: SLF001
+            dashboard.broadcast(evt_type, payload)
+        )
+
+    scribe = meeting_scribe or MeetingScribe(
+        shared_dir=cfg.jarvis_shared_dir,
+        speaker_id=speaker_id,
+        memory_store=memory,
+        scheduler=scheduler,
+        announce_fn=lambda msg: dashboard.broadcast("meeting_notice", {"spoken_message": msg}),
+        on_recording_state=lambda rec, title: dashboard.set_meeting_state(rec, title),
+    )
+    personas = PersonaManager(cfg.jarvis_db_path)
+    tts_expressive = expressive_tts or ExpressiveTTSEngine(
+        cfg,
+        db_path=cfg.jarvis_db_path,
+        sarvam_tts_client=tts,
+    )
+    sandbox = CodeSandbox(shared_dir=cfg.jarvis_shared_dir)
+    cad_fab = cad_fabricator or CADFabricator(
+        shared_dir=cfg.jarvis_shared_dir,
+        settings=cfg,
+        genai_client=genai_client,
+        sandbox=sandbox,
+    )
+    field_mode = FieldModeManager(port=cfg.server_port)
+    skills = skills_manager or SkillsManager(
+        skills_dir="skills",
+        registered_tools=ALL_VOICE_TOOL_SPECS.keys(),
+        tool_tiers={k: v.safety_level for k, v in ALL_VOICE_TOOL_SPECS.items()},
+    )
+    graph = graph_memory or TemporalGraphMemory(
+        cfg.jarvis_db_path,
+        backend=cfg.graph_backend,
+    )
+    a2a_peers = a2a_peer_registry or A2APeerRegistry.from_json_file("a2a_peers.json")
+    a2a_client = A2AClient(a2a_peers)
+    telemetry = telemetry_logger or TraceLogger(
+        cfg.jarvis_db_path,
+        otel_enabled=cfg.otel_enabled,
+        otel_service_name=cfg.otel_service_name,
+        otel_exporter_endpoint=cfg.otel_exporter_otlp_endpoint,
+        free_tier_daily_tokens=cfg.free_tier_daily_tokens,
+        extra_secrets=[
+            cfg.gemini_api_key,
+            cfg.sarvam_api_key,
+            cfg.jarvis_auth_token,
+            cfg.hass_token,
+        ],
+        env_file=".env",
+    )
+    swarm = swarm_manager or SwarmClusterManager(
+        config_path="swarm_nodes.json",
+        ollama_model=cfg.ollama_model,
+        cloud_model=cfg.gemini_model,
+        default_mode="cloud" if cfg.gemini_api_key else "local",
+        on_state_change=lambda st: _schedule_coro(dashboard.broadcast("swarm_state", st)),
+    )
+    async def _on_overnight_update(evt: dict[str, Any]) -> None:
+        await dashboard.broadcast("overnight_update", evt)
+
+    overnight = overnight_engine or OvernightEngine(
+        cfg.jarvis_db_path,
+        shared_dir=cfg.jarvis_shared_dir,
+        max_steps=cfg.overnight_max_steps,
+        max_minutes=cfg.overnight_max_minutes,
+        on_update=_on_overnight_update,
+    )
+
+    ar_hologram = ar_hologram_manager or ARHologramManager(
+        settings=cfg,
+        genai_client=genai_client,
+        broadcast_fn=dashboard.broadcast,
+        sensor_reader_fn=lambda: mqtt.get_sensor_readings("project/sensors/#"),
+    )
+
+    async def _run_room_idle_scene(rule_cfg: dict[str, Any]) -> None:
+        from brain.home_assistant import HomeAssistantError, HomeAssistantTVController
+
+        actions: list[dict[str, Any]] = []
+        tv_entity = str(rule_cfg.get("idle_tv_entity") or "").strip()
+        if tv_entity:
+            ha_tv = HomeAssistantTVController(cfg)
+            try:
+                res = await ha_tv.tv_power(tv_entity, "turn_off")
+                actions.append({"entity_id": tv_entity, "result": res})
+            except HomeAssistantError as exc:
+                logger.warning("Room idle TV turn_off skipped: %s", exc)
+                actions.append({"entity_id": tv_entity, "error": str(exc)})
+
+        light_entity = str(rule_cfg.get("idle_light_entity") or "").strip().lower()
+        if light_entity and (light_entity.startswith("light.") or light_entity.startswith("switch.")):
+            if cfg.hass_mock:
+                actions.append({"entity_id": light_entity, "state": "off", "mock": True})
+            elif cfg.hass_url and cfg.hass_token:
+                domain = light_entity.split(".", 1)[0]
+                try:
+                    import httpx
+
+                    async with httpx.AsyncClient(timeout=8.0) as client:
+                        resp = await client.post(
+                            f"{cfg.hass_url.rstrip('/')}/api/services/{domain}/turn_off",
+                            headers={
+                                "Authorization": f"Bearer {cfg.hass_token}",
+                                "Content-Type": "application/json",
+                            },
+                            json={"entity_id": light_entity},
+                        )
+                        actions.append({"entity_id": light_entity, "ok": resp.status_code < 400})
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Room idle light turn_off failed: %s", exc)
+                    actions.append({"entity_id": light_entity, "error": str(exc)})
+
+        await dashboard.broadcast(
+            "presence_idle_scene",
+            {"scene": rule_cfg.get("idle_scene_name", "room_idle"), "actions": actions},
+        )
+
+    presence = ambient_presence or AmbientPresenceManager(
+        cfg,
+        on_greeting=lambda evt: _schedule_coro(dashboard.broadcast("presence_greeting", evt)),
+        on_silent_notification=lambda evt: _schedule_coro(
+            dashboard.broadcast("silent_notification", evt)
+        ),
+        on_mic_pause=lambda paused, reason: _schedule_coro(
+            dashboard.broadcast("mic_listener_state", {"paused": paused, "reason": reason})
+        ),
+        on_room_idle_scene=lambda rule_cfg: _schedule_coro(_run_room_idle_scene(rule_cfg)),
+        on_state_change=lambda snap: _schedule_coro(dashboard.broadcast("presence_update", snap)),
+    )
+    async def _broadcast_urgent_notification(spoken: str, evt: dict[str, Any]) -> None:
+        await dashboard.broadcast("speak_alert", {"spoken_message": spoken, "notification": evt})
+        title = str(evt.get("title") or evt.get("app_name") or "URGENT")
+        await hud.push_notification(
+            spoken,
+            title=title,
+            priority=str(evt.get("priority") or "URGENT"),
+            is_urgent=True,
+            source="notification_m33",
+        )
+
+    notifications = notification_engine or NotificationTriageEngine(
+        cfg.jarvis_db_path,
+        rules_path=cfg.notification_rules_path,
+        is_paused_fn=lambda: any(
+            d.is_paused for d in team.list_devices() if d.device_name.lower() in {"pc", "host", "laptop"}
+        ),
+        on_speak_urgent=lambda spoken, evt: _schedule_coro(
+            _broadcast_urgent_notification(spoken, evt)
+        ),
+        on_dashboard_highlight=lambda evt: _schedule_coro(
+            dashboard.add_urgent_notification(evt)
+        ),
+    )
+    focus_sense = focus_sense_engine or FocusSenseEngine(
+        cfg,
+        rules_path=cfg.focus_rules_path,
+        notification_engine=notifications,
+        on_fatigue_nudge=lambda evt: _schedule_coro(
+            dashboard.broadcast("focus_fatigue_nudge", evt)
+        ),
+        on_state_change=lambda snap: _schedule_coro(
+            dashboard.broadcast("focus_update", snap)
+        ),
+    )
+    _orig_presence_state_cb = presence._on_state_change  # noqa: SLF001
+
+    def _linked_presence_state_cb(snap: dict[str, Any]) -> Any:
+        try:
+            cur = snap.get("current") or {}
+            focus_sense.update_desk_presence(bool(cur.get("occupied", False)))
+        except Exception:  # noqa: BLE001
+            pass
+        if _orig_presence_state_cb is not None:
+            return _orig_presence_state_cb(snap)
+        return None
+
+    presence._on_state_change = _linked_presence_state_cb  # noqa: SLF001
+    study = study_coach or StudyCoach(
+        cfg.jarvis_db_path,
+        knowledge_base=kb,
+        genai_client=genai_client,
+        gemini_model=cfg.gemini_model,
+    )
+
+    async def _run_diagnostics() -> dict[str, Any]:
+        devs = await _build_dashboard_devices()
+        return run_system_diagnostics(
+            gemini_configured=bool(cfg.gemini_api_key),
+            sarvam_configured=bool(cfg.sarvam_api_key),
+            ollama_base_url=cfg.ollama_base_url,
+            db_path=cfg.jarvis_db_path,
+            shared_dir=cfg.jarvis_shared_dir,
+            connected_devices=devs,
+            wristband_online=dashboard.wristband_online,
+            hass_configured=bool(cfg.hass_mock or (cfg.hass_url and cfg.hass_token)),
+        )
+
+    time_travel = time_travel_engine or TimeTravelWorkflowEngine(
+        cfg.jarvis_db_path,
+        safety_gate=safety_gate,
+    )
+
+    v_agent = voice_agent or VoiceLLMAgent(
+        settings=cfg,
+        genai_client=genai_client,
+        device_hub=device_hub,
+        memory_store=memory,
+        scheduler=scheduler,
+        knowledge_base=kb,
+        worker_manager=workers,
+        gesture_toggle_fn=_toggle_gesture_mode,
+        mqtt_bridge=mqtt,
+        meeting_scribe=scribe,
+        persona_manager=personas,
+        code_sandbox=sandbox,
+        diagnostics_fn=_run_diagnostics,
+        skills_manager=skills,
+        graph_memory=graph,
+        a2a_client=a2a_client,
+        ar_hologram=ar_hologram,
+        overnight_engine=overnight,
+        notification_engine=notifications,
+        study_coach=study,
+        cad_fabricator=cad_fab,
+        robot_bridge=robot,
+        time_travel_engine=time_travel,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        loop_ref["loop"] = asyncio.get_running_loop()
+        logging.basicConfig(level=getattr(logging, cfg.jarvis_log_level.upper(), logging.INFO))
+        scheduler.start()
+        await mqtt.start_listener()
+        await presence.start_listener()
+        await focus_sense.start()
+        advertiser: JarvisMDNSAdvertiser | None = None
+        if cfg.jarvis_host != "test":
+            try:
+                advertiser = JarvisMDNSAdvertiser(port=cfg.server_port)
+                advertiser.start()
+            except Exception as exc:  # noqa: BLE001
+                logger.info("mDNS advertiser unavailable (install zeroconf to enable): %s", exc)
+                advertiser = None
+        yield
+        await focus_sense.stop()
+        await presence.stop()
+        await robot.shutdown()
+        await mqtt.stop()
+        await dashboard.stop()
+        gestures.stop()
+        swarm.stop_swarm()
+        if advertiser is not None:
+            advertiser.stop()
+        scheduler.close()
+        speaker_id.close()
+        kb.close()
+        workers.close()
+        team.close()
+        personas.close()
+        tts_expressive.close()
+        graph.close()
+        overnight.close()
+        notifications.close()
+        study.close()
+        telemetry.close()
+        time_travel.close()
+        memory.close()
+
+    app = FastAPI(
+        title="JARVIS Brain",
+        version="1.0.0",
+        description="Multilingual Cross-Device AI Agent Brain (Windows + Android)",
+        lifespan=lifespan,
+    )
+
+    # Override dependency so injected Settings work cleanly in tests
+    app.dependency_overrides[get_settings] = lambda: cfg
+    app.state.settings = cfg
+    app.state.memory = memory
+    app.state.team = team
+    app.state.scheduler = scheduler
+    app.state.dashboard = dashboard
+    app.state.mcp_bridge = mcp_hub
+    app.state.speaker_id = speaker_id
+    app.state.knowledge_base = kb
+    app.state.workers = workers
+    app.state.camera_vision = cam_vision
+    cu_stop_flag = computer_use_stop_flag or EmergencyStopFlag()
+    app.state.computer_use_stop_flag = cu_stop_flag
+    app.state.gestures = gestures
+    app.state.mqtt_bridge = mqtt
+    app.state.meeting_scribe = scribe
+    app.state.personas = personas
+    app.state.expressive_tts = tts_expressive
+    app.state.sandbox = sandbox
+    app.state.field_mode = field_mode
+    app.state.skills = skills
+    app.state.graph_memory = graph
+    app.state.a2a_peers = a2a_peers
+    app.state.a2a_client = a2a_client
+    app.state.telemetry = telemetry
+    app.state.ar_hologram = ar_hologram
+    app.state.overnight = overnight
+    app.state.notifications = notifications
+    app.state.hud = hud
+    app.state.ambient_presence = presence
+    app.state.focus_sense = focus_sense
+    app.state.swarm = swarm
+    app.state.study_coach = study
+    app.state.cad_fabricator = cad_fab
+    app.state.robot = robot
+    app.state.time_travel = time_travel
+    app.state.safety_gate = safety_gate
+
+    app.include_router(
+        create_a2a_router(
+            peer_registry=a2a_peers,
+            memory_store=memory,
+            dashboard=dashboard,
+            agent_name=a2a_peers.self_agent_name,
+            base_url=f"http://127.0.0.1:{cfg.server_port}",
+        )
+    )
+
+    dashboard_dir = Path(__file__).resolve().parent / "dashboard"
+    if dashboard_dir.is_dir():
+        app.mount("/dashboard/static", StaticFiles(directory=str(dashboard_dir)), name="dashboard-static")
+    app.state.device_hub = device_hub
+    app.state.router = router
+    app.state.voice_agent = v_agent
+    app.state.stt = stt
+    app.state.tts = tts
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        devices = await device_hub.list_devices()
+        return {
+            "status": "ok",
+            "service": "jarvis-brain",
+            "gemini_configured": bool(cfg.gemini_api_key),
+            "sarvam_configured": bool(cfg.sarvam_api_key),
+            "auth_configured": bool(cfg.jarvis_auth_token),
+            "connected_devices": len(devices),
+            "registered_tools": len(safety_gate.list_tools()),
+        }
+
+    @app.get("/tools", dependencies=[Depends(require_http_auth)])
+    async def list_tools() -> dict[str, Any]:
+        return {"tools": [spec.model_dump(mode="json") for spec in safety_gate.list_tools()]}
+
+    @app.get("/devices", dependencies=[Depends(require_http_auth)])
+    async def list_devices() -> dict[str, Any]:
+        devices = await device_hub.list_devices()
+        return {"devices": [d.model_dump(mode="json") for d in devices]}
+
+    @app.post("/command", response_model=CommandResponse, dependencies=[Depends(require_http_auth)])
+    async def run_command(req: CommandRequest) -> CommandResponse:
+        turn_t0 = time.perf_counter()
+        llm_t0 = time.perf_counter()
+        resp = await router.handle_command(
+            text=req.text,
+            session_id=req.session_id,
+            language_hint=req.language_hint,
+        )
+        llm_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
+        tts_ms = 0.0
+        if req.synthesize_audio and resp.reply_text:
+            tts_t0 = time.perf_counter()
+            try:
+                audio = await tts.synthesize(resp.reply_text, language=resp.language)
+                resp.audio_base64 = audio.audio_base64
+                resp.audio_codec = audio.codec
+            except SarvamTTSError as exc:
+                logger.warning("TTS synthesis failed during /command: %s", exc)
+                resp.error = resp.error or str(exc)
+            finally:
+                tts_ms = round((time.perf_counter() - tts_t0) * 1000.0, 2)
+        tool_names = [
+            str(t.get("tool_name") or t.get("name") or "")
+            for t in resp.tool_calls
+            if isinstance(t, dict)
+        ]
+        telemetry.record_trace(
+            llm_ms=llm_ms,
+            tts_ms=tts_ms,
+            total_ms=round((time.perf_counter() - turn_t0) * 1000.0, 2),
+            provider=cfg.gemini_model or "gemini",
+            estimated_tokens=estimate_tokens(req.text, resp.reply_text),
+            tools_called=[n for n in tool_names if n],
+            status="error" if resp.error or resp.status == "error" else resp.status,
+            model=cfg.gemini_model,
+        )
+        return resp
+
+    @app.post(
+        "/confirmations/{confirmation_id}",
+        response_model=CommandResponse,
+        dependencies=[Depends(require_http_auth)],
+    )
+    async def decide_confirmation(
+        confirmation_id: str,
+        req: ConfirmationDecisionRequest,
+    ) -> CommandResponse:
+        resp = await router.resolve_confirmation(
+            confirmation_id=confirmation_id,
+            approved=req.approved,
+        )
+        if resp.error and "not found" in resp.error.lower():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=resp.error)
+        return resp
+
+    @app.get("/confirmations/{session_id}/pending", dependencies=[Depends(require_http_auth)])
+    async def get_pending_confirmation(session_id: str) -> dict[str, Any]:
+        pending = memory.get_latest_pending_confirmation(session_id)
+        return {"pending": pending.model_dump(mode="json") if pending else None}
+
+    @app.post("/voice/stt", dependencies=[Depends(require_http_auth)])
+    async def voice_stt(
+        file: UploadFile = File(...),
+        language_code: str | None = Form(default=None),
+    ) -> dict[str, Any]:
+        audio_bytes = await file.read()
+        try:
+            result = await stt.transcribe(
+                audio_bytes,
+                filename=file.filename or "audio.wav",
+                content_type=file.content_type or "audio/wav",
+                language_code=language_code,
+            )
+            return {
+                "transcript": result.transcript,
+                "language_code": result.language_code,
+            }
+        except SarvamSTTError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    @app.post("/voice/tts", dependencies=[Depends(require_http_auth)])
+    async def voice_tts(req: TTSRequest) -> dict[str, Any]:
+        try:
+            result = await tts.synthesize(
+                req.text,
+                language=req.language,
+                speaker=req.speaker,
+                codec=req.codec,
+            )
+            return {
+                "audio_base64": result.audio_base64,
+                "codec": result.codec,
+                "language_code": result.language_code,
+                "sample_rate": result.sample_rate,
+            }
+        except SarvamTTSError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    @app.post("/voice/expressive-tts", dependencies=[Depends(require_http_auth)])
+    async def voice_expressive_tts(req: ExpressiveTTSRequest) -> dict[str, Any]:
+        try:
+            res = await tts_expressive.synthesize(
+                req.text,
+                language_code=req.language,
+                preset=req.preset,
+                persona_mode=personas.get_active_mode(),
+                mood=req.mood,
+                is_alert=req.is_alert,
+                custom_caption=req.caption,
+            )
+        except VoiceCloneConsentError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        except (ValueError, ExpressiveTTSError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return {
+            "audio_base64": base64.b64encode(res.audio_bytes).decode("ascii"),
+            "codec": res.codec,
+            "sample_rate": res.sample_rate,
+            "language_code": res.language_code,
+            "backend_used": res.backend_used,
+            "preset": res.preset,
+            "caption": res.caption,
+            "chunks": res.chunks,
+            "cached": res.cached,
+            "fallback_used": res.fallback_used,
+            "fallback_reason": res.fallback_reason,
+            "latency_ms": round(res.latency_ms, 2),
+        }
+
+    @app.post("/voice/command", response_model=CommandResponse, dependencies=[Depends(require_http_auth)])
+    async def voice_command(
+        file: UploadFile = File(...),
+        session_id: str = Form(default="default"),
+        language_code: str | None = Form(default=None),
+        synthesize_audio: bool = Form(default=True),
+    ) -> CommandResponse:
+        turn_t0 = time.perf_counter()
+        audio_bytes = await file.read()
+        stt_t0 = time.perf_counter()
+        try:
+            stt_res = await stt.transcribe(
+                audio_bytes,
+                filename=file.filename or "audio.wav",
+                content_type=file.content_type or "audio/wav",
+                language_code=language_code,
+            )
+            stt_ms = round((time.perf_counter() - stt_t0) * 1000.0, 2)
+        except SarvamSTTError as exc:
+            stt_ms = round((time.perf_counter() - stt_t0) * 1000.0, 2)
+            telemetry.record_trace(
+                stt_ms=stt_ms,
+                total_ms=round((time.perf_counter() - turn_t0) * 1000.0, 2),
+                provider="sarvam",
+                status="error",
+            )
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+        llm_t0 = time.perf_counter()
+        resp = await router.handle_command(
+            text=stt_res.transcript,
+            session_id=session_id,
+            sarvam_language_code=stt_res.language_code,
+        )
+        llm_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
+        tts_ms = 0.0
+        if synthesize_audio and resp.reply_text:
+            tts_t0 = time.perf_counter()
+            try:
+                tts_res = await tts.synthesize(resp.reply_text, language=resp.language)
+                resp.audio_base64 = tts_res.audio_base64
+                resp.audio_codec = tts_res.codec
+            except SarvamTTSError as exc:
+                logger.warning("TTS synthesis failed during /voice/command: %s", exc)
+                resp.error = resp.error or str(exc)
+            finally:
+                tts_ms = round((time.perf_counter() - tts_t0) * 1000.0, 2)
+        tool_names = [
+            str(t.get("tool_name") or t.get("name") or "")
+            for t in resp.tool_calls
+            if isinstance(t, dict)
+        ]
+        telemetry.record_trace(
+            stt_ms=stt_ms,
+            llm_ms=llm_ms,
+            tts_ms=tts_ms,
+            total_ms=round((time.perf_counter() - turn_t0) * 1000.0, 2),
+            provider=cfg.gemini_model or "gemini",
+            estimated_tokens=estimate_tokens(stt_res.transcript, resp.reply_text),
+            tools_called=[n for n in tool_names if n],
+            status="error" if resp.error or resp.status == "error" else resp.status,
+            model=cfg.gemini_model,
+        )
+        return resp
+
+    @app.get("/memory/facts", dependencies=[Depends(require_http_auth)])
+    async def list_facts(query: str = "") -> dict[str, Any]:
+        return {"facts": memory.list_facts(query=query)}
+
+    @app.post("/memory/facts", dependencies=[Depends(require_http_auth)])
+    async def save_fact(req: FactRequest) -> dict[str, Any]:
+        memory.save_fact(req.key, req.value, req.category)
+        return {"saved": True, "key": req.key.strip().lower()}
+
+    @app.get("/memory/audit", dependencies=[Depends(require_http_auth)])
+    async def list_audit(limit: int = 50) -> dict[str, Any]:
+        return {"audit": memory.get_tool_audit(limit=min(max(limit, 1), 200))}
+
+    @app.get("/files/shared/{device_name}", dependencies=[Depends(require_http_auth)])
+    async def get_shared_files(device_name: str) -> dict[str, Any]:
+        res = await device_hub.dispatch_to_device(
+            device_name=device_name,
+            tool_name="list_shared_files",
+            arguments={},
+            safety_level=ToolTier.SAFE,
+            confirmed=False,
+        )
+        if not res.ok:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=res.error or f"Failed to list shared files on '{device_name}'.",
+            )
+        return {"device_name": device_name, **(res.output or {})}
+
+    @app.post("/files/transfer", dependencies=[Depends(require_http_auth)])
+    async def transfer_file(req: FileTransferRequest) -> dict[str, Any]:
+        if not req.confirmed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="File transfer is CONFIRM_REQUIRED. Pass confirmed=true after explicit user approval.",
+            )
+        res = await v_agent.execute_tool(
+            "transfer_shared_file",
+            {
+                "source_device": req.source_device,
+                "target_device": req.target_device,
+                "filename": req.filename,
+            },
+            confirmed=True,
+        )
+        if not res["ok"]:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res["error"])
+        return res["output"]
+
+    # ---------------- Milestone 8: Roommate Project Mode (Auto-Discovery + Tap-to-Approve) ----------------
+
+    @app.post("/team/join-request")
+    async def request_team_join(req: JoinTeamRequest) -> dict[str, Any]:
+        result = await team.request_join(
+            device_name=req.device_name,
+            owner_name=req.owner_name,
+            timeout_seconds=req.timeout_seconds,
+        )
+        if not result["approved"]:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=result["error"],
+            )
+        return result
+
+    @app.get("/team/join-requests", dependencies=[Depends(require_http_auth)])
+    async def list_join_requests() -> dict[str, Any]:
+        return {"pending": team.list_pending_join_requests()}
+
+    @app.post("/team/join-requests/{request_id}", dependencies=[Depends(require_http_auth)])
+    async def decide_join_request(request_id: str, req: JoinDecisionRequest) -> dict[str, Any]:
+        ok = team.resolve_join_request(request_id, req.approved)
+        if not ok:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Join request not found or already resolved.",
+            )
+        return {"request_id": request_id, "approved": req.approved}
+
+    @app.get("/team/devices", dependencies=[Depends(require_http_auth)])
+    async def list_team_devices() -> dict[str, Any]:
+        return {"devices": [d.to_public_dict() for d in team.list_devices()]}
+
+    @app.post("/team/devices/{device_name}/pause", dependencies=[Depends(require_http_auth)])
+    async def pause_team_device(device_name: str, req: PauseDeviceRequest) -> dict[str, Any]:
+        try:
+            dev = team.set_paused(device_name, req.paused)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return dev.to_public_dict()
+
+    @app.post("/team/consent/{consent_id}", dependencies=[Depends(require_http_auth)])
+    async def resolve_team_consent(consent_id: str, req: ConsentDecisionRequest) -> dict[str, Any]:
+        ok = team.resolve_consent(consent_id, req.approved)
+        if not ok:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Consent request not found or expired.")
+        return {"consent_id": consent_id, "approved": req.approved}
+
+    @app.get("/team/memory", dependencies=[Depends(require_http_auth)])
+    async def list_team_memory(query: str = "") -> dict[str, Any]:
+        # Strictly returns ONLY scope='team' memories; personal memories are NEVER exposed.
+        return {"facts": memory.list_facts(query=query, scope="team")}
+
+    @app.post("/team/memory", dependencies=[Depends(require_http_auth)])
+    async def save_team_memory(req: TeamMemoryRequest) -> dict[str, Any]:
+        return memory.remember_fact(
+            req.key,
+            req.value,
+            category=req.category,
+            scope="team",
+            owner_name=req.owner_name,
+        )
+
+    # ---------------- Milestone 9: Live Web Dashboard ----------------
+
+    async def _build_dashboard_devices() -> list[dict[str, Any]]:
+        online_ids = {d.device_id for d in await device_hub.list_devices()}
+        team_map = {d.device_name: d for d in team.list_devices()}
+        rows: list[dict[str, Any]] = []
+
+        # Host & paired devices from devices.json
+        for entry in registry.list_paired():
+            tdev = team_map.pop(entry["device_id"], None)
+            rows.append(
+                {
+                    "device_id": entry["device_id"],
+                    "label": entry["label"],
+                    "device_type": entry["device_type"],
+                    "owner": tdev.owner_name if tdev else "",
+                    "online": entry["device_id"] in online_ids,
+                    "is_paused": tdev.is_paused if tdev else False,
+                }
+            )
+        # Any additional paired team devices
+        for tdev in team_map.values():
+            rows.append(
+                {
+                    "device_id": tdev.device_name,
+                    "label": tdev.device_name,
+                    "device_type": tdev.role,
+                    "owner": tdev.owner_name,
+                    "online": tdev.device_name in online_ids,
+                    "is_paused": tdev.is_paused,
+                }
+            )
+        # Wristband & Smart TV status cards
+        rows.append(
+            {
+                "device_id": "esp32_wristband",
+                "label": "XIAO ESP32-S3 Wristband",
+                "device_type": "wristband",
+                "owner": "",
+                "online": dashboard.wristband_online,
+                "is_paused": False,
+            }
+        )
+        tv_entities = [e.strip() for e in (cfg.hass_exposed_tv_entities or "").split(",") if e.strip()]
+        for eid in tv_entities[:2]:
+            rows.append(
+                {
+                    "device_id": eid,
+                    "label": eid.replace("media_player.", "").replace("_", " ").title(),
+                    "device_type": "smart_tv",
+                    "owner": "Home Assistant",
+                    "online": bool(cfg.hass_mock or (cfg.hass_url and cfg.hass_token)),
+                    "is_paused": False,
+                }
+            )
+        return rows
+
+    @app.get("/dashboard")
+    async def serve_dashboard() -> FileResponse:
+        return FileResponse(str(dashboard_dir / "index.html"), media_type="text/html")
+
+    # ---------------- Milestone 37: Voice-to-AR Hologram Mode (WebXR) ----------------
+
+    @app.get("/dashboard/ar")
+    async def serve_ar_dashboard() -> FileResponse:
+        return FileResponse(str(dashboard_dir / "ar" / "index.html"), media_type="text/html")
+
+    @app.get("/dashboard/ar/ar_viewer.js")
+    async def serve_ar_viewer_js() -> FileResponse:
+        return FileResponse(
+            str(dashboard_dir / "ar" / "ar_viewer.js"),
+            media_type="application/javascript",
+        )
+
+    @app.get("/api/ar/state")
+    async def get_ar_state() -> dict[str, Any]:
+        return {
+            "active_hologram": ar_hologram.active_hologram,
+            "models": list_glb_models(cfg.jarvis_shared_dir),
+            "sensors": mqtt.get_sensor_readings("project/sensors/#"),
+        }
+
+    @app.get("/api/ar/models")
+    async def list_ar_models() -> dict[str, Any]:
+        return {"models": list_glb_models(cfg.jarvis_shared_dir)}
+
+    @app.get("/api/ar/models/{filename:path}")
+    async def get_ar_model_file(filename: str) -> FileResponse:
+        try:
+            resolved = resolve_glb_model_path(cfg.jarvis_shared_dir, filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return FileResponse(str(resolved), media_type="model/gltf-binary")
+
+    @app.post("/api/ar/project")
+    async def project_ar_hologram(req: ARProjectRequest) -> dict[str, Any]:
+        try:
+            return await ar_hologram.project_hologram(
+                req.description,
+                model_filename=req.model_filename,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.post("/api/ar/command")
+    async def send_ar_command(req: ARCommandRequest) -> dict[str, Any]:
+        return await ar_hologram.dispatch_voice_command(req.text)
+
+    # ---------------- Milestone 36: Interactive 3D HUD ----------------
+
+    @app.get("/dashboard/hud3d")
+    async def serve_dashboard_hud3d() -> FileResponse:
+        hud_index = dashboard_dir / "hud3d" / "index.html"
+        if not hud_index.is_file():
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="3D HUD not installed.")
+        return FileResponse(str(hud_index), media_type="text/html")
+
+    @app.get("/api/dashboard/hud3d/models")
+    async def list_hud3d_models() -> dict[str, Any]:
+        models = list_safe_glb_models(cfg.jarvis_shared_dir)
+        default_model = next(
+            (m for m in models if m["filename"].lower() == "project.glb"),
+            models[0] if models else None,
+        )
+        return {
+            "models": models,
+            "default_model": default_model,
+        }
+
+    @app.get("/api/dashboard/hud3d/models/{filename:path}")
+    async def get_hud3d_model(filename: str) -> FileResponse:
+        try:
+            candidate = resolve_safe_glb_path(cfg.jarvis_shared_dir, filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        return FileResponse(str(candidate), media_type="model/gltf-binary")
+
+    @app.post("/api/dashboard/telemetry")
+    async def ingest_dashboard_telemetry(req: TelemetryIngestRequest) -> dict[str, Any]:
+        if isinstance(req.payload, dict):
+            raw_payload = json.dumps(req.payload)
+        else:
+            raw_payload = str(req.payload)
+        fired = mqtt.ingest_message(req.topic, raw_payload, emit_reading=False)
+        reading_obj = mqtt.readings.get(req.topic.strip())
+        if reading_obj is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid telemetry topic.")
+        enriched = mqtt._enrich_reading(reading_obj)  # noqa: SLF001
+        emitted = await dashboard.publish_telemetry(enriched)
+        return {
+            "ok": True,
+            "reading": enriched,
+            "emitted": emitted,
+            "fired_alerts": fired,
+        }
+
+    @app.get("/api/dashboard/jobs")
+    async def get_dashboard_jobs() -> dict[str, Any]:
+        return {"jobs": workers.check_background_jobs()}
+
+    # ---------------- Milestone 32: Overnight Delegation Controls ----------------
+
+    @app.get("/api/dashboard/overnight")
+    async def list_overnight_jobs() -> dict[str, Any]:
+        return {
+            "jobs": [
+                overnight.get_overnight_job_status(j["job_id"])
+                for j in overnight.list_jobs(limit=20)
+            ],
+            "max_steps": overnight.max_steps,
+            "max_minutes": overnight.max_minutes,
+        }
+
+    @app.get("/api/dashboard/overnight/{job_id}")
+    async def get_overnight_job(job_id: str) -> dict[str, Any]:
+        try:
+            return overnight.get_overnight_job_status(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    @app.post("/api/dashboard/overnight/{job_id}/pause")
+    async def pause_overnight_job_api(job_id: str) -> dict[str, Any]:
+        res = overnight.pause_overnight_job(job_id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res.get("error", "Cannot pause job."))
+        await dashboard.broadcast("overnight_update", res)
+        return res
+
+    @app.post("/api/dashboard/overnight/{job_id}/resume")
+    async def resume_overnight_job_api(job_id: str) -> dict[str, Any]:
+        job = overnight.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Overnight job not found.")
+        if job["status"] in {"completed", "failed", "cancelled", "aborted_max_steps", "aborted_max_minutes"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot resume job in status '{job['status']}'.",
+            )
+        await overnight.start_job_async(job_id)
+        status_payload = overnight.get_overnight_job_status(job_id)
+        await dashboard.broadcast("overnight_update", status_payload)
+        return {"ok": True, **status_payload}
+
+    @app.post("/api/dashboard/overnight/{job_id}/cancel")
+    async def cancel_overnight_job_api(job_id: str) -> dict[str, Any]:
+        res = overnight.cancel_overnight_job(job_id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res.get("error", "Cannot cancel job."))
+        await dashboard.broadcast("overnight_update", res)
+        return res
+
+    @app.get("/api/dashboard/speakers")
+    async def get_dashboard_speakers() -> dict[str, Any]:
+        return {
+            "enabled": cfg.speaker_id_enabled,
+            "threshold": cfg.speaker_similarity_threshold,
+            "profiles": speaker_id.list_profiles(),
+            "security_note": "Voice ID is a convenience helper only, never a replacement for CONFIRM_REQUIRED popups.",
+        }
+
+    @app.get("/api/dashboard/gestures")
+    async def get_dashboard_gestures() -> dict[str, Any]:
+        return gestures.status()
+
+    @app.post("/api/dashboard/gestures")
+    async def set_dashboard_gestures(req: GestureModeRequest) -> dict[str, Any]:
+        return await _toggle_gesture_mode(req.enabled)
+
+    @app.get("/api/dashboard/meetings/status")
+    async def get_meeting_status() -> dict[str, Any]:
+        return scribe.status()
+
+    # ---------------- Milestone 23: Personality Modes ----------------
+
+    @app.get("/api/dashboard/persona")
+    async def get_persona_state() -> dict[str, Any]:
+        return {
+            "active": personas.get_active_mode(),
+            "modes": personas.list_modes(),
+        }
+
+    @app.post("/api/dashboard/persona")
+    async def set_persona_state(req: PersonaRequest) -> dict[str, Any]:
+        try:
+            res = personas.set_personality_mode(req.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        await dashboard.broadcast("persona", res)
+        return res
+
+    # ---------------- Milestone 31: Expressive Local TTS Voice Presets ----------------
+
+    @app.get("/api/dashboard/voice-preset")
+    async def get_voice_preset_state() -> dict[str, Any]:
+        return tts_expressive.status()
+
+    @app.post("/api/dashboard/voice-preset")
+    async def set_voice_preset_state(req: VoicePresetRequest) -> dict[str, Any]:
+        try:
+            res = tts_expressive.set_active_preset(req.preset)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        await dashboard.broadcast("voice_preset", res)
+        return res
+
+    # ---------------- Milestone 38: Ambient Room Presence (ESP32 + HLK-LD2410) ----------------
+
+    @app.get("/api/dashboard/presence")
+    async def get_dashboard_presence() -> dict[str, Any]:
+        return presence.status()
+
+    @app.post("/api/dashboard/presence/rules/{rule_name}")
+    async def update_presence_rule(rule_name: str, patch: dict[str, Any]) -> dict[str, Any]:
+        try:
+            updated = presence.update_rule(rule_name, patch)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        snap = presence.status()
+        await dashboard.broadcast("presence_update", snap)
+        return {"rule": rule_name, "config": updated, "presence": snap}
+
+    # ---------------- Milestone 44: Optional Biometric Focus & Fatigue Adapter ----------------
+
+    @app.get("/api/dashboard/focus")
+    async def get_dashboard_focus(scope: str = "personal") -> dict[str, Any]:
+        return focus_sense.status(scope=scope)
+
+    @app.post("/api/dashboard/focus/toggle")
+    async def toggle_dashboard_focus(req: FocusToggleRequest) -> dict[str, Any]:
+        snap = focus_sense.set_enabled(req.enabled)
+        if req.enabled:
+            try:
+                await focus_sense.start()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("FocusSense start failed: %s", exc)
+                focus_sense.set_enabled(False)
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(exc),
+                ) from exc
+        else:
+            await focus_sense.stop()
+        snap = focus_sense.status(scope="personal")
+        await dashboard.broadcast("focus_update", snap)
+        return snap
+
+    @app.post("/api/dashboard/focus/rules/{rule_name}")
+    async def update_focus_rule(rule_name: str, patch: dict[str, Any]) -> dict[str, Any]:
+        try:
+            updated = focus_sense.update_rule(rule_name, patch)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        snap = focus_sense.status(scope="personal")
+        await dashboard.broadcast("focus_update", snap)
+        return {"rule": rule_name, "config": updated, "focus": snap}
+
+    @app.post("/api/focus/hr", dependencies=[Depends(require_http_auth)])
+    async def ingest_focus_hr(req: FocusHrIngestRequest) -> dict[str, Any]:
+        raw_payload: Any = req.bpm if req.bpm is not None else req.payload
+        res = focus_sense.ingest_hr_message(req.topic, raw_payload)
+        return res
+
+    @app.post("/api/dashboard/presence/mock")
+    async def inject_mock_presence(req: PresenceMockRequest) -> dict[str, Any]:
+        if not presence.mock_mode:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Mock radar injection is only allowed when RADAR_MOCK=true.",
+            )
+        try:
+            events = presence.inject_mock_reading(
+                state=req.state,  # type: ignore[arg-type]
+                distance_cm=req.distance_cm,
+                stillness_confidence=req.stillness_confidence,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return {"events": events, "presence": presence.status()}
+
+    # ---------------- Milestone 24: Safe Sandbox Charts ----------------
+
+    @app.get("/api/dashboard/charts")
+    async def list_sandbox_charts() -> dict[str, Any]:
+        charts_dir = Path(cfg.jarvis_shared_dir) / "charts"
+        if not charts_dir.is_dir():
+            return {"charts": []}
+        items = [
+            {"filename": p.name, "url": f"/api/dashboard/charts/{p.name}"}
+            for p in sorted(charts_dir.glob("*.png"), reverse=True)[:12]
+        ]
+        return {"charts": items}
+
+    @app.get("/api/dashboard/charts/{filename}")
+    async def get_sandbox_chart(filename: str) -> FileResponse:
+        charts_dir = (Path(cfg.jarvis_shared_dir) / "charts").resolve()
+        candidate = (charts_dir / filename).resolve()
+        if candidate.parent != charts_dir or not candidate.is_file() or candidate.suffix.lower() != ".png":
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chart not found.")
+        return FileResponse(str(candidate), media_type="image/png")
+
+    # ---------------- Milestone 42: Voice-to-CAD Part Fabricator ----------------
+
+    @app.get("/api/cad/parts")
+    async def get_cad_parts() -> dict[str, Any]:
+        return {"parts": list_cad_parts(cfg.jarvis_shared_dir)}
+
+    @app.get("/api/cad/parts/{part_name}/{filename:path}")
+    async def get_cad_part_file(part_name: str, filename: str) -> FileResponse:
+        try:
+            candidate = resolve_cad_part_file(cfg.jarvis_shared_dir, part_name, filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        media_map = {
+            ".glb": "model/gltf-binary",
+            ".stl": "model/stl",
+            ".step": "application/step",
+            ".py": "text/x-python",
+        }
+        return FileResponse(
+            str(candidate),
+            media_type=media_map.get(candidate.suffix.lower(), "application/octet-stream"),
+        )
+
+    # ---------------- Milestone 43: Physical Robot Bridge ----------------
+
+    @app.get("/api/robot/status")
+    async def get_robot_status() -> dict[str, Any]:
+        return robot.status()
+
+    @app.post("/api/robot/move")
+    async def api_robot_move(req: RobotMoveRequest) -> dict[str, Any]:
+        try:
+            return await robot.move_robot(
+                req.direction,
+                req.speed_pct,
+                req.duration_sec,
+                confirmed=req.confirmed,
+                clamp=req.clamp,
+            )
+        except RobotEmergencyStopError as exc:
+            raise HTTPException(status_code=status.HTTP_423_LOCKED, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        except RobotSafetyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/api/robot/servo")
+    async def api_robot_servo(req: RobotServoRequest) -> dict[str, Any]:
+        try:
+            return await robot.move_servo(
+                req.joint_name,
+                req.angle_deg,
+                confirmed=req.confirmed,
+                clamp=req.clamp,
+            )
+        except RobotEmergencyStopError as exc:
+            raise HTTPException(status_code=status.HTTP_423_LOCKED, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+        except RobotSafetyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/api/robot/stop")
+    async def api_robot_stop() -> dict[str, Any]:
+        return await robot.stop_robot(reason="api_stop")
+
+    @app.post("/api/robot/emergency-stop")
+    @app.post("/api/dashboard/robot/emergency-stop")
+    async def api_robot_emergency_stop(req: RobotEmergencyStopRequest | None = None) -> dict[str, Any]:
+        reason = req.reason if req else "Emergency stop button pressed"
+        source = req.source if req else "dashboard"
+        cu_stop_flag.trigger(reason)
+        return await robot.EMERGENCY_STOP(reason=reason, source=source)
+
+    @app.post("/api/robot/reset")
+    @app.post("/api/dashboard/robot/reset")
+    async def api_robot_reset() -> dict[str, Any]:
+        return robot.reset_emergency_stop(source="manual_api")
+
+    @app.post("/api/robot/lab-mode")
+    @app.post("/api/dashboard/robot/lab-mode")
+    async def api_robot_lab_mode(req: RobotLabModeRequest) -> dict[str, Any]:
+        try:
+            if req.enabled:
+                return robot.enable_lab_mode(duration_sec=req.duration_sec)
+            return robot.disable_lab_mode()
+        except RobotEmergencyStopError as exc:
+            raise HTTPException(status_code=status.HTTP_423_LOCKED, detail=str(exc)) from exc
+        except RobotSafetyError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    # ---------------- Milestone 25: Alt+J Quick Bar API ----------------
+
+    @app.post("/api/quick-bar")
+    async def quick_bar_action(req: QuickBarRequest) -> dict[str, Any]:
+        warning = detect_clipboard_secret(req.text)
+        if warning:
+            return {"ok": False, "blocked": True, "warning": warning, "reply": ""}
+
+        act = req.action.strip().lower()
+        if act == "save_team":
+            key = f"clip_{int(time.time())}"
+            saved = memory.remember_fact(key, req.text.strip()[:500], category="snippet", scope="team", owner_name="quick_bar")
+            return {"ok": True, "blocked": False, "saved": saved, "reply": f"Saved to shared team notes as '{key}'."}
+
+        prompt = build_quick_action_prompt(act, req.text, req.custom_question, req.target_language)
+        res = await v_agent.generate_reply(prompt, session_id="quick_bar")
+        return {
+            "ok": not bool(res.error),
+            "blocked": False,
+            "reply": res.assistant_text,
+            "warning": res.error or "",
+        }
+
+    # ---------------- Milestone 26: Field Mode, Diagnostics & Backups ----------------
+
+    @app.get("/api/dashboard/field-mode")
+    async def get_field_mode_status() -> dict[str, Any]:
+        return field_mode.status()
+
+    @app.post("/api/dashboard/field-mode")
+    async def toggle_field_mode(req: FieldModeRequest) -> dict[str, Any]:
+        res = field_mode.activate(req.enabled, ip_override=req.ip_override)
+        await dashboard.broadcast("field_mode", res)
+        return res
+
+    @app.post("/api/dashboard/diagnostics")
+    async def api_run_diagnostics() -> dict[str, Any]:
+        return await _run_diagnostics()
+
+    @app.post("/api/dashboard/backup")
+    async def api_run_backup() -> dict[str, Any]:
+        return create_backup_zip(
+            backup_dir="backups",
+            files_to_backup=[cfg.jarvis_db_path, "scenes.json", "personas.json"],
+            keep_last=7,
+        )
+
+    # ---------------- Milestone 27: Self-Learning Skills Library ----------------
+
+    @app.get("/api/dashboard/skills")
+    async def get_dashboard_skills(scope: str = "all", include_unapproved: bool = True) -> dict[str, Any]:
+        return {"skills": skills.list_skills(scope=scope, include_unapproved=include_unapproved)}
+
+    @app.post("/api/dashboard/skills/{name}/approve")
+    async def approve_dashboard_skill(name: str) -> dict[str, Any]:
+        try:
+            rec = skills.set_approved(name, True)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return rec
+
+    @app.post("/api/dashboard/skills/{name}/toggle")
+    async def toggle_dashboard_skill(name: str, req: SkillToggleRequest) -> dict[str, Any]:
+        try:
+            rec = skills.set_approved(name, req.approved)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return rec
+
+    @app.delete("/api/dashboard/skills/{name}")
+    async def delete_dashboard_skill(name: str) -> dict[str, Any]:
+        if not skills.delete_skill(name):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Skill not found.")
+        return {"deleted": name}
+
+    @app.get("/api/dashboard/computer-use/status")
+    async def get_computer_use_status() -> dict[str, Any]:
+        return {
+            "emergency_stopped": cu_stop_flag.is_triggered,
+            "stop_reason": cu_stop_flag.reason,
+        }
+
+    @app.post("/api/dashboard/computer-use/stop")
+    async def trigger_computer_use_emergency_stop() -> dict[str, Any]:
+        cu_stop_flag.trigger("Emergency Stop pressed on Web Dashboard.")
+        await dashboard.broadcast(
+            "computer_use_status",
+            {"emergency_stopped": True, "stop_reason": cu_stop_flag.reason},
+        )
+        return {"ok": True, "emergency_stopped": True, "stop_reason": cu_stop_flag.reason}
+
+    @app.post("/api/notifications/ingest", dependencies=[Depends(require_http_auth)])
+    async def api_ingest_notification(req: NotificationIngestRequest) -> dict[str, Any]:
+        return notifications.ingest(
+            {
+                "app_name": req.app_name,
+                "title": req.title,
+                "short_snippet": req.short_snippet,
+                "timestamp": req.timestamp,
+                "package_name": req.package_name,
+            },
+            language=req.language,
+        )
+
+    @app.get("/api/dashboard/notifications")
+    async def api_dashboard_notifications() -> dict[str, Any]:
+        return {
+            "urgent": notifications.list_notifications(priority="URGENT", limit=10),
+            "batched": notifications.list_notifications(priority="BATCH", limit=50),
+            "rules": notifications.get_rules(),
+        }
+
+    @app.post("/api/dashboard/notifications/summarize")
+    async def api_dashboard_notifications_summarize(req: NotificationSummaryRequest) -> dict[str, Any]:
+        return notifications.summarize_missed_notifications(
+            language=req.language,
+            mark_summarized=req.mark_summarized,
+        )
+
+    # ---------------- Milestone 41: Roommate Swarm Brain ----------------
+
+    @app.get("/api/dashboard/swarm")
+    async def get_swarm_state(probe: bool = False) -> dict[str, Any]:
+        if probe:
+            swarm.probe_workers()
+        return swarm.get_status()
+
+    @app.post("/api/dashboard/swarm/mode")
+    async def set_swarm_mode(req: SwarmModeRequest) -> dict[str, Any]:
+        try:
+            st = swarm.set_brain_mode(req.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        await dashboard.broadcast("swarm_state", st)
+        return st
+
+    @app.post("/api/dashboard/swarm/probe")
+    async def probe_swarm_workers() -> dict[str, Any]:
+        swarm.probe_workers()
+        st = swarm.get_status()
+        await dashboard.broadcast("swarm_state", st)
+        return st
+
+    @app.post("/api/dashboard/swarm/retry")
+    async def retry_swarm_cluster() -> dict[str, Any]:
+        launch = swarm.retry_swarm_clean()
+        st = swarm.get_status()
+        st["launch_result"] = launch.to_dict()
+        await dashboard.broadcast("swarm_state", st)
+        return st
+
+    @app.post("/api/dashboard/swarm/nodes")
+    async def upsert_swarm_node(req: SwarmNodeRequest) -> dict[str, Any]:
+        try:
+            node = SwarmNodeConfig(
+                node_id=req.node_id,
+                label=req.label or req.node_id,
+                owner=req.owner,
+                host=req.host,
+                port=req.port,
+                health_port=req.health_port,
+                max_memory_mb=req.max_memory_mb,
+                enabled=req.enabled,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        swarm.add_or_update_node(node)
+        st = swarm.get_status()
+        await dashboard.broadcast("swarm_state", st)
+        return st
+
+    @app.delete("/api/dashboard/swarm/nodes/{node_id}")
+    async def delete_swarm_node(node_id: str) -> dict[str, Any]:
+        if not swarm.remove_node(node_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Swarm node not found.")
+        st = swarm.get_status()
+        await dashboard.broadcast("swarm_state", st)
+        return st
+
+    @app.get("/api/dashboard/health-speed")
+    async def get_dashboard_health_speed() -> dict[str, Any]:
+        return telemetry.get_summary()
+
+    @app.get("/api/dashboard/traces")
+    async def get_dashboard_traces(limit: int = 50) -> dict[str, Any]:
+        return {"traces": telemetry.list_traces(limit=limit)}
+
+    # ---------------- Milestone 39: Checkpointed Time-Travel Workflows ----------------
+
+    @app.get("/api/dashboard/time-travel/threads")
+    async def list_time_travel_threads() -> dict[str, Any]:
+        return {"threads": time_travel.list_threads()}
+
+    @app.post("/api/dashboard/time-travel/start")
+    async def start_time_travel_workflow(req: WorkflowStartRequest) -> dict[str, Any]:
+        try:
+            res = time_travel.start_workflow(req.goal, thread_id=req.thread_id, context=req.context)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        await dashboard.broadcast("time_travel_update", {"thread_id": res["thread_id"], "event": "started"})
+        return res
+
+    @app.get("/api/dashboard/time-travel/threads/{thread_id}")
+    async def get_time_travel_timeline(thread_id: str, branch_id: str | None = None) -> dict[str, Any]:
+        try:
+            res = time_travel.list_workflow_checkpoints(thread_id, branch_id=branch_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if not res.get("ok"):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=res.get("error", "Thread not found."))
+        return res
+
+    @app.post("/api/dashboard/time-travel/threads/{thread_id}/replay")
+    async def replay_time_travel_workflow(thread_id: str, req: WorkflowReplayRequest) -> dict[str, Any]:
+        try:
+            res = time_travel.replay_from_checkpoint(thread_id, req.checkpoint_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        await dashboard.broadcast("time_travel_update", {"thread_id": res["thread_id"], "event": "replayed"})
+        return res
+
+    @app.post("/api/dashboard/time-travel/threads/{thread_id}/fork")
+    async def fork_time_travel_workflow(thread_id: str, req: WorkflowForkRequest) -> dict[str, Any]:
+        try:
+            res = time_travel.fork_workflow_from_step(
+                thread_id,
+                req.step_number,
+                req.correction_text,
+                parent_branch_id=req.parent_branch_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        await dashboard.broadcast(
+            "time_travel_update",
+            {"thread_id": res["thread_id"], "branch_id": res["branch_id"], "event": "forked"},
+        )
+        return res
+
+    @app.post("/api/dashboard/time-travel/threads/{thread_id}/approvals/{receipt_id}")
+    async def resolve_time_travel_approval(
+        thread_id: str,
+        receipt_id: str,
+        req: WorkflowApprovalRequest,
+    ) -> dict[str, Any]:
+        try:
+            res = time_travel.resolve_approval_and_resume(
+                thread_id,
+                receipt_id,
+                approved=req.approved,
+                branch_id=req.branch_id,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        await dashboard.broadcast("time_travel_update", {"thread_id": res["thread_id"], "event": "approval_resolved"})
+        return res
+
+    @app.get("/api/dashboard/state")
+    async def get_dashboard_state() -> dict[str, Any]:
+        telemetry_items = mqtt.telemetry_snapshot() or list(dashboard.telemetry.values())
+        return {
+            **dashboard.snapshot(),
+            "telemetry": telemetry_items,
+            "flight_recorder": telemetry.get_summary(),
+            "devices": await _build_dashboard_devices(),
+            "team_memories": memory.list_facts(scope="team"),
+            "mcp_servers": mcp_hub.get_status_summary(),
+            "speakers": speaker_id.list_profiles(),
+            "gestures": gestures.status(),
+            "skills": skills.list_skills(scope="all", include_unapproved=True),
+            "persona": personas.get_active_mode(),
+            "voice_preset": tts_expressive.get_active_preset(),
+            "presence": presence.status(),
+            "focus": focus_sense.status(scope="personal"),
+            "swarm": swarm.get_status(),
+            "overnight_jobs": [
+                overnight.get_overnight_job_status(j["job_id"])
+                for j in overnight.list_jobs(limit=20)
+            ],
+            "study": study.get_study_progress(),
+            "time_travel_threads": time_travel.list_threads(),
+            "robot": robot.status(),
+        }
+
+    # ---------------- Milestone 34: Study & Viva Coach ----------------
+
+    @app.get("/api/dashboard/study/progress")
+    async def get_dashboard_study_progress() -> dict[str, Any]:
+        return study.get_study_progress()
+
+    @app.post("/api/dashboard/study/generate")
+    async def generate_dashboard_study_cards(req: StudyGenerateRequest) -> dict[str, Any]:
+        res = study.generate_study_cards(
+            req.topic,
+            count=req.count,
+            scope=req.scope,
+            language=req.language,
+        )
+        progress = study.get_study_progress()
+        await dashboard.broadcast("study_progress", progress)
+        return {**res, "progress": progress}
+
+    @app.post("/api/dashboard/study/start")
+    async def start_dashboard_study_quiz(req: StudyQuizStartRequest) -> dict[str, Any]:
+        res = await study.start_viva_session(
+            topic=req.topic or None,
+            max_questions=req.max_questions,
+            language=req.language,
+        )
+        await dashboard.broadcast("study_progress", study.get_study_progress())
+        return res
+
+    @app.post("/api/dashboard/study/answer")
+    async def submit_dashboard_study_answer(req: StudyQuizAnswerRequest) -> dict[str, Any]:
+        try:
+            res = study.submit_viva_answer(
+                req.session_id,
+                req.answer,
+                rating_override=req.rating,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        await dashboard.broadcast("study_progress", res["progress"])
+        return res
+
+    @app.post("/api/dashboard/command")
+    async def dashboard_command(req: CommandRequest) -> dict[str, Any]:
+        turn_t0 = time.perf_counter()
+        await dashboard.set_state("Thinking", req.text)
+        llm_res = await v_agent.generate_reply(req.text, session_id=req.session_id or "dashboard")
+        tool_names = [t.get("name", "") for t in llm_res.tool_calls if t.get("name")]
+
+        if llm_res.confirmation_required and llm_res.pending_confirmation:
+            pend = llm_res.pending_confirmation
+            await dashboard.add_approval(
+                DashboardApproval(
+                    approval_id=str(pend["confirmation_id"]),
+                    kind="confirmation",
+                    title=f"Confirm: {pend['tool_name'].replace('_', ' ')}",
+                    description=str(pend.get("reason") or pend.get("spoken_prompt") or ""),
+                    requester="Dashboard",
+                    target_device=str(pend.get("target", "pc")),
+                    expires_at_epoch=time.time() + float(pend.get("ttl_seconds", 60.0)),
+                )
+            )
+
+        status_label = (
+            "confirmation_required"
+            if llm_res.confirmation_required
+            else ("error" if llm_res.error else ("offline" if llm_res.offline_mode else "completed"))
+        )
+        telemetry.record_trace(
+            llm_ms=llm_res.llm_ms,
+            tool_ms=llm_res.tool_ms,
+            total_ms=round((time.perf_counter() - turn_t0) * 1000.0, 2),
+            provider=llm_res.provider,
+            estimated_tokens=llm_res.estimated_tokens or estimate_tokens(req.text, llm_res.assistant_text),
+            tools_called=tool_names,
+            status=status_label,
+            model=llm_res.provider,
+        )
+        await dashboard.add_activity(
+            user_text=req.text,
+            assistant_text=llm_res.assistant_text,
+            device=str(llm_res.pending_confirmation["target"]) if llm_res.pending_confirmation else "brain",
+            tools=tool_names,
+            language=llm_res.detected_language.value,
+            status="confirmation_required" if llm_res.confirmation_required else ("error" if llm_res.error else "completed"),
+        )
+        await dashboard.set_state("Offline Mode" if llm_res.offline_mode else "Idle")
+        await dashboard.broadcast("flight_recorder", telemetry.get_summary())
+        return {
+            "assistant_text": llm_res.assistant_text,
+            "language": llm_res.detected_language.value,
+            "tool_calls": llm_res.tool_calls,
+            "confirmation_required": llm_res.confirmation_required,
+            "pending_confirmation": llm_res.pending_confirmation,
+            "offline_mode": llm_res.offline_mode,
+            "error": llm_res.error,
+        }
+
+    @app.post("/api/dashboard/approvals/{approval_id}")
+    async def dashboard_resolve_approval(approval_id: str, req: ConsentDecisionRequest) -> dict[str, Any]:
+        removed = await dashboard.remove_approval(approval_id)
+        if removed is None:
+            # Try resolving underlying SQLite confirmation directly if present
+            if memory.get_confirmation(approval_id) is not None:
+                resp = await router.resolve_confirmation(confirmation_id=approval_id, approved=req.approved)
+                return resp.model_dump(mode="json")
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval item not found or expired.")
+
+        if removed.kind == "join_request":
+            team.resolve_join_request(approval_id, req.approved)
+            return {"approval_id": approval_id, "kind": "join_request", "approved": req.approved}
+        if removed.kind == "consent":
+            team.resolve_consent(approval_id, req.approved)
+            return {"approval_id": approval_id, "kind": "consent", "approved": req.approved}
+        if removed.kind == "skill_approval":
+            slug = removed.target_device
+            if req.approved:
+                skills.set_approved(slug, True)
+            else:
+                skills.delete_skill(slug)
+            return {"approval_id": approval_id, "kind": "skill_approval", "skill": slug, "approved": req.approved}
+
+        # Confirmation kind: check SQLite ConfirmationRecord first, else VoiceLLMAgent ConfirmationManager
+        if memory.get_confirmation(approval_id) is not None:
+            resp = await router.resolve_confirmation(confirmation_id=approval_id, approved=req.approved)
+            return resp.model_dump(mode="json")
+
+        decision_word = "yes" if req.approved else "no"
+        # Match session by looking up active pending action with matching confirmation_id
+        target_session = None
+        for sid, act in list(v_agent.confirmations._pending.items()):  # noqa: SLF001
+            if act.confirmation_id == approval_id:
+                target_session = sid
+                break
+        if target_session is not None:
+            llm_res = await v_agent.generate_reply(decision_word, session_id=target_session)
+            await dashboard.add_activity(
+                user_text=f"[{'Allow' if req.approved else 'Deny'}] {removed.title}",
+                assistant_text=llm_res.assistant_text,
+                device=removed.target_device,
+                tools=[t.get("name", "") for t in llm_res.tool_calls if t.get("name")],
+                language=llm_res.detected_language.value,
+                status="error" if llm_res.error else "completed",
+            )
+            return {
+                "approval_id": approval_id,
+                "approved": req.approved,
+                "assistant_text": llm_res.assistant_text,
+                "tool_calls": llm_res.tool_calls,
+            }
+        return {"approval_id": approval_id, "approved": req.approved, "status": "resolved"}
+
+    @app.post("/api/dashboard/team-memory")
+    async def dashboard_add_team_memory(req: TeamMemoryRequest) -> dict[str, Any]:
+        return memory.remember_fact(
+            req.key,
+            req.value,
+            category=req.category,
+            scope="team",
+            owner_name=req.owner_name,
+        )
+
+    @app.delete("/api/dashboard/team-memory/{key}")
+    async def dashboard_delete_team_memory(key: str) -> dict[str, Any]:
+        deleted = memory.forget_fact(key, scope="team")
+        if not deleted:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Team memory key not found.")
+        return {"deleted": key.strip().lower()}
+
+    @app.websocket("/ws/dashboard")
+    async def ws_dashboard(websocket: WebSocket) -> None:
+        await dashboard.connect(websocket)
+        try:
+            await websocket.send_json({"type": "snapshot", "payload": dashboard.snapshot()})
+            while True:
+                incoming = await websocket.receive_text()
+                if incoming == "ping":
+                    await websocket.send_json({"type": "pong"})
+                    continue
+                try:
+                    msg = json.loads(incoming)
+                except ValueError:
+                    continue
+                if isinstance(msg, dict) and msg.get("type") == "ar_command":
+                    cmd_text = str(msg.get("text") or "").strip()
+                    if cmd_text:
+                        await ar_hologram.dispatch_voice_command(cmd_text)
+                elif isinstance(msg, dict) and msg.get("type") in {"robot_emergency_stop", "emergency_stop"}:
+                    reason = str(msg.get("reason") or "Dashboard WebSocket Emergency Stop")
+                    await robot.EMERGENCY_STOP(reason=reason, source="dashboard_ws")
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await dashboard.disconnect(websocket)
+
+    @app.websocket("/ws/vision")
+    async def ws_vision(websocket: WebSocket) -> None:
+        """Authenticated real-world camera vision WebSocket (Snap & Ask + 1-fps Live Vision)."""
+        await websocket.accept()
+        if not await verify_websocket_auth(websocket, cfg):
+            return
+
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except ValueError as exc:
+                    await websocket.send_json({"type": "error", "error": f"Invalid JSON: {exc}"})
+                    continue
+
+                device_name = str(msg.get("device_name") or "my_phone").strip()
+                owner_name = str(msg.get("owner_name") or "User").strip()
+                question = str(msg.get("question") or "Describe what you see.")
+                save_photo = bool(msg.get("save_photo", False))
+                img_b64 = str(msg.get("image_base64") or "").strip()
+                if not img_b64:
+                    await websocket.send_json({"type": "error", "error": "Missing image_base64 payload."})
+                    continue
+                try:
+                    image_bytes = base64.b64decode(img_b64)
+                except ValueError as exc:
+                    await websocket.send_json({"type": "error", "error": f"Invalid base64 image: {exc}"})
+                    continue
+
+                result = await cam_vision.process_frame(
+                    image_bytes,
+                    question,
+                    device_name=device_name,
+                    owner_name=owner_name,
+                    save_to_project_files=save_photo,
+                )
+                if not result["ok"]:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "blocked": result.get("blocked", False),
+                            "error": result["error"],
+                            "temp_deleted": result.get("temp_deleted", True),
+                        }
+                    )
+                    continue
+
+                await websocket.send_json(
+                    {
+                        "type": "vision_response",
+                        **result,
+                    }
+                )
+        except WebSocketDisconnect:
+            pass
+
+    @app.websocket("/ws/voice")
+    async def ws_voice(websocket: WebSocket) -> None:
+        """Voice loop WebSocket: audio (WAV or raw 16kHz PCM16) / text -> STT -> Gemini -> TTS."""
+        await websocket.accept()
+        if not await verify_websocket_auth(websocket, cfg):
+            return
+
+        is_wristband = websocket.query_params.get("client", "").lower() == "wristband"
+
+        try:
+            while True:
+                incoming = await websocket.receive()
+                if incoming.get("type") == "websocket.disconnect":
+                    break
+
+                session_id = "wristband" if is_wristband else "default"
+                want_audio = True
+                language_hint: str | None = None
+                transcript = ""
+                audio_bytes: bytes | None = None
+                input_sample_rate = 16000
+                output_sample_rate = 16000 if is_wristband else cfg.sarvam_tts_sample_rate
+                output_codec = "wav" if is_wristband else cfg.sarvam_tts_codec
+
+                if incoming.get("bytes") is not None:
+                    audio_bytes = ensure_wav_bytes(incoming["bytes"], sample_rate=input_sample_rate, channels=1)
+                elif incoming.get("text") is not None:
+                    try:
+                        msg = json.loads(incoming["text"])
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "error", "error": f"Invalid JSON: {exc}"})
+                        continue
+
+                    msg_type = str(msg.get("type", "")).lower().strip()
+                    if msg_type == "ping":
+                        await websocket.send_json({"type": "pong"})
+                        continue
+
+                    if str(msg.get("client", "")).lower() == "wristband":
+                        is_wristband = True
+                        output_sample_rate = 16000
+                        output_codec = "wav"
+                    if msg.get("sample_rate"):
+                        input_sample_rate = int(msg["sample_rate"])
+                        output_sample_rate = int(msg["sample_rate"])
+
+                    session_id = str(msg.get("session_id") or ("wristband" if is_wristband else "default"))
+                    want_audio = bool(msg.get("synthesize_audio", True))
+                    language_hint = msg.get("language_code") or None
+
+                    if msg_type == "audio" or msg.get("audio_base64"):
+                        raw_b64 = str(msg.get("audio_base64", "")).strip()
+                        if not raw_b64:
+                            await websocket.send_json({"type": "error", "error": "Missing audio_base64 payload."})
+                            continue
+                        try:
+                            decoded = base64.b64decode(raw_b64)
+                        except ValueError as exc:
+                            await websocket.send_json({"type": "error", "error": f"Invalid base64 audio: {exc}"})
+                            continue
+                        audio_bytes = ensure_wav_bytes(decoded, sample_rate=input_sample_rate, channels=1)
+                    elif msg_type == "text" or msg.get("text"):
+                        transcript = str(msg.get("text", "")).strip()
+                        if not transcript:
+                            await websocket.send_json({"type": "error", "error": "Empty text payload."})
+                            continue
+                    else:
+                        await websocket.send_json(
+                            {"type": "error", "error": "Send type='audio' (audio_base64) or type='text' (text)."}
+                        )
+                        continue
+                else:
+                    continue
+
+                turn_t0 = time.perf_counter()
+                stt_ms = 0.0
+                tts_ms = 0.0
+                detected_stt_code = language_hint
+                speaker_identity = SpeakerIdentity(name="Host", role="host", score=1.0, matched=False)
+                if audio_bytes is not None:
+                    if cfg.speaker_id_enabled:
+                        try:
+                            speaker_identity = speaker_id.identify(audio_bytes)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning("Speaker ID failed, failing safe to guest: %s", exc)
+                            speaker_identity = SpeakerIdentity(name="Guest", role="guest", score=0.0, matched=False)
+                    stt_t0 = time.perf_counter()
+                    try:
+                        stt_res = await transcribe_audio(
+                            audio_bytes,
+                            settings=cfg,
+                            stt_client=stt,
+                            language_code=language_hint,
+                        )
+                        stt_ms = round((time.perf_counter() - stt_t0) * 1000.0, 2)
+                        transcript = stt_res.transcript
+                        detected_stt_code = stt_res.language_code or language_hint
+                    except SarvamSTTError as exc:
+                        stt_ms = round((time.perf_counter() - stt_t0) * 1000.0, 2)
+                        telemetry.record_trace(
+                            stt_ms=stt_ms,
+                            total_ms=round((time.perf_counter() - turn_t0) * 1000.0, 2),
+                            provider="sarvam" if cfg.sarvam_api_key else "local",
+                            status="error",
+                        )
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "stage": "stt",
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+
+                hud_cmd = await hud.push_voice_command(transcript)
+                if hud_cmd is not None:
+                    hud_lines = " / ".join(hud_cmd["card"].get("lines") or [])
+                    if hud_cmd["action"] == "set_mode":
+                        hud_reply = f"HUD switched to {hud_cmd['mode'].replace('_', ' ')}."
+                    elif hud_cmd["action"] == "next_step":
+                        hud_reply = f"Next step: {hud_lines}" if hud_lines else "Advanced HUD step."
+                    elif hud_cmd["action"] == "prev_step":
+                        hud_reply = f"Previous step: {hud_lines}" if hud_lines else "Moved back one HUD step."
+                    else:
+                        hud_reply = hud_lines or "HUD updated."
+                    await websocket.send_json(
+                        {
+                            "type": "voice_response",
+                            "session_id": session_id,
+                            "transcript": transcript,
+                            "assistant_text": hud_reply,
+                            "language": "en",
+                            "language_code": "en-IN",
+                            "tool_calls": [],
+                            "confirmation_required": False,
+                            "pending_confirmation": None,
+                            "offline_mode": False,
+                            "hud_command": hud_cmd,
+                            "audio_base64": None,
+                            "audio_codec": None,
+                            "audio_sample_rate": None,
+                            "error": None,
+                        }
+                    )
+                    continue
+
+                llm_res = await v_agent.generate_reply(
+                    transcript,
+                    session_id=session_id,
+                    sarvam_language_code=detected_stt_code,
+                    speaker_role=speaker_identity.role,
+                    speaker_name=speaker_identity.name,
+                )
+                if llm_res.assistant_text and not llm_res.error:
+                    await hud.push_reply(
+                        llm_res.assistant_text,
+                        language=llm_res.detected_language.value,
+                    )
+
+                audio_out_b64: str | None = None
+                tts_error: str | None = None
+                if want_audio and llm_res.assistant_text and not llm_res.error:
+                    tts_t0 = time.perf_counter()
+                    try:
+                        tts_bytes = await synthesize_speech(
+                            llm_res.assistant_text,
+                            llm_res.language_code,
+                            settings=cfg,
+                            tts_client=tts,
+                            sample_rate=output_sample_rate,
+                            codec=output_codec,
+                        )
+                        audio_out_b64 = base64.b64encode(tts_bytes).decode("ascii")
+                    except SarvamTTSError as exc:
+                        tts_error = str(exc)
+                    finally:
+                        tts_ms = round((time.perf_counter() - tts_t0) * 1000.0, 2)
+
+                tool_names = [t.get("name", "") for t in llm_res.tool_calls if t.get("name")]
+                telemetry.record_trace(
+                    stt_ms=stt_ms,
+                    llm_ms=float(getattr(llm_res, "llm_ms", 0.0)),
+                    tool_ms=float(getattr(llm_res, "tool_ms", 0.0)),
+                    tts_ms=tts_ms,
+                    total_ms=round((time.perf_counter() - turn_t0) * 1000.0, 2),
+                    provider=str(getattr(llm_res, "provider", "") or ("ollama" if not cfg.gemini_api_key else cfg.gemini_model)),
+                    estimated_tokens=int(
+                        getattr(llm_res, "estimated_tokens", 0)
+                        or estimate_tokens(transcript, llm_res.assistant_text)
+                    ),
+                    tools_called=tool_names,
+                    status=(
+                        "confirmation_required"
+                        if llm_res.confirmation_required
+                        else ("error" if (llm_res.error or tts_error) else ("offline" if llm_res.offline_mode else "ok"))
+                    ),
+                    model=str(getattr(llm_res, "provider", "") or ("ollama" if not cfg.gemini_api_key else cfg.gemini_model)),
+                )
+
+                await websocket.send_json(
+                    {
+                        "type": "voice_response",
+                        "session_id": session_id,
+                        "transcript": transcript,
+                        "assistant_text": llm_res.assistant_text,
+                        "language": llm_res.detected_language.value,
+                        "language_code": llm_res.language_code,
+                        "tool_calls": llm_res.tool_calls,
+                        "confirmation_required": llm_res.confirmation_required,
+                        "pending_confirmation": llm_res.pending_confirmation,
+                        "offline_mode": llm_res.offline_mode,
+                        "audio_base64": audio_out_b64,
+                        "audio_codec": output_codec if audio_out_b64 else None,
+                        "audio_sample_rate": output_sample_rate if audio_out_b64 else None,
+                        "error": llm_res.error or tts_error,
+                    }
+                )
+        except WebSocketDisconnect:
+            pass
+
+    # ---------------- Milestone 40: Wearable HUD / Smart-Glasses Bridge (/ws/hud) ----------------
+
+    @app.get("/api/hud/state", dependencies=[Depends(require_http_auth)])
+    async def get_hud_state() -> dict[str, Any]:
+        return hud.snapshot()
+
+    @app.post("/api/hud/mode", dependencies=[Depends(require_http_auth)])
+    async def set_hud_mode(req: HudModeRequest) -> dict[str, Any]:
+        try:
+            card = await hud.push_mode(req.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return {"mode": hud.mode.value, "card": card}
+
+    @app.post("/api/hud/guide", dependencies=[Depends(require_http_auth)])
+    async def load_hud_guide(req: HudGuideRequest) -> dict[str, Any]:
+        try:
+            card = await hud.push_guide(
+                req.title,
+                req.steps,
+                start_index=req.start_index,
+                activate=req.activate,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        return {"mode": hud.mode.value, "guide": hud.snapshot()["guide"], "card": card}
+
+    @app.post("/api/hud/guide/next", dependencies=[Depends(require_http_auth)])
+    async def hud_guide_next() -> dict[str, Any]:
+        card = hud.next_step()
+        payload = await hud.broadcast_card(card)
+        return {"mode": hud.mode.value, "guide": hud.snapshot()["guide"], "card": payload}
+
+    @app.post("/api/hud/guide/prev", dependencies=[Depends(require_http_auth)])
+    async def hud_guide_prev() -> dict[str, Any]:
+        card = hud.prev_step()
+        payload = await hud.broadcast_card(card)
+        return {"mode": hud.mode.value, "guide": hud.snapshot()["guide"], "card": payload}
+
+    @app.post("/api/hud/push", dependencies=[Depends(require_http_auth)])
+    async def push_hud_card(req: HudPushRequest) -> dict[str, Any]:
+        kind = req.kind.strip().lower()
+        if kind == "subtitle":
+            card = await hud.push_subtitle(
+                req.text,
+                source_language=req.source_language,
+                target_language=req.target_language,
+                translated_text=req.translated_text,
+            )
+        elif kind in {"notification", "alert"}:
+            card = await hud.push_notification(
+                req.text,
+                title=req.title,
+                priority=req.priority,
+                is_urgent=req.is_urgent or kind == "alert",
+                source="notification_m33",
+            )
+        else:
+            card = await hud.push_reply(req.text, language=req.source_language)
+        return {"delivered": card is not None, "mode": hud.mode.value, "card": card}
+
+    @app.post("/api/hud/voice", dependencies=[Depends(require_http_auth)])
+    async def hud_voice_command(req: HudVoiceCommandRequest) -> dict[str, Any]:
+        res = await hud.push_voice_command(req.text)
+        if res is None:
+            return {"handled": False, "mode": hud.mode.value, "card": None}
+        return res
+
+    @app.post("/api/hud/clear", dependencies=[Depends(require_http_auth)])
+    async def hud_clear_alert() -> dict[str, Any]:
+        card = hud.clear_alert()
+        payload = await hud.broadcast_card(card)
+        return {"mode": hud.mode.value, "card": payload}
+
+    @app.websocket("/ws/hud")
+    async def ws_hud(websocket: WebSocket) -> None:
+        """Authenticated Wearable HUD / Smart-Glasses WebSocket pushing 3-line cards."""
+        await websocket.accept()
+        if not await verify_websocket_auth(websocket, cfg):
+            return
+
+        await hud.connect(websocket)
+        try:
+            await websocket.send_json({"type": "hud_snapshot", "payload": hud.snapshot()})
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except ValueError as exc:
+                    await websocket.send_json({"type": "error", "error": f"Invalid JSON: {exc}"})
+                    continue
+
+                if not isinstance(msg, dict):
+                    await websocket.send_json({"type": "error", "error": "Expected JSON object."})
+                    continue
+
+                msg_type = str(msg.get("type") or "").strip().lower()
+                if msg_type == "ping":
+                    await websocket.send_json({"type": "pong"})
+                elif msg_type == "set_mode":
+                    try:
+                        await hud.push_mode(str(msg.get("mode") or ""))
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "error", "error": str(exc)})
+                elif msg_type == "next_step":
+                    await hud.broadcast_card(hud.next_step())
+                elif msg_type == "prev_step":
+                    await hud.broadcast_card(hud.prev_step())
+                elif msg_type == "clear_alert":
+                    await hud.broadcast_card(hud.clear_alert())
+                elif msg_type == "load_guide":
+                    steps = msg.get("steps") or []
+                    if not isinstance(steps, list) or not steps:
+                        await websocket.send_json({"type": "error", "error": "steps must be a non-empty list."})
+                        continue
+                    try:
+                        await hud.push_guide(
+                            str(msg.get("title") or "Guide"),
+                            [str(s) for s in steps],
+                            start_index=int(msg.get("start_index") or 0),
+                            activate=bool(msg.get("activate", True)),
+                        )
+                    except ValueError as exc:
+                        await websocket.send_json({"type": "error", "error": str(exc)})
+                elif msg_type == "voice_command":
+                    cmd_text = str(msg.get("text") or "").strip()
+                    res = await hud.push_voice_command(cmd_text)
+                    await websocket.send_json(
+                        {
+                            "type": "hud_command_result",
+                            "payload": res or {"handled": False, "mode": hud.mode.value},
+                        }
+                    )
+                else:
+                    await websocket.send_json(
+                        {"type": "error", "error": f"Unsupported HUD message type '{msg_type}'"}
+                    )
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await hud.disconnect(websocket)
+
+    @app.websocket("/ws/agent")
+    async def ws_agent(websocket: WebSocket) -> None:
+        await websocket.accept()
+        if not await verify_websocket_auth(websocket, cfg):
+            return
+
+        device_id: str | None = None
+        try:
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    frame = WSFrame.model_validate_json(raw)
+                except Exception as exc:  # noqa: BLE001
+                    err_frame = WSFrame(
+                        type=MessageType.ERROR,
+                        payload={"error": f"Invalid WSFrame: {exc}"},
+                    )
+                    await websocket.send_text(err_frame.model_dump_json())
+                    continue
+
+                if frame.type == MessageType.REGISTER:
+                    info = DeviceInfo.model_validate(frame.payload)
+                    try:
+                        await device_hub.register(info, websocket)
+                    except PermissionError as exc:
+                        await websocket.send_text(
+                            WSFrame(type=MessageType.ERROR, payload={"error": str(exc)}).model_dump_json()
+                        )
+                        await websocket.close(code=1008, reason="Device not paired")
+                        return
+                    device_id = info.device_id
+                    ack = WSFrame(
+                        type=MessageType.REGISTERED,
+                        payload={"device_id": device_id, "status": "connected"},
+                    )
+                    await websocket.send_text(ack.model_dump_json())
+                elif frame.type == MessageType.HEARTBEAT:
+                    pong = WSFrame(
+                        type=MessageType.HEARTBEAT,
+                        payload={"status": "alive", "device_id": device_id or ""},
+                    )
+                    await websocket.send_text(pong.model_dump_json())
+                elif frame.type == MessageType.TOOL_RESULT:
+                    result = ToolExecutionResult.model_validate(frame.payload)
+                    await device_hub.handle_tool_result(result)
+                elif frame.type == MessageType.CONFIRMATION_RESPONSE:
+                    conf_id = str(frame.payload.get("confirmation_id", ""))
+                    approved = bool(frame.payload.get("approved", False))
+                    decision_resp = await router.resolve_confirmation(
+                        confirmation_id=conf_id,
+                        approved=approved,
+                    )
+                    reply_frame = WSFrame(
+                        type=MessageType.SPOKEN_REPLY,
+                        payload=decision_resp.model_dump(mode="json"),
+                    )
+                    await websocket.send_text(reply_frame.model_dump_json())
+                elif frame.type == MessageType.NOTIFICATION_EVENT:
+                    notifications.ingest(frame.payload)
+                else:
+                    err_frame = WSFrame(
+                        type=MessageType.ERROR,
+                        payload={"error": f"Unsupported message type '{frame.type.value}'"},
+                    )
+                    await websocket.send_text(err_frame.model_dump_json())
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if device_id:
+                await device_hub.unregister(device_id)
+
+    return app
+
+
+app = create_app()

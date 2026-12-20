@@ -1,0 +1,53 @@
+"""Shared Pydantic schemas, protocol types, and safety gate for JARVIS."""
+
+from shared.protocol import (
+    CommandRequest,
+    CommandResponse,
+    ConfirmationDecisionRequest,
+    ConfirmationRecord,
+    DeviceInfo,
+    DeviceType,
+    LanguageCode,
+    MessageType,
+    ToolExecutionRequest,
+    ToolExecutionResult,
+    WSFrame,
+)
+from shared.safety import (
+    ConfirmationManager,
+    PendingAction,
+    SafetyDecision,
+    SafetyGate,
+    SafetyLevel,
+    ToolSpec,
+    ToolTier,
+    check_permanent_denylist,
+    classify_command_risk,
+    is_destructive_shell_command,
+    is_explicit_confirmation,
+)
+
+__all__ = [
+    "CommandRequest",
+    "CommandResponse",
+    "ConfirmationDecisionRequest",
+    "ConfirmationManager",
+    "ConfirmationRecord",
+    "DeviceInfo",
+    "DeviceType",
+    "LanguageCode",
+    "MessageType",
+    "PendingAction",
+    "SafetyDecision",
+    "SafetyGate",
+    "SafetyLevel",
+    "ToolExecutionRequest",
+    "ToolExecutionResult",
+    "ToolSpec",
+    "ToolTier",
+    "WSFrame",
+    "check_permanent_denylist",
+    "classify_command_risk",
+    "is_destructive_shell_command",
+    "is_explicit_confirmation",
+]

@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>JARVIS — WebXR AR Hologram</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+      }
+    }
+  </script>
+  <style>
+    :root {
+      --blue: #2563eb;
+      --blue-dark: #1d4ed8;
+      --blue-light: #93c5fd;
+      --glass: rgba(255, 255, 255, 0.88);
+      --glass-border: rgba(191, 219, 254, 0.9);
+      --text: #0f172a;
+      --muted: #475569;
+      --green: #16a34a;
+      --amber: #d97706;
+      --shadow: 0 8px 28px rgba(15, 23, 42, 0.16);
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: radial-gradient(circle at 50% 25%, #eff6ff 0%, #dbeafe 42%, #cbd5e1 100%);
+      color: var(--text);
+      touch-action: none;
+    }
+
+    #ar-canvas-wrap {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 1;
+    }
+
+    #ar-canvas-wrap canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* Floating 3D-projected labels */
+    #labels-layer {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      overflow: hidden;
+      z-index: 5;
+    }
+
+    .holo-label {
+      position: absolute;
+      transform: translate(-50%, -115%);
+      background: rgba(255, 255, 255, 0.92);
+      border: 1.5px solid var(--blue-light);
+      border-radius: 10px;
+      padding: 5px 10px;
+      box-shadow: 0 4px 16px rgba(37, 99, 235, 0.18);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      white-space: nowrap;
+      will-change: transform, left, top;
+      transition: opacity 0.2s ease, border-color 0.2s ease;
+    }
+
+    .holo-label::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      bottom: -6px;
+      transform: translateX(-50%);
+      width: 8px;
+      height: 8px;
+      background: rgba(255, 255, 255, 0.95);
+      border-right: 1.5px solid var(--blue-light);
+      border-bottom: 1.5px solid var(--blue-light);
+      rotate: 45deg;
+    }
+
+    .holo-label.highlighted {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.25), 0 6px 20px rgba(37, 99, 235, 0.3);
+    }
+
+    .holo-label-title {
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--blue-dark);
+      line-height: 1.2;
+    }
+
+    .holo-label-detail {
+      font-size: 0.65rem;
+      color: var(--muted);
+      line-height: 1.2;
+      margin-top: 1px;
+    }
+
+    /* WebXR DOM Overlay HUD */
+    #ar-overlay {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+      z-index: 10;
+    }
+
+    .hud-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .hud-card {
+      pointer-events: auto;
+      background: var(--glass);
+      border: 1px solid var(--glass-border);
+      border-radius: 14px;
+      padding: 8px 12px;
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .back-link {
+      text-decoration: none;
+      color: var(--blue-dark);
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 4px 8px;
+      border-radius: 8px;
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+    }
+
+    .hud-title {
+      font-size: 0.9rem;
+      font-weight: 700;
+      color: var(--blue-dark);
+      margin: 0;
+    }
+
+    .hud-sub {
+      font-size: 0.7rem;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .pill {
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: var(--blue-dark);
+      border: 1px solid #bfdbfe;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--amber);
+    }
+
+    .pill.live .dot {
+      background: var(--green);
+    }
+
+    .hud-mid {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .hint-chip {
+      background: rgba(255, 255, 255, 0.84);
+      border: 1px solid var(--glass-border);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--blue-dark);
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.12);
+      backdrop-filter: blur(8px);
+      text-align: center;
+      max-width: 92vw;
+    }
+
+    .hud-bottom {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      align-items: center;
+      width: 100%;
+    }
+
+    #ar-button-slot {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    #ar-button-slot button,
+    #ARButton {
+      position: static !important;
+      bottom: auto !important;
+      left: auto !important;
+      width: auto !important;
+      background: var(--blue) !important;
+      color: #ffffff !important;
+      border: 1px solid #93c5fd !important;
+      border-radius: 999px !important;
+      padding: 10px 20px !important;
+      font-size: 0.85rem !important;
+      font-weight: 700 !important;
+      letter-spacing: 0.02em !important;
+      box-shadow: 0 8px 24px rgba(37, 99, 235, 0.35) !important;
+      cursor: pointer;
+    }
+
+    .control-dock {
+      pointer-events: auto;
+      width: min(680px, 100%);
+      background: var(--glass);
+      border: 1px solid var(--glass-border);
+      border-radius: 16px;
+      padding: 10px;
+      box-shadow: var(--shadow);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      justify-content: center;
+    }
+
+    .chip-btn {
+      border: 1px solid #bfdbfe;
+      background: #eff6ff;
+      color: var(--blue-dark);
+      font-size: 0.74rem;
+      font-weight: 600;
+      padding: 6px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+
+    .chip-btn:active {
+      transform: scale(0.96);
+    }
+
+    .chip-btn.active {
+      background: var(--blue);
+      color: #ffffff;
+      border-color: var(--blue-dark);
+    }
+
+    .cmd-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .cmd-row input {
+      flex: 1;
+      border: 1px solid #cbd5e1;
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 0.82rem;
+      background: rgba(255, 255, 255, 0.96);
+      color: var(--text);
+      outline: none;
+    }
+
+    .cmd-row input:focus {
+      border-color: var(--blue);
+    }
+
+    .btn-primary {
+      border: none;
+      background: var(--blue);
+      color: #ffffff;
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 8px 13px;
+      border-radius: 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn-primary:hover {
+      background: var(--blue-dark);
+    }
+
+    .btn-mic {
+      border: 1px solid #bfdbfe;
+      background: #ffffff;
+      color: var(--blue-dark);
+      font-size: 0.8rem;
+      font-weight: 700;
+      padding: 8px 11px;
+      border-radius: 10px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .btn-mic.listening {
+      background: #dc2626;
+      color: #ffffff;
+      border-color: #b91c1c;
+    }
+
+    .offline-note {
+      font-size: 0.72rem;
+      color: var(--muted);
+      text-align: center;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="ar-canvas-wrap" aria-label="JARVIS 3D AR hologram viewport"></div>
+  <div id="labels-layer" aria-hidden="true"></div>
+
+  <div id="ar-overlay">
+    <div class="hud-top">
+      <div class="hud-card">
+        <a class="back-link" href="/dashboard">Dashboard</a>
+        <div>
+          <h1 class="hud-title">JARVIS AR</h1>
+          <p class="hud-sub" id="activeModelLabel">Blue &amp; White Core Hologram</p>
+        </div>
+      </div>
+      <div class="hud-card">
+        <span class="pill" id="modePill">3D Preview</span>
+        <span class="pill" id="wsPill"><span class="dot"></span><span id="wsText">Connecting</span></span>
+      </div>
+    </div>
+
+    <div class="hud-mid">
+      <div class="hint-chip" id="statusHint">Drag to rotate &middot; Pinch/Scroll to scale &middot; Say "Jarvis, zoom in"</div>
+      <div class="offline-note" id="offlineNote"></div>
+    </div>
+
+    <div class="hud-bottom">
+      <div id="ar-button-slot"></div>
+      <div class="control-dock">
+        <div class="chip-row">
+          <button type="button" class="chip-btn" data-cmd="zoom in">Zoom +</button>
+          <button type="button" class="chip-btn" data-cmd="zoom out">Zoom -</button>
+          <button type="button" class="chip-btn" id="btnWireframe" data-cmd="make it wireframe">Wireframe</button>
+          <button type="button" class="chip-btn" data-cmd="highlight the top layer">Highlight Top</button>
+          <button type="button" class="chip-btn" data-cmd="clear highlight">Clear</button>
+          <button type="button" class="chip-btn active" id="btnRotate" data-cmd="pause rotation">Auto-Rotate</button>
+          <button type="button" class="chip-btn active" id="btnLabels" data-cmd="hide labels">Labels</button>
+          <button type="button" class="chip-btn" data-cmd="reset">Reset</button>
+        </div>
+        <form class="cmd-row" id="arCmdForm">
+          <button type="button" class="btn-mic" id="micBtn" title="Speak an AR command">Voice</button>
+          <input
+            type="text"
+            id="arCmdInput"
+            placeholder='Try "zoom in", "make it wireframe", or "highlight the top layer"'
+            autocomplete="off"
+          />
+          <button type="submit" class="btn-primary">Send</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/dashboard/static/ar/ar_viewer.js"></script>
+</body>
+</html>

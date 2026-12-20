@@ -1,0 +1,12 @@
+{
+  "servers": {
+    "demo_project": {
+      "enabled": true,
+      "transport": "stdio",
+      "command": "python",
+      "args": ["-m", "brain.demo_mcp_server"],
+      "scope": "team",
+      "safe_tools": ["get_project_milestones"]
+    }
+  }
+}

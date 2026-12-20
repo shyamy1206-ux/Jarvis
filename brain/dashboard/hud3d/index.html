@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JARVIS — 3D HUD</title>
+  <link rel="stylesheet" href="/dashboard/static/hud3d/hud3d.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header class="hud-topbar">
+    <div class="hud-brand">
+      <div class="hud-brand-dot" id="hudBrandDot"></div>
+      <h1 class="hud-title">JARVIS</h1>
+      <nav class="hud-tabs" aria-label="Dashboard views">
+        <a class="hud-tab" href="/dashboard">Overview</a>
+        <a class="hud-tab active" href="/dashboard/hud3d" aria-current="page">3D HUD</a>
+      </nav>
+    </div>
+
+    <div class="hud-actions">
+      <button
+        type="button"
+        class="hud-toggle-btn"
+        id="lowPowerToggle"
+        aria-pressed="false"
+        title="Switch between interactive 3D WebGL and lightweight 2D mode"
+      >
+        <span id="lowPowerLabel">Low Power / 2D Only</span>
+      </button>
+      <div class="hud-state-pill" id="hudStateBadge" aria-live="polite">Idle</div>
+    </div>
+  </header>
+
+  <main class="hud-stage" id="hudStage">
+    <!-- Lightweight WebGL Canvas -->
+    <canvas id="hudCanvas" aria-label="Interactive 3D JARVIS device and telemetry scene"></canvas>
+
+    <!-- HTML overlays anchored cleanly in 3D space -->
+    <div class="hud-overlay-layer" id="hudOverlayLayer" aria-live="polite"></div>
+
+    <!-- Lightweight 2D Fallback / Low-Power Schematic View -->
+    <section class="hud-2d-view" id="hud2dView" hidden aria-label="2D Low Power HUD view">
+      <div class="hud-2d-core" id="hud2dCore">
+        <span class="hud-2d-core-label">JARVIS Core</span>
+        <span class="hud-2d-core-state" id="hud2dCoreState">Idle</span>
+      </div>
+      <div class="hud-2d-grid" id="hud2dDevices"></div>
+      <div class="hud-2d-telemetry" id="hud2dTelemetry"></div>
+    </section>
+
+    <!-- Compact Floating Readout Drawer -->
+    <aside class="hud-panel" id="hudPanel">
+      <div class="hud-panel-header">
+        <h2>HUD Status</h2>
+        <button type="button" class="hud-icon-btn" id="panelToggleBtn" aria-expanded="true">Hide</button>
+      </div>
+      <div class="hud-panel-body">
+        <div>
+          <p class="hud-section-title">Devices</p>
+          <div class="hud-mini-list" id="panelDevices"></div>
+        </div>
+
+        <div>
+          <p class="hud-section-title">Live Telemetry (M20)</p>
+          <div class="hud-mini-list" id="panelTelemetry">
+            <p class="hud-empty">Waiting for USB Serial / MQTT sensor stream…</p>
+          </div>
+        </div>
+
+        <div>
+          <p class="hud-section-title">Robot Bridge (M43)</p>
+          <div class="hud-mini-list" id="panelRobot">
+            <p class="hud-empty">Simulator ready at (0.00, 0.00, 0°)</p>
+          </div>
+          <div style="display:flex;gap:6px;margin-top:6px;">
+            <button type="button" class="hud-estop-btn" id="hudRobotEstopBtn" title="Instant zero-velocity Emergency Stop (Spacebar)">E-STOP (Space)</button>
+            <button type="button" class="hud-icon-btn" id="hudRobotResetBtn" hidden>Reset</button>
+          </div>
+        </div>
+
+        <div>
+          <p class="hud-section-title">Prototype Model (.glb)</p>
+          <select id="modelSelect" class="hud-select" aria-label="Select 3D hardware model">
+            <option value="">Procedural Hub (Default)</option>
+          </select>
+          <p class="hud-empty" id="modelStatus" style="margin-top:5px;">
+            Drop <code>project.glb</code> into <code>JARVIS_SHARED_DIR/models/</code>
+          </p>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Subtle Bottom Controls Strip -->
+    <footer class="hud-footer">
+      <div class="hud-chip-bar">
+        <span class="status-dot" id="wsDot"></span>
+        <span id="wsStatusText">Connecting…</span>
+        <span class="hud-chip-sep">•</span>
+        <span id="renderModeText">3D WebGL</span>
+        <span class="hud-chip-sep hud-hint-text">•</span>
+        <button type="button" class="hud-link-btn" id="resetViewBtn">Reset View</button>
+      </div>
+
+      <div class="hud-chip-bar hud-hint-text">
+        <span>Drag to rotate</span>
+        <span class="hud-chip-sep">•</span>
+        <span>Scroll to zoom</span>
+        <span class="hud-chip-sep">•</span>
+        <span>Right-drag to pan</span>
+      </div>
+    </footer>
+  </main>
+
+  <script type="module" src="/dashboard/static/hud3d/scene.js"></script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+{
+  "privacy": {
+    "camera_free": true,
+    "in_memory_only": true,
+    "store_occupancy_history": false
+  },
+  "rules": {
+    "desk_arrival": {
+      "enabled": true,
+      "description": "When someone sits at the desk (< 120 cm) after the room was empty for 5+ min, optionally wake the laptop and play a gentle chime or quiet greeting.",
+      "max_distance_cm": 120,
+      "min_empty_seconds": 300,
+      "cooldown_seconds": 60,
+      "wake_laptop": false,
+      "laptop_mac": "",
+      "wol_broadcast_ip": "255.255.255.255",
+      "wol_port": 9,
+      "play_chime": true,
+      "greeting_text": "Welcome back to your desk."
+    },
+    "quiet_study_guard": {
+      "enabled": true,
+      "description": "If someone is sitting completely still at the desk (stationary for 20+ min), reduce non-urgent voice interruptions to silent Dashboard notifications.",
+      "min_stationary_seconds": 1200,
+      "max_distance_cm": 180,
+      "min_stillness_confidence": 0,
+      "suppress_non_urgent_voice": true
+    },
+    "room_empty_timeout": {
+      "enabled": true,
+      "description": "When no presence is detected for 10+ min, auto-pause the mic listener and optionally trigger a safe room-idle scene via Home Assistant.",
+      "min_empty_seconds": 600,
+      "pause_mic_listener": true,
+      "trigger_room_idle_scene": false,
+      "idle_tv_entity": "",
+      "idle_light_entity": "",
+      "idle_scene_name": "room_idle"
+    }
+  }
+}
