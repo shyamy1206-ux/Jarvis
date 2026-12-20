@@ -70,7 +70,7 @@ class DashboardApproval:
     """Clickable Allow/Deny card shown in the dashboard Approval Queue."""
 
     approval_id: str
-    kind: Literal["confirmation", "join_request", "consent", "skill_approval"]
+    kind: Literal["confirmation", "join_request", "consent", "skill_approval", "routine_step", "plan_step"]
     title: str
     description: str
     requester: str
@@ -118,6 +118,7 @@ class DashboardEventHub:
         self.gesture_last_action: str = ""
         self.meeting_recording: bool = False
         self.meeting_title: str = ""
+        self.active_plan: dict[str, Any] | None = None
         self.urgent_notifications: deque[dict[str, Any]] = deque(maxlen=10)
         self.telemetry_min_interval_s: float = max(0.05, float(telemetry_min_interval_s))
         self.telemetry: dict[str, dict[str, Any]] = {}
@@ -125,6 +126,8 @@ class DashboardEventHub:
         self._last_telemetry_emit_mono: float = 0.0
         self._telemetry_flush_task: asyncio.Task[None] | None = None
         self.telemetry_broadcast_count: int = 0
+        self.on_approval_added: Any | None = None
+        self.on_approval_removed: Any | None = None
 
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept()
@@ -178,6 +181,11 @@ class DashboardEventHub:
             },
         )
 
+    async def update_plan(self, plan: dict[str, Any] | None) -> None:
+        """Store and broadcast live multi-step planner state over /ws/dashboard."""
+        self.active_plan = dict(plan) if plan is not None else None
+        await self.broadcast("plan_update", {"plan": self.active_plan})
+
     async def add_urgent_notification(self, notification: dict[str, Any]) -> dict[str, Any]:
         entry = {
             "id": notification.get("id"),
@@ -223,11 +231,27 @@ class DashboardEventHub:
         self.approvals[approval.approval_id] = approval
         data = approval.to_dict()
         await self.broadcast("approvals", {"items": self.list_approvals()})
+        cb = self.on_approval_added
+        if cb is not None:
+            try:
+                res = cb(approval)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("on_approval_added hook failed (%s): %s", type(exc).__name__, exc)
         return data
 
     async def remove_approval(self, approval_id: str) -> DashboardApproval | None:
         removed = self.approvals.pop(approval_id, None)
         await self.broadcast("approvals", {"items": self.list_approvals()})
+        cb = self.on_approval_removed
+        if cb is not None and removed is not None:
+            try:
+                res = cb(removed)
+                if asyncio.iscoroutine(res):
+                    await res
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("on_approval_removed hook failed (%s): %s", type(exc).__name__, exc)
         return removed
 
     def list_approvals(self) -> list[dict[str, Any]]:
@@ -317,6 +341,7 @@ class DashboardEventHub:
             "gesture_last_action": self.gesture_last_action,
             "meeting_recording": self.meeting_recording,
             "meeting_title": self.meeting_title,
+            "active_plan": self.active_plan,
             "urgent_notifications": list(self.urgent_notifications),
             "telemetry": list(self.telemetry.values()),
         }

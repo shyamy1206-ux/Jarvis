@@ -5,11 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from shared.safety import SafetyGate, SafetyLevel, ToolSpec
+from brain.tools_vision import build_look_at_screen_tool_spec
 
 
 def build_default_tool_specs() -> dict[str, ToolSpec]:
     """Return all registered JARVIS tools across Brain, Windows PC, and Android."""
     specs = [
+        # ---------------- Read-Only Screen Eyes (SAFE) ----------------
+        build_look_at_screen_tool_spec(),
         # ---------------- Brain Memory Tools ----------------
         ToolSpec(
             name="memory_save_fact",
@@ -50,6 +53,54 @@ def build_default_tool_specs() -> dict[str, ToolSpec]:
                     "key": {"type": "string", "description": "Fact key to delete."},
                 },
                 "required": ["key"],
+            },
+        ),
+        ToolSpec(
+            name="send_phone_alert",
+            description="Send an instant push notification alert to my phone via ntfy.",
+            target="brain",
+            safety_level=SafetyLevel.SAFE,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short alert title."},
+                    "message": {"type": "string", "description": "Alert message body (markdown supported)."},
+                    "priority": {
+                        "type": "integer",
+                        "description": "Priority from 1 (min) to 5 (urgent). Default 3.",
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional ntfy emoji shortcode tags (e.g. ['bell', 'robot']).",
+                    },
+                },
+                "required": ["message"],
+            },
+        ),
+        ToolSpec(
+            name="focus_set_mode",
+            description="Enable or switch FocusSense focus rules mode.",
+            target="brain",
+            safety_level=SafetyLevel.SAFE,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "description": "Focus mode name (e.g. deep_focus, normal)."},
+                    "enabled": {"type": "boolean", "description": "Whether focus mode is enabled."},
+                },
+            },
+        ),
+        ToolSpec(
+            name="play_chime",
+            description="Play a short non-intrusive ready chime sound.",
+            target="brain",
+            safety_level=SafetyLevel.SAFE,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "sound": {"type": "string", "description": "Chime preset name (e.g. ready)."},
+                },
             },
         ),
         # ---------------- Windows PC Tools ----------------

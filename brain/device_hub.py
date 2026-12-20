@@ -131,3 +131,26 @@ class DeviceHub:
             )
         finally:
             self._pending.pop(req.request_id, None)
+
+    async def broadcast_event(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        device_type: str | None = None,
+    ) -> int:
+        """Broadcast a lightweight JSON event (e.g. plan_update) to connected agents."""
+        async with self._lock:
+            targets = [
+                dev
+                for dev in self._devices.values()
+                if device_type is None or dev.info.device_type.value == device_type
+            ]
+        sent = 0
+        for dev in targets:
+            try:
+                await dev.websocket.send_json({"type": event_type, "payload": payload})
+                sent += 1
+            except Exception:  # noqa: BLE001
+                continue
+        return sent

@@ -54,10 +54,12 @@ class JarvisGlanceWidget : GlanceAppWidget() {
         val talkIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_START_VOICE, true)
+            putExtra(MainActivity.EXTRA_WAKE_SERVICE, true)
         }
         val wakeIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_WAKE_LAPTOP, true)
+            putExtra(MainActivity.EXTRA_WAKE_SERVICE, true)
         }
 
         provideContent {

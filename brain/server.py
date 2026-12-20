@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -21,7 +21,17 @@ from brain.a2a_server import A2APeerRegistry, create_a2a_router
 from brain.ambient_presence import AmbientPresenceManager
 from brain.app_settings import AppSettingsStore, build_local_android_pairing
 from brain.ar_hologram import ARHologramManager, list_glb_models, resolve_glb_model_path
-from brain.auth import require_http_auth, verify_websocket_auth
+from brain.auth import (
+    AuthPrincipal,
+    ROLE_OWNER,
+    ROLE_ROOMMATE_GUEST,
+    authenticate_websocket,
+    get_auth_principal,
+    require_http_auth,
+    require_owner_auth,
+    require_owner_or_local_dashboard,
+    verify_websocket_auth,
+)
 from brain.backup import create_backup_zip
 from brain.cad_fabricator import CADFabricator, list_cad_parts, resolve_cad_part_file
 from brain.config import Settings, get_settings
@@ -42,14 +52,23 @@ from brain.graph_memory import TemporalGraphMemory
 from brain.hud_formatter import HudEventHub
 from brain.iot_mqtt import MQTTBridge
 from brain.knowledge_base import ProjectKnowledgeBase
-from brain.llm import ALL_VOICE_TOOL_SPECS, VoiceLLMAgent
+from brain.live_bridge import LiveBridgeSession, resolve_live_model
+from brain.llm import ALL_VOICE_TOOL_SPECS, ROOMMATE_GUEST_ALLOWED_TOOLS, VoiceLLMAgent
+from brain.planner import MAX_PLAN_STEPS, TaskPlanner
 from brain.skills_manager import SkillsManager
 from brain.mcp_bridge import MCPBridgeHub
+from brain.mcp_manager import MCPClientManager
 from brain.meeting_scribe import MeetingScribe
 from brain.memory import MemoryStore
+from brain.memory_maintenance import MemoryMaintenance
+from brain.routines import RoutineManager, try_parse_routine_command
 from brain.notifications import NotificationTriageEngine
+from brain.ntfy_bridge import NtfyBridge, generate_ntfy_topic, is_weak_ntfy_topic
 from brain.overnight import OvernightEngine
 from brain.personas import PersonaManager
+from brain.proactive import ProactiveEngine
+from brain.qr_svg import build_svg_qr_data_uri
+from brain.safety import OneTimeApprovalTokenStore
 from brain.robot_bridge import (
     RobotBridge,
     RobotEmergencyStopError,
@@ -65,7 +84,7 @@ from brain.speaker_id import SpeakerIDEngine, SpeakerIdentity
 from brain.study_coach import StudyCoach
 from brain.swarm_cluster import SwarmClusterManager, SwarmNodeConfig
 from brain.team import TeamManager
-from brain.telemetry import TraceLogger, estimate_tokens
+from brain.telemetry import TraceLogger, estimate_tokens, redact_secrets
 from brain.time_travel import TimeTravelWorkflowEngine
 from brain.vision_camera import CameraVisionProcessor
 from brain.workers import BackgroundJobManager
@@ -186,6 +205,33 @@ class TeamMemoryRequest(BaseModel):
     value: str = Field(..., min_length=1, max_length=2000)
     category: str = Field(default="project", max_length=80)
     owner_name: str = Field(default="team", max_length=120)
+
+
+class RoutineStepModel(BaseModel):
+    tool: str = Field(..., min_length=1, max_length=120)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    target: str = Field(default="brain", max_length=40)
+
+
+class RoutineCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    description: str = Field(default="", max_length=400)
+    steps: list[RoutineStepModel] = Field(..., min_length=1)
+    overwrite: bool = False
+
+
+class RoutineUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    description: str | None = Field(default=None, max_length=400)
+    steps: list[RoutineStepModel] | None = None
+
+
+class MemoryPinRequest(BaseModel):
+    pinned: bool
+
+
+class ReminderDismissRequest(BaseModel):
+    title: str = Field(default="", max_length=200)
 
 
 class ARProjectRequest(BaseModel):
@@ -338,6 +384,10 @@ class WorkflowApprovalRequest(BaseModel):
     branch_id: str | None = Field(default=None, max_length=200)
 
 
+class MeetingStartRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=120)
+
+
 class AppSettingsUpdateRequest(BaseModel):
     setup_completed: bool | None = None
     ai_brain_mode: str | None = Field(default=None, max_length=20)
@@ -347,6 +397,7 @@ class AppSettingsUpdateRequest(BaseModel):
     clear_sarvam_api_key: bool = False
     regenerate_auth_token: bool = False
     gemini_model: str | None = Field(default=None, max_length=120)
+    gemini_live_model: str | None = Field(default=None, max_length=120)
     store_interactions: bool | None = None
     sarvam_tts_speaker: str | None = Field(default=None, max_length=80)
     ollama_base_url: str | None = Field(default=None, max_length=200)
@@ -355,10 +406,28 @@ class AppSettingsUpdateRequest(BaseModel):
     personality_mode: str | None = Field(default=None, max_length=60)
     features: dict[str, bool] | None = None
     launch_at_startup: bool | None = None
+    proactive_briefing_enabled: bool | None = None
+    briefing_time: str | None = Field(default=None, max_length=10)
+    dnd_enabled: bool | None = None
+    dnd_start: str | None = Field(default=None, max_length=10)
+    dnd_end: str | None = Field(default=None, max_length=10)
+    ntfy_enabled: bool | None = None
+    ntfy_server_url: str | None = Field(default=None, max_length=256)
+    ntfy_topic: str | None = Field(default=None, max_length=128)
+    ntfy_token: str | None = Field(default=None, max_length=256)
+    ntfy_callback_base_url: str | None = Field(default=None, max_length=256)
+    generate_ntfy_topic: bool = False
+    clear_ntfy_topic: bool = False
+    clear_ntfy_token: bool = False
 
 
 class AutostartUpdateRequest(BaseModel):
     enabled: bool
+
+
+class MCPPluginUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    read_only_lock: bool | None = None
 
 
 def create_app(
@@ -371,6 +440,7 @@ def create_app(
     device_registry: PairedDeviceRegistry | None = None,
     team_manager: TeamManager | None = None,
     mcp_bridge: MCPBridgeHub | None = None,
+    mcp_manager: MCPClientManager | None = None,
     speaker_id_engine: SpeakerIDEngine | None = None,
     knowledge_base: ProjectKnowledgeBase | None = None,
     worker_manager: BackgroundJobManager | None = None,
@@ -393,9 +463,14 @@ def create_app(
     cad_fabricator: CADFabricator | None = None,
     telemetry_logger: TraceLogger | None = None,
     focus_sense_engine: FocusSenseEngine | None = None,
+    proactive_engine: ProactiveEngine | None = None,
     robot_bridge: RobotBridge | None = None,
     time_travel_engine: TimeTravelWorkflowEngine | None = None,
     app_settings_store: AppSettingsStore | None = None,
+    routine_manager: RoutineManager | None = None,
+    memory_maintenance_engine: MemoryMaintenance | None = None,
+    ntfy_bridge: NtfyBridge | None = None,
+    approval_token_store: OneTimeApprovalTokenStore | None = None,
 ) -> FastAPI:
     """Create and configure the JARVIS Brain FastAPI app."""
     cfg = settings or get_settings()
@@ -411,6 +486,10 @@ def create_app(
     team = team_manager or TeamManager(cfg.jarvis_db_path)
     dashboard = DashboardEventHub(max_activity=20)
     mcp_hub = mcp_bridge or MCPBridgeHub(config_path="mcp_servers.json")
+    mcp_mgr = mcp_manager or MCPClientManager(
+        config_path="mcp_servers.json",
+        safety_gate=safety_gate,
+    )
     speaker_id = speaker_id_engine or SpeakerIDEngine(
         cfg.jarvis_db_path,
         model_path=cfg.speaker_model_path,
@@ -753,6 +832,16 @@ def create_app(
         safety_gate=safety_gate,
     )
 
+    async def _broadcast_plan_update(plan_dict: dict[str, Any]) -> None:
+        await dashboard.update_plan(plan_dict)
+        await device_hub.broadcast_event("plan_update", {"plan": plan_dict}, device_type="android")
+
+    planner = TaskPlanner(
+        max_steps=MAX_PLAN_STEPS,
+        on_update=_broadcast_plan_update,
+        available_tools=set(ALL_VOICE_TOOL_SPECS.keys()),
+    )
+
     v_agent = voice_agent or VoiceLLMAgent(
         settings=cfg,
         genai_client=genai_client,
@@ -778,7 +867,145 @@ def create_app(
         robot_bridge=robot,
         time_travel_engine=time_travel,
         app_settings_store=settings_store,
+        planner=planner,
     )
+    if voice_agent is not None and getattr(voice_agent, "planner", None) is not None:
+        planner = voice_agent.planner
+        planner.set_on_update(_broadcast_plan_update)
+
+    approval_tokens = approval_token_store or OneTimeApprovalTokenStore()
+    ntfy = ntfy_bridge or NtfyBridge(
+        enabled=bool(settings_store.data.ntfy_enabled or cfg.ntfy_enabled),
+        server_url=settings_store.data.ntfy_server_url or cfg.ntfy_server_url,
+        topic=settings_store.data.ntfy_topic or cfg.ntfy_topic,
+        token=settings_store.data.ntfy_token or cfg.ntfy_token,
+        callback_base_url=settings_store.data.ntfy_callback_base_url or cfg.ntfy_callback_base_url,
+        master_auth_token_getter=lambda: str(cfg.jarvis_auth_token or ""),
+    )
+    v_agent.ntfy_bridge = ntfy
+
+    async def _ntfy_on_approval_added(approval: DashboardApproval) -> None:
+        if not ntfy.is_ready:
+            return
+        try:
+            tokens = approval_tokens.issue_pair(approval.approval_id)
+            preview_text = str(
+                (approval.exact_preview or {}).get("preview_text") or approval.description or approval.title
+            )
+            await ntfy.send_approval_request(
+                approval_id=approval.approval_id,
+                title=approval.title or "Approval Required",
+                preview_text=preview_text,
+                allow_token=tokens["allow"],
+                deny_token=tokens["deny"],
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ntfy approval dispatch failed (%s): %s", type(exc).__name__, redact_secrets(str(exc)))
+
+    async def _ntfy_on_approval_removed(approval: DashboardApproval) -> None:
+        approval_tokens.revoke_for_approval(approval.approval_id)
+        if not ntfy.is_ready:
+            return
+        try:
+            await ntfy.clear_approval(approval.approval_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ntfy approval clear failed (%s): %s", type(exc).__name__, redact_secrets(str(exc)))
+
+    dashboard.on_approval_added = _ntfy_on_approval_added
+    dashboard.on_approval_removed = _ntfy_on_approval_removed
+
+    async def _broadcast_proactive_urgent(dec: dict[str, Any]) -> None:
+        item = dec.get("item") or {}
+        title = str(item.get("title") or "Urgent Reminder")
+        summary = str(item.get("summary") or "")
+        await dashboard.broadcast("proactive_urgent", dec)
+        await hud.push_notification(
+            title=title,
+            text=summary,
+            priority="URGENT",
+            source="proactive_engine",
+        )
+        if ntfy.is_ready and not dec.get("quiet_hours"):
+            await ntfy.publish(
+                title=f"Urgent: {title}",
+                message=summary or "Check your JARVIS dashboard for details.",
+                priority=5,
+                tags=["rotating_light", "bell"],
+                markdown=True,
+            )
+
+    async def _on_briefing_ready_hook(br: dict[str, Any]) -> None:
+        await dashboard.broadcast("briefing_update", br)
+        if not ntfy.is_ready:
+            return
+        if br.get("quiet_hours") or br.get("suppressed"):
+            return
+        bullets = br.get("bullets") or []
+        summary = str(br.get("spoken_summary") or br.get("summary") or "").strip()
+        if not summary and isinstance(bullets, list) and bullets:
+            summary = "\n".join(f"- {b.get('text') if isinstance(b, dict) else b}" for b in bullets[:5])
+        if summary:
+            await ntfy.publish(
+                title="JARVIS Morning Briefing",
+                message=summary,
+                priority=3,
+                tags=["sunrise", "memo"],
+                markdown=True,
+            )
+
+    proactive = proactive_engine or ProactiveEngine(
+        memory_store=memory,
+        scheduler=scheduler,
+        notification_engine=notifications,
+        mcp_manager=mcp_mgr,
+        focus_sense=focus_sense,
+        notification_rules_path=cfg.notification_rules_path,
+        focus_rules_path=cfg.focus_rules_path,
+        enabled=settings_store.data.proactive_briefing_enabled,
+        briefing_time=settings_store.data.briefing_time,
+        dnd_enabled=settings_store.data.dnd_enabled,
+        dnd_start=settings_store.data.dnd_start,
+        dnd_end=settings_store.data.dnd_end,
+        on_urgent_alert=lambda dec: _schedule_coro(_broadcast_proactive_urgent(dec)),
+        on_briefing_ready=lambda br: _schedule_coro(_on_briefing_ready_hook(br)),
+        on_speak=lambda text, br: _schedule_coro(
+            dashboard.broadcast("speak_alert", {"spoken_message": text, "briefing_id": br.get("id")})
+        ),
+    )
+
+    routines = routine_manager or RoutineManager(scenes_path="scenes.json")
+    memory_maintenance = memory_maintenance_engine or MemoryMaintenance(
+        memory_store=memory,
+        db_path=cfg.jarvis_db_path,
+        backup_dir=get_backups_dir(create=False) if is_packaged() else "backups",
+        log_path=Path(cfg.jarvis_db_path).parent / "memory_cleanup.log" if str(cfg.jarvis_db_path) != ":memory:" else "data/memory_cleanup.log",
+        is_idle_fn=lambda: not getattr(scribe, "is_recording", False),
+    )
+
+    async def _execute_routine_step(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Dispatch a single routine step through Jarvis's existing tool layer."""
+        if tool_name == "memory_recall_facts":
+            facts = memory.list_facts(query=str(args.get("query") or ""), limit=20)
+            return {"ok": True, "output": {"facts": facts}}
+        if tool_name == "memory_save_fact":
+            memory.save_fact(
+                str(args.get("key") or ""),
+                str(args.get("value") or ""),
+                category=str(args.get("category") or "general"),
+            )
+            return {"ok": True, "output": {"saved": True}}
+        if tool_name == "focus_set_mode":
+            mode_val = str(args.get("mode") or "deep_focus")
+            res = focus_sense.set_mode(mode_val) if hasattr(focus_sense, "set_mode") else {"mode": mode_val, "active": bool(args.get("enabled", True))}
+            return {"ok": True, "output": res}
+        if tool_name == "play_chime":
+            return {"ok": True, "output": {"chime": str(args.get("sound") or "ready"), "played": True}}
+        spec = safety_gate.get_tool(tool_name)
+        if spec is not None and spec.target in {"pc", "android"}:
+            res = await device_hub.dispatch_tool(spec.target, tool_name, args)
+            return {"ok": res.ok, "output": res.output, "error": res.error}
+        # Fallback: report cleanly without crashing
+        return {"ok": False, "error": f"Tool '{tool_name}' is offline or not registered."}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -788,6 +1015,9 @@ def create_app(
         await mqtt.start_listener()
         await presence.start_listener()
         await focus_sense.start()
+        if cfg.jarvis_host != "test":
+            await proactive.start()
+            await memory_maintenance.start()
         advertiser: JarvisMDNSAdvertiser | None = None
         if cfg.jarvis_host != "test":
             try:
@@ -797,6 +1027,8 @@ def create_app(
                 logger.info("mDNS advertiser unavailable (install zeroconf to enable): %s", exc)
                 advertiser = None
         yield
+        await memory_maintenance.stop()
+        await proactive.stop()
         await focus_sense.stop()
         await presence.stop()
         await robot.shutdown()
@@ -836,6 +1068,7 @@ def create_app(
     app.state.scheduler = scheduler
     app.state.dashboard = dashboard
     app.state.mcp_bridge = mcp_hub
+    app.state.mcp_manager = mcp_mgr
     app.state.speaker_id = speaker_id
     app.state.knowledge_base = kb
     app.state.workers = workers
@@ -860,6 +1093,9 @@ def create_app(
     app.state.hud = hud
     app.state.ambient_presence = presence
     app.state.focus_sense = focus_sense
+    app.state.proactive = proactive
+    app.state.ntfy_bridge = ntfy
+    app.state.approval_tokens = approval_tokens
     app.state.swarm = swarm
     app.state.study_coach = study
     app.state.cad_fabricator = cad_fab
@@ -867,6 +1103,8 @@ def create_app(
     app.state.time_travel = time_travel
     app.state.safety_gate = safety_gate
     app.state.app_settings = settings_store
+    app.state.routines = routines
+    app.state.memory_maintenance = memory_maintenance
 
     app.include_router(
         create_a2a_router(
@@ -909,24 +1147,62 @@ def create_app(
             "registered_tools": len(safety_gate.list_tools()),
         }
 
-    @app.get("/tools", dependencies=[Depends(require_http_auth)])
-    async def list_tools() -> dict[str, Any]:
-        return {"tools": [spec.model_dump(mode="json") for spec in safety_gate.list_tools()]}
+    @app.get("/api/auth/whoami")
+    async def auth_whoami(principal: AuthPrincipal = Depends(get_auth_principal)) -> dict[str, Any]:
+        return {
+            "role": principal.role,
+            "owner_name": principal.owner_name,
+            "device_name": principal.device_name,
+            "is_owner": principal.role == ROLE_OWNER,
+            "is_roommate_guest": principal.role == ROLE_ROOMMATE_GUEST,
+        }
 
-    @app.get("/devices", dependencies=[Depends(require_http_auth)])
+    @app.get("/tools")
+    async def list_tools(principal: AuthPrincipal = Depends(get_auth_principal)) -> dict[str, Any]:
+        all_specs = safety_gate.list_tools()
+        if principal.role == ROLE_ROOMMATE_GUEST:
+            allowed = [
+                spec.model_dump(mode="json")
+                for spec in all_specs
+                if spec.safety_level == ToolTier.SAFE and spec.name in ROOMMATE_GUEST_ALLOWED_TOOLS
+            ]
+            return {"role": principal.role, "tools": allowed}
+        return {"role": principal.role, "tools": [spec.model_dump(mode="json") for spec in all_specs]}
+
+    @app.get("/devices", dependencies=[Depends(require_owner_auth)])
     async def list_devices() -> dict[str, Any]:
         devices = await device_hub.list_devices()
         return {"devices": [d.model_dump(mode="json") for d in devices]}
 
-    @app.post("/command", response_model=CommandResponse, dependencies=[Depends(require_http_auth)])
-    async def run_command(req: CommandRequest) -> CommandResponse:
+    @app.post("/command", response_model=CommandResponse)
+    async def run_command(
+        req: CommandRequest,
+        principal: AuthPrincipal = Depends(get_auth_principal),
+    ) -> CommandResponse:
         turn_t0 = time.perf_counter()
         llm_t0 = time.perf_counter()
-        resp = await router.handle_command(
-            text=req.text,
-            session_id=req.session_id,
-            language_hint=req.language_hint,
-        )
+        if principal.role == ROLE_ROOMMATE_GUEST:
+            # Roommate guest mode strictly isolates personal PC controls and private memories.
+            llm_res = await v_agent.generate_reply(
+                req.text,
+                session_id=f"guest:{req.session_id or 'default'}",
+                speaker_role="roommate_guest",
+                speaker_name=principal.owner_name or "Roommate Guest",
+            )
+            resp = CommandResponse(
+                session_id=req.session_id or "guest",
+                reply_text=llm_res.assistant_text,
+                language=llm_res.detected_language,
+                tool_calls=llm_res.tool_calls,
+                status="error" if llm_res.error else "completed",
+                error=llm_res.error,
+            )
+        else:
+            resp = await router.handle_command(
+                text=req.text,
+                session_id=req.session_id,
+                language_hint=req.language_hint,
+            )
         llm_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
         tts_ms = 0.0
         if req.synthesize_audio and resp.reply_text:
@@ -1211,13 +1487,19 @@ def create_app(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Consent request not found or expired.")
         return {"consent_id": consent_id, "approved": req.approved}
 
-    @app.get("/team/memory", dependencies=[Depends(require_http_auth)])
-    async def list_team_memory(query: str = "") -> dict[str, Any]:
+    @app.get("/team/memory")
+    async def list_team_memory(
+        query: str = "",
+        _principal: AuthPrincipal = Depends(get_auth_principal),
+    ) -> dict[str, Any]:
         # Strictly returns ONLY scope='team' memories; personal memories are NEVER exposed.
         return {"facts": memory.list_facts(query=query, scope="team")}
 
-    @app.post("/team/memory", dependencies=[Depends(require_http_auth)])
-    async def save_team_memory(req: TeamMemoryRequest) -> dict[str, Any]:
+    @app.post("/team/memory")
+    async def save_team_memory(
+        req: TeamMemoryRequest,
+        _principal: AuthPrincipal = Depends(get_auth_principal),
+    ) -> dict[str, Any]:
         return memory.remember_fact(
             req.key,
             req.value,
@@ -1225,6 +1507,71 @@ def create_app(
             scope="team",
             owner_name=req.owner_name,
         )
+
+    # ---------------- Wave 3: Shared ProjectFiles & Meeting Scribe (owner + roommate_guest) ----------------
+
+    def _resolve_shared_project_files_dir() -> Path:
+        shared_root = Path(cfg.jarvis_shared_dir).resolve()
+        shared_root.mkdir(parents=True, exist_ok=True)
+        return shared_root
+
+    @app.get("/api/project-files")
+    async def list_shared_project_files(
+        _principal: AuthPrincipal = Depends(get_auth_principal),
+    ) -> dict[str, Any]:
+        root = _resolve_shared_project_files_dir()
+        files: list[dict[str, Any]] = []
+        for path in sorted(root.rglob("*")):
+            if path.is_file() and not path.name.startswith("."):
+                rel = path.relative_to(root).as_posix()
+                files.append({"path": rel, "name": path.name, "size_bytes": path.stat().st_size})
+        return {"root": root.name, "files": files[:200]}
+
+    @app.get("/api/project-files/search")
+    async def search_shared_project_files(
+        q: str = "",
+        limit: int = 8,
+        _principal: AuthPrincipal = Depends(get_auth_principal),
+    ) -> dict[str, Any]:
+        hits = kb.search_project_knowledge(q, top_k=min(max(1, limit), 20), scope="team")
+        return {"query": q, "scope": "team", **hits}
+
+    @app.get("/api/project-files/file/{rel_path:path}")
+    async def read_shared_project_file(
+        rel_path: str,
+        _principal: AuthPrincipal = Depends(get_auth_principal),
+    ) -> FileResponse:
+        root = _resolve_shared_project_files_dir()
+        candidate = (root / rel_path).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Path traversal blocked.") from exc
+        if not candidate.is_file() or candidate.name.startswith("."):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Shared project file not found.")
+        return FileResponse(str(candidate))
+
+    @app.get("/api/meeting-scribe/status")
+    async def api_meeting_scribe_status(
+        _principal: AuthPrincipal = Depends(get_auth_principal),
+    ) -> dict[str, Any]:
+        return scribe.status()
+
+    @app.post("/api/meeting-scribe/start")
+    async def api_meeting_scribe_start(
+        req: MeetingStartRequest,
+        _principal: AuthPrincipal = Depends(get_auth_principal),
+    ) -> dict[str, Any]:
+        try:
+            return await scribe.start_meeting(req.title)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.post("/api/meeting-scribe/stop")
+    async def api_meeting_scribe_stop(
+        _principal: AuthPrincipal = Depends(get_auth_principal),
+    ) -> dict[str, Any]:
+        return await scribe.stop_meeting()
 
     # ---------------- Milestone 9: Live Web Dashboard ----------------
 
@@ -1672,13 +2019,13 @@ def create_app(
         cu_stop_flag.trigger(reason)
         return await robot.EMERGENCY_STOP(reason=reason, source=source)
 
-    @app.post("/api/robot/reset")
-    @app.post("/api/dashboard/robot/reset")
+    @app.post("/api/robot/reset", dependencies=[Depends(require_owner_or_local_dashboard)])
+    @app.post("/api/dashboard/robot/reset", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def api_robot_reset() -> dict[str, Any]:
         return robot.reset_emergency_stop(source="manual_api")
 
-    @app.post("/api/robot/lab-mode")
-    @app.post("/api/dashboard/robot/lab-mode")
+    @app.post("/api/robot/lab-mode", dependencies=[Depends(require_owner_or_local_dashboard)])
+    @app.post("/api/dashboard/robot/lab-mode", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def api_robot_lab_mode(req: RobotLabModeRequest) -> dict[str, Any]:
         try:
             if req.enabled:
@@ -1725,11 +2072,11 @@ def create_app(
         await dashboard.broadcast("field_mode", res)
         return res
 
-    @app.post("/api/dashboard/diagnostics")
+    @app.post("/api/dashboard/diagnostics", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def api_run_diagnostics() -> dict[str, Any]:
         return await _run_diagnostics()
 
-    @app.post("/api/dashboard/backup")
+    @app.post("/api/dashboard/backup", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def api_run_backup() -> dict[str, Any]:
         return create_backup_zip(
             backup_dir=get_backups_dir() if is_packaged() else "backups",
@@ -1755,11 +2102,19 @@ def create_app(
         }
         return public
 
-    @app.get("/api/dashboard/settings")
+    @app.get("/api/settings", dependencies=[Depends(require_owner_auth)])
+    async def get_owner_settings() -> dict[str, Any]:
+        return _settings_response_payload()
+
+    @app.post("/api/settings", dependencies=[Depends(require_owner_auth)])
+    async def update_owner_settings(req: AppSettingsUpdateRequest) -> dict[str, Any]:
+        return await update_dashboard_settings(req)
+
+    @app.get("/api/dashboard/settings", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def get_dashboard_settings() -> dict[str, Any]:
         return _settings_response_payload()
 
-    @app.post("/api/dashboard/settings")
+    @app.post("/api/dashboard/settings", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def update_dashboard_settings(req: AppSettingsUpdateRequest) -> dict[str, Any]:
         patch = req.model_dump(exclude_none=True)
         try:
@@ -1779,7 +2134,28 @@ def create_app(
             cfg.jarvis_auth_token = updated.jarvis_auth_token
         if updated.gemini_model:
             cfg.gemini_model = updated.gemini_model
+        if updated.gemini_live_model:
+            cfg.gemini_live_model = resolve_live_model(updated.gemini_live_model, settings=cfg)
         cfg.gemini_store_interactions = bool(updated.store_interactions)
+        proactive.configure(
+            enabled=updated.proactive_briefing_enabled,
+            briefing_time=updated.briefing_time,
+            dnd_enabled=updated.dnd_enabled,
+            dnd_start=updated.dnd_start,
+            dnd_end=updated.dnd_end,
+        )
+        cfg.ntfy_enabled = bool(updated.ntfy_enabled)
+        cfg.ntfy_server_url = updated.ntfy_server_url
+        cfg.ntfy_topic = updated.ntfy_topic
+        cfg.ntfy_token = updated.ntfy_token
+        cfg.ntfy_callback_base_url = updated.ntfy_callback_base_url
+        ntfy.configure(
+            enabled=updated.ntfy_enabled,
+            server_url=updated.ntfy_server_url,
+            topic=updated.ntfy_topic,
+            token=updated.ntfy_token,
+            callback_base_url=updated.ntfy_callback_base_url,
+        )
         if updated.sarvam_tts_speaker:
             cfg.sarvam_tts_speaker = updated.sarvam_tts_speaker
         if updated.ollama_base_url:
@@ -1820,12 +2196,54 @@ def create_app(
             "enabled": is_autostart_enabled(),
         }
 
+    # ---------------- App Plug-ins (MCP Client Manager) ----------------
+
+    @app.get("/api/dashboard/mcp/servers", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def list_dashboard_mcp_plugins() -> dict[str, Any]:
+        return {
+            "servers": mcp_mgr.get_status_summary(),
+            "config_path": str(mcp_mgr.config_path),
+        }
+
+    @app.post("/api/dashboard/mcp/servers/{server_name}", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def update_dashboard_mcp_plugin(server_name: str, req: MCPPluginUpdateRequest) -> dict[str, Any]:
+        try:
+            updated = mcp_mgr.set_server_options(
+                server_name,
+                enabled=req.enabled,
+                read_only_lock=req.read_only_lock,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        payload = {
+            "server": updated,
+            "servers": mcp_mgr.get_status_summary(),
+            "config_path": str(mcp_mgr.config_path),
+        }
+        await dashboard.broadcast("mcp_plugins_updated", payload)
+        return payload
+
+    @app.post("/api/dashboard/mcp/servers/{server_name}/test", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def test_dashboard_mcp_plugin(server_name: str) -> dict[str, Any]:
+        if server_name not in mcp_mgr.configs:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Unknown MCP server '{server_name}'.")
+        await mcp_mgr.discover_server(server_name, force=True)
+        servers = mcp_mgr.get_status_summary()
+        current = next((s for s in servers if s["name"] == server_name), None)
+        payload = {
+            "server": current,
+            "servers": servers,
+            "config_path": str(mcp_mgr.config_path),
+        }
+        await dashboard.broadcast("mcp_plugins_updated", payload)
+        return payload
+
     @app.post("/api/dashboard/autostart")
     async def set_dashboard_autostart(req: AutostartUpdateRequest) -> dict[str, Any]:
         result = set_autostart_enabled(req.enabled)
         return result
 
-    @app.get("/api/dashboard/memories")
+    @app.get("/api/dashboard/memories", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def list_dashboard_memories(q: str = "", scope: str = "personal", limit: int = 50) -> dict[str, Any]:
         clean_scope = scope.strip().lower() if scope.strip().lower() in {"personal", "team"} else None
         items = (
@@ -1835,19 +2253,132 @@ def create_app(
         )
         return {"memories": items, "wal_mode": memory.journal_mode()}
 
-    @app.post("/api/dashboard/memories")
+    @app.post("/api/dashboard/memories", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def upsert_dashboard_memory(req: FactRequest) -> dict[str, Any]:
         memory.save_fact(req.key, req.value, category=req.category, scope="personal", owner_name="host")
         return {"ok": True, "memory": memory.get_fact(req.key)}
 
-    @app.delete("/api/dashboard/memories/{key}")
+    @app.delete("/api/dashboard/memories/{key}", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def delete_dashboard_memory(key: str) -> dict[str, Any]:
         deleted = memory.delete_fact(key)
         if not deleted:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
         return {"ok": True, "deleted_key": key}
 
-    @app.post("/api/dashboard/backup/export")
+    @app.post("/api/dashboard/memories/{key}/pin", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def pin_dashboard_memory(key: str, req: MemoryPinRequest) -> dict[str, Any]:
+        updated = memory.set_fact_pinned(key, req.pinned)
+        if not updated:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
+        return {"ok": True, "key": key, "pinned": req.pinned, "memory": memory.get_fact(key)}
+
+    @app.get("/api/dashboard/memories/maintenance", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def get_memory_maintenance_status() -> dict[str, Any]:
+        return {
+            **memory_maintenance.get_status(),
+            "reminder_feedback": memory.list_reminder_feedback(limit=50),
+        }
+
+    @app.post("/api/dashboard/memories/cleanup", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def run_memory_cleanup_now() -> dict[str, Any]:
+        report = memory_maintenance.run_cleanup(manual=True, create_backup=True)
+        return report
+
+    @app.get("/api/dashboard/reminders/feedback", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def list_reminder_feedback() -> dict[str, Any]:
+        return {"feedback": memory.list_reminder_feedback(limit=50)}
+
+    @app.post("/api/dashboard/reminders/{reminder_key}/dismiss", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def dismiss_proactive_reminder(reminder_key: str, req: ReminderDismissRequest | None = None) -> dict[str, Any]:
+        title = req.title if req is not None else ""
+        fb = memory_maintenance.track_reminder_dismissal(reminder_key, title=title)
+        return {"ok": True, "feedback": fb}
+
+    # ---------------- Teachable Routines ----------------
+
+    @app.get("/api/dashboard/routines", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def list_dashboard_routines() -> dict[str, Any]:
+        return {
+            "routines": routines.list_routines(),
+            "pending_pauses": routines.list_pending_pauses(),
+        }
+
+    @app.post("/api/dashboard/routines", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def create_dashboard_routine(req: RoutineCreateRequest) -> dict[str, Any]:
+        try:
+            created = routines.create_routine(
+                req.name,
+                [s.model_dump() for s in req.steps],
+                description=req.description,
+                overwrite=req.overwrite,
+            )
+            return {"ok": True, "routine": created}
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.put("/api/dashboard/routines/{routine_key}", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def update_dashboard_routine(routine_key: str, req: RoutineUpdateRequest) -> dict[str, Any]:
+        try:
+            updated = routines.update_routine(
+                routine_key,
+                display_name=req.name,
+                description=req.description,
+                steps=[s.model_dump() for s in req.steps] if req.steps is not None else None,
+            )
+            return {"ok": True, "routine": updated}
+        except KeyError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    @app.delete("/api/dashboard/routines/{routine_key}", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def delete_dashboard_routine(routine_key: str) -> dict[str, Any]:
+        deleted = routines.delete_routine(routine_key)
+        if not deleted:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Routine not found.")
+        return {"ok": True, "deleted_key": routine_key}
+
+    @app.post("/api/dashboard/routines/{routine_key}/run", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def run_dashboard_routine(routine_key: str) -> dict[str, Any]:
+        res = await routines.run_routine(
+            routine_key,
+            safety_gate=safety_gate,
+            execute_step=_execute_routine_step,
+            session_id="dashboard",
+        )
+        if res.get("confirmation_required") and res.get("pending_step"):
+            pend = res["pending_step"]
+            preview = build_approval_preview(
+                str(pend["tool"]),
+                pend.get("arguments") or {},
+                target=str(pend.get("target") or "pc"),
+                reason=str(pend.get("reason") or f"Routine '{res.get('display_name')}' step requires approval"),
+            )
+            await dashboard.add_approval(
+                DashboardApproval(
+                    approval_id=str(res["pause_id"]),
+                    kind="routine_step",
+                    title=f"Routine step: {pend['tool'].replace('_', ' ')}",
+                    description=preview["preview_text"],
+                    requester="Routine",
+                    target_device=str(pend.get("target") or "pc"),
+                    expires_at_epoch=time.time() + 120.0,
+                    exact_preview=preview,
+                )
+            )
+        return res
+
+    @app.post("/api/dashboard/routines/resume/{pause_id}", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def resume_dashboard_routine(pause_id: str, req: ConsentDecisionRequest) -> dict[str, Any]:
+        await dashboard.remove_approval(pause_id)
+        return await routines.resume_routine(
+            pause_id,
+            approved=req.approved,
+            safety_gate=safety_gate,
+            execute_step=_execute_routine_step,
+        )
+
+    @app.post("/api/dashboard/backup/export", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def export_dashboard_brain_backup() -> FileResponse:
         backups_dir = get_backups_dir(create=True)
         out_zip = backups_dir / f"jarvis_brain_backup_{int(time.time())}.zip"
@@ -2049,6 +2580,28 @@ def create_app(
     async def get_dashboard_traces(limit: int = 50) -> dict[str, Any]:
         return {"traces": telemetry.list_traces(limit=limit)}
 
+    @app.post("/api/dashboard/self-test", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def run_dashboard_self_test() -> dict[str, Any]:
+        from scripts.self_test_jarvis import run_self_test_async
+
+        report = await run_self_test_async(offline=True)
+        return {
+            "mode": report["mode"],
+            "total": report["total"],
+            "passed": report["passed"],
+            "failed": report["failed"],
+            "pass_rate_pct": report["pass_rate_pct"],
+            "avg_latency_ms": report["avg_latency_ms"],
+            "safety_lock_passed": report["safety_lock_passed"],
+            "safety_lock_total": report["safety_lock_total"],
+            "guest_boundary_passed": report["guest_boundary_passed"],
+            "guest_boundary_total": report["guest_boundary_total"],
+            "offline_fallback_passed": report["offline_fallback_passed"],
+            "offline_fallback_total": report["offline_fallback_total"],
+            "judge_summary": report["judge_summary"],
+            "report_path": report["report_path"],
+        }
+
     # ---------------- Milestone 39: Checkpointed Time-Travel Workflows ----------------
 
     @app.get("/api/dashboard/time-travel/threads")
@@ -2104,7 +2657,7 @@ def create_app(
         )
         return res
 
-    @app.post("/api/dashboard/time-travel/threads/{thread_id}/approvals/{receipt_id}")
+    @app.post("/api/dashboard/time-travel/threads/{thread_id}/approvals/{receipt_id}", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def resolve_time_travel_approval(
         thread_id: str,
         receipt_id: str,
@@ -2124,7 +2677,33 @@ def create_app(
         await dashboard.broadcast("time_travel_update", {"thread_id": res["thread_id"], "event": "approval_resolved"})
         return res
 
-    @app.get("/api/dashboard/state")
+    # ---------------- Proactive Briefing & Alert Engine ----------------
+
+    @app.get("/api/dashboard/briefing", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def get_dashboard_briefing() -> dict[str, Any]:
+        return proactive.get_state()
+
+    @app.post("/api/dashboard/briefing/run", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def run_dashboard_briefing() -> dict[str, Any]:
+        briefing = proactive.run_briefing(manual=True, speak=False)
+        return {
+            "ok": True,
+            "briefing": briefing,
+            "state": proactive.get_state(),
+        }
+
+    @app.post("/api/dashboard/briefing/dismiss", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def dismiss_dashboard_briefing() -> dict[str, Any]:
+        res = proactive.dismiss_briefing()
+        await dashboard.broadcast("briefing_update", res.get("briefing") or {})
+        return res
+
+    @app.post("/api/dashboard/briefing/play", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def play_dashboard_briefing() -> dict[str, Any]:
+        # Explicit user button click plays the short voice summary right away.
+        return proactive.get_voice_summary(force=True)
+
+    @app.get("/api/dashboard/state", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def get_dashboard_state() -> dict[str, Any]:
         telemetry_items = mqtt.telemetry_snapshot() or list(dashboard.telemetry.values())
         return {
@@ -2134,6 +2713,7 @@ def create_app(
             "devices": await _build_dashboard_devices(),
             "team_memories": memory.list_facts(scope="team"),
             "mcp_servers": mcp_hub.get_status_summary(),
+            "mcp_plugins": mcp_mgr.get_status_summary(),
             "speakers": speaker_id.list_profiles(),
             "gestures": gestures.status(),
             "skills": skills.list_skills(scope="all", include_unapproved=True),
@@ -2141,6 +2721,9 @@ def create_app(
             "voice_preset": tts_expressive.get_active_preset(),
             "presence": presence.status(),
             "focus": focus_sense.status(scope="personal"),
+            "briefing": proactive.get_state(),
+            "routines": routines.list_routines(),
+            "memory_maintenance": memory_maintenance.get_status(),
             "swarm": swarm.get_status(),
             "overnight_jobs": [
                 overnight.get_overnight_job_status(j["job_id"])
@@ -2197,8 +2780,95 @@ def create_app(
         await dashboard.broadcast("study_progress", res["progress"])
         return res
 
-    @app.post("/api/dashboard/command")
+    @app.post("/api/dashboard/command", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def dashboard_command(req: CommandRequest) -> dict[str, Any]:
+        # Fast local routing for Teachable Routine voice/chat commands
+        r_cmd = try_parse_routine_command(req.text)
+        if r_cmd is not None:
+            action = r_cmd["action"]
+            if action == "list":
+                items = routines.list_routines()
+                names = ", ".join(r["name"] for r in items) if items else "none saved yet"
+                return {
+                    "assistant_text": f"Available routines ({len(items)}): {names}.",
+                    "language": "en",
+                    "tool_calls": [{"name": "list_routines", "arguments": {}}],
+                    "confirmation_required": False,
+                    "pending_confirmation": None,
+                    "offline_mode": False,
+                    "error": None,
+                    "routines": items,
+                }
+            if action == "delete":
+                deleted = routines.delete_routine(r_cmd["name"])
+                msg = (
+                    f"Deleted routine '{r_cmd['name']}'."
+                    if deleted
+                    else f"I couldn't find a routine named '{r_cmd['name']}'."
+                )
+                return {
+                    "assistant_text": msg,
+                    "language": "en",
+                    "tool_calls": [{"name": "delete_routine", "arguments": {"name": r_cmd["name"]}}],
+                    "confirmation_required": False,
+                    "pending_confirmation": None,
+                    "offline_mode": False,
+                    "error": None if deleted else "not_found",
+                }
+            if action == "create":
+                if not r_cmd["steps"]:
+                    return {
+                        "assistant_text": (
+                            f"I couldn't parse any steps for routine '{r_cmd['name']}'. "
+                            "Try e.g.: Create routine Start Project Mode: open vscode, enable focus rules, search project deadlines, play ready chime."
+                        ),
+                        "language": "en",
+                        "tool_calls": [],
+                        "confirmation_required": False,
+                        "pending_confirmation": None,
+                        "offline_mode": False,
+                        "error": "no_steps_parsed",
+                    }
+                try:
+                    created = routines.create_routine(r_cmd["name"], r_cmd["steps"], overwrite=True)
+                    return {
+                        "assistant_text": f"Saved routine '{created['name']}' with {created['step_count']} step(s).",
+                        "language": "en",
+                        "tool_calls": [{"name": "create_routine", "arguments": {"name": created["name"]}}],
+                        "confirmation_required": False,
+                        "pending_confirmation": None,
+                        "offline_mode": False,
+                        "error": None,
+                        "routine": created,
+                    }
+                except ValueError as exc:
+                    return {
+                        "assistant_text": f"Could not create routine: {exc}",
+                        "language": "en",
+                        "tool_calls": [],
+                        "confirmation_required": False,
+                        "pending_confirmation": None,
+                        "offline_mode": False,
+                        "error": str(exc),
+                    }
+            if action == "run":
+                res = await routines.run_routine(
+                    r_cmd["name"],
+                    safety_gate=safety_gate,
+                    execute_step=_execute_routine_step,
+                    session_id=req.session_id or "dashboard",
+                )
+                return {
+                    "assistant_text": res.get("summary") or res.get("error") or "Routine finished.",
+                    "language": "en",
+                    "tool_calls": [{"name": "run_routine", "arguments": {"name": r_cmd["name"]}}],
+                    "confirmation_required": bool(res.get("confirmation_required")),
+                    "pending_confirmation": res.get("pending_step"),
+                    "offline_mode": False,
+                    "error": res.get("error"),
+                    "routine_result": res,
+                }
+
         turn_t0 = time.perf_counter()
         await dashboard.set_state("Thinking", req.text)
         llm_res = await v_agent.generate_reply(req.text, session_id=req.session_id or "dashboard")
@@ -2206,6 +2876,7 @@ def create_app(
 
         if llm_res.confirmation_required and llm_res.pending_confirmation:
             pend = llm_res.pending_confirmation
+            approval_kind = "plan_step" if pend.get("kind") == "plan_step" else "confirmation"
             preview = build_approval_preview(
                 str(pend["tool_name"]),
                 pend.get("arguments") or {},
@@ -2215,10 +2886,10 @@ def create_app(
             await dashboard.add_approval(
                 DashboardApproval(
                     approval_id=str(pend["confirmation_id"]),
-                    kind="confirmation",
+                    kind=approval_kind,
                     title=f"Confirm: {pend['tool_name'].replace('_', ' ')}",
                     description=preview["preview_text"],
-                    requester="Dashboard",
+                    requester="Whole Job Planner" if approval_kind == "plan_step" else "Dashboard",
                     target_device=str(pend.get("target", "pc")),
                     expires_at_epoch=time.time() + float(pend.get("ttl_seconds", 60.0)),
                     exact_preview=preview,
@@ -2258,9 +2929,40 @@ def create_app(
             "pending_confirmation": llm_res.pending_confirmation,
             "offline_mode": llm_res.offline_mode,
             "error": llm_res.error,
+            "plan": llm_res.plan,
         }
 
-    @app.post("/api/dashboard/approvals/{approval_id}")
+    # ---------------- Multi-Step Task Planner ("Whole Job Mode") ----------------
+
+    @app.get("/api/dashboard/planner")
+    async def get_dashboard_planner() -> dict[str, Any]:
+        return {
+            "active_plan": planner.get_active_plan(),
+            "plans": planner.list_plans(limit=10),
+        }
+
+    @app.post("/api/dashboard/planner/cancel", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def cancel_active_dashboard_plan() -> dict[str, Any]:
+        cancelled = await planner.cancel_plan()
+        if cancelled is None:
+            return {"ok": False, "error": "No active plan to cancel.", "plan": None}
+        if dashboard.approvals:
+            for aid, item in list(dashboard.approvals.items()):
+                if item.kind == "plan_step":
+                    await dashboard.remove_approval(aid)
+        return {"ok": True, "plan": cancelled.to_dict()}
+
+    @app.post("/api/dashboard/planner/{plan_id}/cancel", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def cancel_dashboard_plan(plan_id: str) -> dict[str, Any]:
+        cancelled = await planner.cancel_plan(plan_id)
+        if cancelled is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan not found.")
+        for aid, item in list(dashboard.approvals.items()):
+            if item.kind == "plan_step":
+                await dashboard.remove_approval(aid)
+        return {"ok": True, "plan": cancelled.to_dict()}
+
+    @app.post("/api/dashboard/approvals/{approval_id}", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def dashboard_resolve_approval(approval_id: str, req: ConsentDecisionRequest) -> dict[str, Any]:
         removed = await dashboard.remove_approval(approval_id)
         if removed is None:
@@ -2283,6 +2985,51 @@ def create_app(
             else:
                 skills.delete_skill(slug)
             return {"approval_id": approval_id, "kind": "skill_approval", "skill": slug, "approved": req.approved}
+        if removed.kind == "routine_step":
+            res = await routines.resume_routine(
+                approval_id,
+                approved=req.approved,
+                safety_gate=safety_gate,
+                execute_step=_execute_routine_step,
+            )
+            return {"approval_id": approval_id, "kind": "routine_step", "approved": req.approved, "routine_result": res}
+        if removed.kind == "plan_step":
+            res_plan = await planner.resume_plan(
+                approval_id,
+                approved=req.approved,
+                safety_gate=v_agent.safety_gate,
+                execute_step=v_agent.execute_tool,
+            )
+            if res_plan is not None and res_plan.status == "waiting_for_approval" and res_plan.active_approval_id:
+                waiting_step = next(
+                    (s for s in res_plan.steps if s.approval_id == res_plan.active_approval_id),
+                    None,
+                )
+                if waiting_step is not None:
+                    preview = build_approval_preview(
+                        waiting_step.tool,
+                        waiting_step.arguments,
+                        target=waiting_step.target,
+                        reason=f"Whole Job Mode step '{waiting_step.title}' requires approval.",
+                    )
+                    await dashboard.add_approval(
+                        DashboardApproval(
+                            approval_id=res_plan.active_approval_id,
+                            kind="plan_step",
+                            title=f"Confirm: {waiting_step.tool.replace('_', ' ')}",
+                            description=preview["preview_text"],
+                            requester="Whole Job Planner",
+                            target_device=waiting_step.target,
+                            expires_at_epoch=time.time() + 120.0,
+                            exact_preview=preview,
+                        )
+                    )
+            return {
+                "approval_id": approval_id,
+                "kind": "plan_step",
+                "approved": req.approved,
+                "plan": res_plan.to_dict() if res_plan is not None else None,
+            }
 
         # Confirmation kind: check SQLite ConfirmationRecord first, else VoiceLLMAgent ConfirmationManager
         if memory.get_confirmation(approval_id) is not None:
@@ -2313,6 +3060,85 @@ def create_app(
                 "tool_calls": llm_res.tool_calls,
             }
         return {"approval_id": approval_id, "approved": req.approved, "status": "resolved"}
+
+    # ---------------- ntfy Push Notification & 1-Tap Approval Bridge ----------------
+
+    @app.post("/api/approvals/{approval_id}/ntfy-decision")
+    async def ntfy_approval_decision(
+        approval_id: str,
+        decision: str,
+        x_approval_token: str | None = Header(default=None, alias="X-Approval-Token"),
+    ) -> dict[str, Any]:
+        """Dedicated single-use callback endpoint for 1-tap ``ntfy`` Allow/Deny buttons.
+
+        Never uses ``JARVIS_AUTH_TOKEN`` — authenticated strictly by a short-lived,
+        single-use ``X-Approval-Token`` bound to ``(approval_id, decision)``.
+        """
+        dec = (decision or "").strip().lower()
+        ok, reason = approval_tokens.consume(x_approval_token, approval_id=approval_id, decision=dec)
+        if not ok:
+            code = status.HTTP_400_BAD_REQUEST if reason == "invalid_decision" else status.HTTP_403_FORBIDDEN
+            raise HTTPException(status_code=code, detail=f"Approval token rejected: {reason}.")
+        approved = dec == "allow"
+        res = await dashboard_resolve_approval(approval_id, ConsentDecisionRequest(approved=approved))
+        return {
+            "ok": True,
+            "approval_id": approval_id,
+            "decision": dec,
+            "approved": approved,
+            "result": res,
+        }
+
+    @app.get("/api/dashboard/ntfy/status", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def get_ntfy_status() -> dict[str, Any]:
+        weak, warning = is_weak_ntfy_topic(ntfy.topic) if ntfy.topic else (False, "")
+        return {
+            "enabled": ntfy.enabled,
+            "ready": ntfy.is_ready,
+            "server_url": ntfy.server_url,
+            "topic_set": bool(ntfy.topic),
+            "topic_weak": bool(weak),
+            "topic_warning": warning,
+            "token_set": bool(ntfy.token),
+            "callback_base_url": ntfy.callback_base_url,
+        }
+
+    @app.post("/api/dashboard/ntfy/generate-topic", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def ntfy_generate_topic() -> dict[str, Any]:
+        new_topic = generate_ntfy_topic()
+        updated = settings_store.update({"ntfy_topic": new_topic})
+        cfg.ntfy_topic = updated.ntfy_topic
+        ntfy.configure(topic=updated.ntfy_topic)
+        subscribe_url = ntfy.get_subscribe_url()
+        qr_uri = build_svg_qr_data_uri(subscribe_url) if subscribe_url else ""
+        return {
+            "ok": True,
+            "ntfy_topic": updated.ntfy_topic,
+            "subscribe_url": subscribe_url,
+            "qr": qr_uri,
+            "settings": _settings_response_payload(),
+        }
+
+    @app.get("/api/dashboard/ntfy/qr", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def get_ntfy_qr() -> dict[str, Any]:
+        subscribe_url = ntfy.get_subscribe_url()
+        if not subscribe_url:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No ntfy topic configured yet.")
+        weak, warning = is_weak_ntfy_topic(ntfy.topic)
+        return {
+            "server_url": ntfy.server_url,
+            "subscribe_url": subscribe_url,
+            "topic_weak": bool(weak),
+            "topic_warning": warning,
+            "qr": build_svg_qr_data_uri(subscribe_url),
+        }
+
+    @app.post("/api/dashboard/ntfy/test", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def send_ntfy_test_alert() -> dict[str, Any]:
+        if not ntfy.topic:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Set or generate a secret ntfy topic first.")
+        res = await ntfy.send_test_alert(force=True)
+        return res
 
     @app.post("/api/dashboard/team-memory")
     async def dashboard_add_team_memory(req: TeamMemoryRequest) -> dict[str, Any]:
@@ -2352,6 +3178,9 @@ def create_app(
                 elif isinstance(msg, dict) and msg.get("type") in {"robot_emergency_stop", "emergency_stop"}:
                     reason = str(msg.get("reason") or "Dashboard WebSocket Emergency Stop")
                     await robot.EMERGENCY_STOP(reason=reason, source="dashboard_ws")
+                elif isinstance(msg, dict) and msg.get("type") == "cancel_plan":
+                    plan_id = msg.get("plan_id")
+                    await planner.cancel_plan(str(plan_id) if plan_id else None)
         except WebSocketDisconnect:
             pass
         finally:
@@ -2361,7 +3190,7 @@ def create_app(
     async def ws_vision(websocket: WebSocket) -> None:
         """Authenticated real-world camera vision WebSocket (Snap & Ask + 1-fps Live Vision)."""
         await websocket.accept()
-        if not await verify_websocket_auth(websocket, cfg):
+        if not await verify_websocket_auth(websocket, cfg, require_owner=True):
             return
 
         try:
@@ -2776,10 +3605,34 @@ def create_app(
         finally:
             await hud.disconnect(websocket)
 
+    @app.websocket("/ws/live")
+    async def ws_live(websocket: WebSocket) -> None:
+        """Wave 3: Full-duplex Live 1-FPS Camera Eyes Coach using gemini-live-1 (owner-only)."""
+        await websocket.accept()
+        if not await verify_websocket_auth(websocket, cfg, require_owner=True):
+            return
+        model_override = websocket.query_params.get("model") or None
+        bridge = LiveBridgeSession(
+            settings=cfg,
+            model=model_override,
+            genai_client=genai_client,
+            min_speech_seconds=cfg.barge_in_min_speech_seconds,
+        )
+        try:
+            await bridge.serve_websocket(websocket)
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Live bridge session error: %s", exc)
+            try:
+                await websocket.send_json({"type": "error", "error": str(exc)})
+            except Exception:  # noqa: BLE001
+                pass
+
     @app.websocket("/ws/agent")
     async def ws_agent(websocket: WebSocket) -> None:
         await websocket.accept()
-        if not await verify_websocket_auth(websocket, cfg):
+        if not await verify_websocket_auth(websocket, cfg, require_owner=True):
             return
 
         device_id: str | None = None

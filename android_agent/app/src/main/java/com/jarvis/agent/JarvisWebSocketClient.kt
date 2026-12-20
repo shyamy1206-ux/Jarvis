@@ -13,29 +13,44 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Persistent OkHttp WebSocket client connecting Android Agent to JARVIS Brain over Tailscale.
+ * Persistent OkHttp WebSocket client connecting Android Agent to JARVIS Brain over Tailscale/LAN.
+ * Supports dynamic heartbeat ping interval adjustments for battery-friendly background operation.
  */
 class JarvisWebSocketClient(
     private val wsUrl: String,
     private val authToken: String,
     private val deviceId: String,
     private val executor: AndroidActionExecutor,
+    initialPingIntervalSeconds: Long = BatteryPolicy.PING_INTERVAL_SCREEN_ON_SEC,
     private val onStatusChange: (String) -> Unit
 ) {
-    private val client = OkHttpClient.Builder()
-        .pingInterval(25, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
-        .build()
+    @Volatile
+    private var pingIntervalSeconds: Long = initialPingIntervalSeconds.coerceAtLeast(10L)
+
+    @Volatile
+    private var client: OkHttpClient = buildHttpClient(pingIntervalSeconds)
 
     private val handler = Handler(Looper.getMainLooper())
     private var socket: WebSocket? = null
+
     @Volatile
     private var manuallyClosed = false
+
+    @Volatile
+    private var pollingPaused = false
+
+    private fun buildHttpClient(pingSec: Long): OkHttpClient = OkHttpClient.Builder()
+        .pingInterval(pingSec, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
+    fun currentPingIntervalSeconds(): Long = pingIntervalSeconds
 
     fun connect() {
         require(wsUrl.isNotBlank()) { "WebSocket URL must not be empty." }
         require(authToken.isNotBlank()) { "Bearer token must not be empty." }
         manuallyClosed = false
+        pollingPaused = false
         openSocket()
     }
 
@@ -45,6 +60,32 @@ class JarvisWebSocketClient(
         socket?.close(1000, "User disconnected")
         socket = null
         onStatusChange("Disconnected")
+    }
+
+    /**
+     * Adjust OkHttp WebSocket ping interval (e.g., 25s screen-on vs 120s screen-off).
+     */
+    fun updatePingIntervalSeconds(newIntervalSeconds: Long) {
+        val clamped = newIntervalSeconds.coerceAtLeast(10L)
+        if (clamped == pingIntervalSeconds) return
+        pingIntervalSeconds = clamped
+        client = buildHttpClient(clamped)
+        if (!manuallyClosed && !pollingPaused && socket != null) {
+            handler.removeCallbacksAndMessages(null)
+            socket?.close(1000, "Adjusting heartbeat interval")
+            socket = null
+            openSocket()
+        }
+    }
+
+    /**
+     * Pause reconnect polling cleanly (e.g., when Android Battery Saver is active).
+     */
+    fun pauseForBatterySaver() {
+        pollingPaused = true
+        handler.removeCallbacksAndMessages(null)
+        socket?.close(1000, "Battery Saver active")
+        socket = null
     }
 
     /**
@@ -67,6 +108,7 @@ class JarvisWebSocketClient(
     }
 
     private fun openSocket() {
+        if (manuallyClosed || pollingPaused) return
         onStatusChange("Connecting to $wsUrl...")
         val request = Request.Builder()
             .url(wsUrl)
@@ -119,15 +161,17 @@ class JarvisWebSocketClient(
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 onStatusChange("Disconnected: ${t.message}")
-                if (!manuallyClosed) {
-                    handler.postDelayed({ openSocket() }, 4000L)
+                if (!manuallyClosed && !pollingPaused) {
+                    val retryDelayMs = (pingIntervalSeconds * 1000L).coerceIn(4000L, 120_000L)
+                    handler.postDelayed({ openSocket() }, retryDelayMs)
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 onStatusChange("Closed ($code): $reason")
-                if (!manuallyClosed) {
-                    handler.postDelayed({ openSocket() }, 4000L)
+                if (!manuallyClosed && !pollingPaused && reason != "Adjusting heartbeat interval") {
+                    val retryDelayMs = (pingIntervalSeconds * 1000L).coerceIn(4000L, 120_000L)
+                    handler.postDelayed({ openSocket() }, retryDelayMs)
                 }
             }
         })

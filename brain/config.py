@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     sarvam_api_key: str = Field(default="", alias="SARVAM_API_KEY")
     jarvis_auth_token: str = Field(default="", alias="JARVIS_AUTH_TOKEN")
+    jarvis_guest_token: str = Field(default="", alias="JARVIS_GUEST_TOKEN")
 
     # Server
     server_host: str = Field(default="0.0.0.0", alias="SERVER_HOST")
@@ -44,10 +45,17 @@ class Settings(BaseSettings):
     jarvis_log_level: str = Field(default="INFO", alias="JARVIS_LOG_LEVEL")
     jarvis_confirm_ttl_seconds: int = Field(default=60, alias="JARVIS_CONFIRM_TTL_SECONDS", ge=10, le=3600)
 
-    # Gemini (fast default + deep reasoning model + privacy toggle for server-side history)
+    # Gemini (fast default + deep reasoning model + live model + privacy toggle for server-side history)
     gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
     gemini_deep_model: str = Field(default="gemini-3.6-flash", alias="GEMINI_DEEP_MODEL")
+    gemini_live_model: str = Field(default="gemini-live-1", alias="GEMINI_LIVE_MODEL")
     gemini_store_interactions: bool = Field(default=True, alias="GEMINI_STORE_INTERACTIONS")
+
+    # Read-Only Screen Eyes & Optional Sandboxed Browser Computer Use
+    vision_model: str = Field(default="gemini-3.5-flash-lite", alias="VISION_MODEL")
+    experimental_browser_control: bool = Field(default=False, alias="EXPERIMENTAL_BROWSER_CONTROL")
+    browser_computer_use_model: str = Field(default="gemini-3.8-flash", alias="BROWSER_COMPUTER_USE_MODEL")
+    browser_computer_use_max_steps: int = Field(default=10, alias="BROWSER_COMPUTER_USE_MAX_STEPS", ge=1, le=10)
 
     # Offline Fallback / Zero-Key Local Brain (Ollama)
     ollama_base_url: str = Field(default="http://localhost:11434", alias="OLLAMA_BASE_URL")
@@ -200,6 +208,13 @@ class Settings(BaseSettings):
     sarvam_tts_speaker: str = Field(default="shubh_enhi_ads", alias="SARVAM_TTS_SPEAKER")
     sarvam_tts_sample_rate: int = Field(default=22050, alias="SARVAM_TTS_SAMPLE_RATE")
     sarvam_tts_codec: str = Field(default="wav", alias="SARVAM_TTS_CODEC")
+
+    # Private ntfy Push Notification & 1-Tap Approval Bridge (OFF by default)
+    ntfy_enabled: bool = Field(default=False, alias="NTFY_ENABLED")
+    ntfy_server_url: str = Field(default="https://ntfy.sh", alias="NTFY_SERVER_URL")
+    ntfy_topic: str = Field(default="", alias="NTFY_TOPIC")
+    ntfy_token: str = Field(default="", alias="NTFY_TOKEN")
+    ntfy_callback_base_url: str = Field(default="", alias="NTFY_CALLBACK_BASE_URL")
 
     def ensure_db_parent(self) -> Path:
         """Create parent directory for SQLite database if needed."""

@@ -2,11 +2,51 @@
   "servers": {
     "demo_project": {
       "enabled": true,
+      "read_only_lock": true,
       "transport": "stdio",
       "command": "python",
       "args": ["-m", "brain.demo_mcp_server"],
       "scope": "team",
+      "description": "Built-in local demo server exposing project milestones",
       "safe_tools": ["get_project_milestones"]
+    },
+    "github": {
+      "enabled": false,
+      "read_only_lock": true,
+      "transport": "streamable_http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer ${GITHUB_MCP_TOKEN}"
+      },
+      "token_secret": "GITHUB_MCP_TOKEN",
+      "scope": "personal",
+      "description": "GitHub repos, issues, pull requests, and code search (set GITHUB_MCP_TOKEN in keyring or .env)"
+    },
+    "google_workspace": {
+      "enabled": false,
+      "read_only_lock": true,
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-google-workspace"],
+      "env": {
+        "GOOGLE_OAUTH_TOKEN": "${GOOGLE_WORKSPACE_TOKEN}"
+      },
+      "token_secret": "GOOGLE_WORKSPACE_TOKEN",
+      "scope": "personal",
+      "description": "Gmail & Google Calendar (set GOOGLE_WORKSPACE_TOKEN in keyring or .env)"
+    },
+    "google_calendar": {
+      "enabled": false,
+      "read_only_lock": true,
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@cocal/google-calendar-mcp"],
+      "env": {
+        "GOOGLE_OAUTH_CREDENTIALS": "${GOOGLE_CALENDAR_CREDENTIALS}"
+      },
+      "token_secret": "GOOGLE_CALENDAR_CREDENTIALS",
+      "scope": "personal",
+      "description": "Google Calendar events and free/busy lookup (set GOOGLE_CALENDAR_CREDENTIALS in keyring or .env)"
     }
   }
 }

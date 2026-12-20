@@ -63,6 +63,44 @@
   const focusToggleBtn = document.getElementById("focusToggleBtn");
   const focusNudgeBanner = document.getElementById("focusNudgeBanner");
   const focusRulesList = document.getElementById("focusRulesList");
+  const briefingCard = document.getElementById("briefingCard");
+  const briefingTitle = document.getElementById("briefingTitle");
+  const briefingMeta = document.getElementById("briefingMeta");
+  const briefingQuietBadge = document.getElementById("briefingQuietBadge");
+  const briefingPlayBtn = document.getElementById("briefingPlayBtn");
+  const briefingRunBtn = document.getElementById("briefingRunBtn");
+  const briefingDismissBtn = document.getElementById("briefingDismissBtn");
+  const briefingChips = document.getElementById("briefingChips");
+  const briefingUrgentChip = document.getElementById("briefingUrgentChip");
+  const briefingDigestChip = document.getElementById("briefingDigestChip");
+  const briefingDraftChip = document.getElementById("briefingDraftChip");
+  const briefingSilentChip = document.getElementById("briefingSilentChip");
+  const briefingBullets = document.getElementById("briefingBullets");
+  const briefingDrafts = document.getElementById("briefingDrafts");
+  const briefingDraftsList = document.getElementById("briefingDraftsList");
+  const proactiveBriefingToggle = document.getElementById("proactiveBriefingToggle");
+  const briefingTimeInput = document.getElementById("briefingTimeInput");
+  const dndEnabledToggle = document.getElementById("dndEnabledToggle");
+  const dndStartInput = document.getElementById("dndStartInput");
+  const dndEndInput = document.getElementById("dndEndInput");
+  const ntfyEnabledToggle = document.getElementById("ntfyEnabledToggle");
+  const ntfyStatusBadge = document.getElementById("ntfyStatusBadge");
+  const ntfyServerUrlInput = document.getElementById("ntfyServerUrlInput");
+  const ntfyTopicInput = document.getElementById("ntfyTopicInput");
+  const ntfyTopicMaskedHint = document.getElementById("ntfyTopicMaskedHint");
+  const ntfyTopicWarning = document.getElementById("ntfyTopicWarning");
+  const ntfyTokenInput = document.getElementById("ntfyTokenInput");
+  const ntfyTokenMaskedHint = document.getElementById("ntfyTokenMaskedHint");
+  const ntfyCallbackUrlInput = document.getElementById("ntfyCallbackUrlInput");
+  const ntfyGenerateTopicBtn = document.getElementById("ntfyGenerateTopicBtn");
+  const ntfyCopyTopicBtn = document.getElementById("ntfyCopyTopicBtn");
+  const ntfyShowQrBtn = document.getElementById("ntfyShowQrBtn");
+  const ntfyQrBox = document.getElementById("ntfyQrBox");
+  const ntfyQrImg = document.getElementById("ntfyQrImg");
+  const ntfySubscribeUrlText = document.getElementById("ntfySubscribeUrlText");
+  const ntfyTestAlertBtn = document.getElementById("ntfyTestAlertBtn");
+  const ntfyFeedbackText = document.getElementById("ntfyFeedbackText");
+  let lastNtfySubscribeUrl = "";
   const swarmPoolSummary = document.getElementById("swarmPoolSummary");
   const swarmActiveModelBadge = document.getElementById("swarmActiveModelBadge");
   const swarmReleaseTag = document.getElementById("swarmReleaseTag");
@@ -97,12 +135,16 @@
   const clearSarvamKeyBtn = document.getElementById("clearSarvamKeyBtn");
   const ollamaModelInput = document.getElementById("ollamaModelInput");
   const ollamaUrlInput = document.getElementById("ollamaUrlInput");
+  const geminiLiveModelInput = document.getElementById("geminiLiveModelInput");
   const langEnCheck = document.getElementById("langEnCheck");
   const langMrCheck = document.getElementById("langMrCheck");
   const langHiCheck = document.getElementById("langHiCheck");
   const settingsPersonalitySelect = document.getElementById("settingsPersonalitySelect");
   const launchAtStartupToggle = document.getElementById("launchAtStartupToggle");
   const storeInteractionsToggle = document.getElementById("storeInteractionsToggle");
+  const experimentalBrowserControlToggle = document.getElementById("experimentalBrowserControlToggle");
+  const browserComputerUseModelInput = document.getElementById("browserComputerUseModelInput");
+  const stopBrowserAgentBtn = document.getElementById("stopBrowserAgentBtn");
   const checkUpdatesBtn = document.getElementById("checkUpdatesBtn");
   const updateStatusText = document.getElementById("updateStatusText");
   const exportBackupBtn = document.getElementById("exportBackupBtn");
@@ -114,11 +156,24 @@
   const memValInput = document.getElementById("memValInput");
   const memSaveBtn = document.getElementById("memSaveBtn");
   const memListContainer = document.getElementById("memListContainer");
+  const memCleanupBtn = document.getElementById("memCleanupBtn");
+  const memCleanupStatus = document.getElementById("memCleanupStatus");
+  const routinesCountBadge = document.getElementById("routinesCountBadge");
+  const routinesStatusBanner = document.getElementById("routinesStatusBanner");
+  const routineNameInput = document.getElementById("routineNameInput");
+  const routineDescInput = document.getElementById("routineDescInput");
+  const routineStepsInput = document.getElementById("routineStepsInput");
+  const routineSaveBtn = document.getElementById("routineSaveBtn");
+  const routineClearBtn = document.getElementById("routineClearBtn");
+  const routinesListContainer = document.getElementById("routinesListContainer");
+  const mcpPluginsSummary = document.getElementById("mcpPluginsSummary");
+  const mcpPluginsList = document.getElementById("mcpPluginsList");
   const brainNoticeBanner = document.getElementById("brainNoticeBanner");
   const brainNoticeText = document.getElementById("brainNoticeText");
   const settingsPathsSummary = document.getElementById("settingsPathsSummary");
   const saveSettingsBtn = document.getElementById("saveSettingsBtn");
   const openWizardBtn = document.getElementById("openWizardBtn");
+  const runSelfTestBtn = document.getElementById("runSelfTestBtn");
   const pairQrContainer = document.getElementById("pairQrContainer");
   const pairServerUrl = document.getElementById("pairServerUrl");
   const pairAuthToken = document.getElementById("pairAuthToken");
@@ -209,6 +264,90 @@
         </div>`
       )
       .join("");
+  }
+
+  const plannerCard = document.getElementById("plannerCard");
+  const plannerGoal = document.getElementById("plannerGoal");
+  const plannerProgress = document.getElementById("plannerProgress");
+  const plannerStatusBadge = document.getElementById("plannerStatusBadge");
+  const plannerStepsList = document.getElementById("plannerStepsList");
+  const plannerVerifyNote = document.getElementById("plannerVerifyNote");
+  const cancelPlanBtn = document.getElementById("cancelPlanBtn");
+  let activePlanId = null;
+
+  function _planStatusClass(statusText) {
+    const low = String(statusText || "").toLowerCase();
+    if (low === "running") return "running";
+    if (low.includes("waiting")) return "waiting";
+    if (low === "done") return "done";
+    if (low === "recovered") return "recovered";
+    if (low === "failed") return "failed";
+    if (low === "cancelled") return "cancelled";
+    return "pending";
+  }
+
+  function renderActivePlan(plan) {
+    if (!plannerCard || !plannerStepsList) return;
+    if (!plan || !Array.isArray(plan.steps) || plan.steps.length === 0) {
+      activePlanId = null;
+      plannerCard.hidden = true;
+      return;
+    }
+    activePlanId = plan.plan_id || null;
+    plannerCard.hidden = false;
+    if (plannerGoal) plannerGoal.textContent = plan.goal || "";
+    const completed = Number(plan.completed_steps || 0);
+    const total = Number(plan.total_steps || plan.steps.length);
+    if (plannerProgress) plannerProgress.textContent = `${completed} / ${total}`;
+    const st = String(plan.status || "running");
+    if (plannerStatusBadge) {
+      plannerStatusBadge.textContent = st.replace(/_/g, " ");
+      plannerStatusBadge.className = `planner-status-badge ${st}`;
+    }
+    if (cancelPlanBtn) {
+      const canCancel = st === "planning" || st === "running" || st === "waiting_for_approval";
+      cancelPlanBtn.hidden = !canCancel;
+      cancelPlanBtn.disabled = !canCancel;
+    }
+    plannerStepsList.innerHTML = plan.steps
+      .map((s) => {
+        const pillCls = _planStatusClass(s.status);
+        const detail = s.error || s.fallback_note || s.output_summary || s.tool || "";
+        return `
+          <li class="planner-step-row">
+            <div class="planner-step-main">
+              <span class="planner-step-title">${escapeHtml(String(s.index || "") + ". " + (s.title || s.tool || "Step"))}</span>
+              ${detail ? `<span class="planner-step-detail">${escapeHtml(detail)}</span>` : ""}
+            </div>
+            <span class="planner-step-pill ${pillCls}">${escapeHtml(s.status || "Pending")}</span>
+          </li>`;
+      })
+      .join("");
+    if (plannerVerifyNote) {
+      const note = plan.summary || plan.verification_note || "";
+      if (note && (st === "completed" || st === "failed" || st === "cancelled")) {
+        plannerVerifyNote.textContent = note;
+        plannerVerifyNote.hidden = false;
+      } else {
+        plannerVerifyNote.hidden = true;
+      }
+    }
+  }
+
+  if (cancelPlanBtn) {
+    cancelPlanBtn.addEventListener("click", async () => {
+      cancelPlanBtn.disabled = true;
+      const url = activePlanId
+        ? `/api/dashboard/planner/${encodeURIComponent(activePlanId)}/cancel`
+        : "/api/dashboard/planner/cancel";
+      try {
+        const resp = await fetch(url, { method: "POST" });
+        const data = await resp.json();
+        if (data && data.plan) renderActivePlan(data.plan);
+      } catch (err) {
+        console.error("Cancel plan failed:", err);
+      }
+    });
   }
 
   function renderApprovals() {
@@ -871,6 +1010,7 @@
       renderActivity(data.activity);
       renderTeamMemories(data.team_memories);
       renderMcpServers(data.mcp_servers);
+      if (data.mcp_plugins) renderMcpPlugins(data.mcp_plugins);
       renderSpeakers(data.speakers);
       if (data.gestures) renderGestures(data.gestures);
       else renderGestures({ camera_active: Boolean(data.gesture_mode_active) });
@@ -886,6 +1026,8 @@
       if (data.flight_recorder) renderFlightRecorder(data.flight_recorder);
       if (data.robot) renderRobot(data.robot);
       if (data.app_settings) renderAppSettings(data.app_settings);
+      if (data.briefing) renderBriefingState(data.briefing);
+      if ("active_plan" in data) renderActivePlan(data.active_plan);
       if ("brain_status_notice" in data) renderBrainNotice(data.brain_status_notice);
       if (personaSelect && data.persona) personaSelect.value = data.persona;
       if (voicePresetSelect && data.voice_preset) voicePresetSelect.value = data.voice_preset;
@@ -909,6 +1051,9 @@
           renderApprovals();
           renderActivity(msg.payload.activity);
           renderUrgentAlerts(msg.payload.urgent_notifications || []);
+          if ("active_plan" in msg.payload) renderActivePlan(msg.payload.active_plan);
+        } else if (msg.type === "plan_update") {
+          renderActivePlan(msg.payload ? msg.payload.plan : null);
         } else if (msg.type === "status") {
           renderState(msg.payload.state);
         } else if (msg.type === "activity") {
@@ -939,6 +1084,8 @@
           loadSnapshot();
         } else if (msg.type === "settings_updated" && msg.payload) {
           renderAppSettings(msg.payload);
+        } else if (msg.type === "mcp_plugins_updated" && msg.payload && msg.payload.servers) {
+          renderMcpPlugins(msg.payload.servers);
         } else if (msg.type === "study_progress" && msg.payload) {
           renderStudyProgress(msg.payload);
         } else if (msg.type === "presence_update" && msg.payload) {
@@ -949,6 +1096,8 @@
           showSilentNotification({ title: "Desk Arrival", message: msg.payload.greeting_text || "Welcome back." });
         } else if (msg.type === "focus_update" && msg.payload) {
           renderFocus(msg.payload);
+        } else if (msg.type === "briefing_update" && msg.payload) {
+          renderBriefingLatest(msg.payload);
         } else if (msg.type === "focus_fatigue_nudge" && msg.payload) {
           showFocusNudge(msg.payload);
         } else if (msg.type === "flight_recorder" && msg.payload) {
@@ -1338,6 +1487,19 @@
   if (emergencyStopBtn) {
     emergencyStopBtn.addEventListener("click", () => triggerGlobalEmergencyStop("dashboard_topbar"));
   }
+  if (stopBrowserAgentBtn) {
+    stopBrowserAgentBtn.addEventListener("click", async () => {
+      try {
+        await fetch("/api/dashboard/computer-use/stop", { method: "POST" });
+        stopBrowserAgentBtn.textContent = "Browser Agent Stopped";
+        setTimeout(() => {
+          stopBrowserAgentBtn.textContent = "Stop Browser Agent";
+        }, 2500);
+      } catch (err) {
+        console.error("Failed to stop browser agent:", err);
+      }
+    });
+  }
   if (robotEstopBtn) {
     robotEstopBtn.addEventListener("click", () => triggerGlobalEmergencyStop("dashboard_robot_btn"));
   }
@@ -1619,6 +1781,7 @@
 
     if (ollamaModelInput && s.ollama_model) ollamaModelInput.value = s.ollama_model;
     if (ollamaUrlInput && s.ollama_base_url) ollamaUrlInput.value = s.ollama_base_url;
+    if (geminiLiveModelInput) geminiLiveModelInput.value = s.gemini_live_model || "gemini-live-1";
 
     const langs = new Set(s.preferred_languages || ["en", "mr", "hi"]);
     if (langEnCheck) langEnCheck.checked = langs.has("en");
@@ -1651,8 +1814,58 @@
         launchAtStartupToggle.title = "";
       }
     }
+    if (proactiveBriefingToggle) {
+      proactiveBriefingToggle.checked = s.proactive_briefing_enabled !== false;
+    }
+    if (briefingTimeInput && s.briefing_time) {
+      briefingTimeInput.value = s.briefing_time;
+    }
+    if (dndEnabledToggle) {
+      dndEnabledToggle.checked = s.dnd_enabled !== false;
+    }
+    if (dndStartInput && s.dnd_start) {
+      dndStartInput.value = s.dnd_start;
+    }
+    if (dndEndInput && s.dnd_end) {
+      dndEndInput.value = s.dnd_end;
+    }
+    if (ntfyEnabledToggle) {
+      ntfyEnabledToggle.checked = s.ntfy_enabled === true;
+    }
+    if (ntfyStatusBadge) {
+      const enabled = s.ntfy_enabled === true;
+      const ready = enabled && s.ntfy_topic_set;
+      ntfyStatusBadge.textContent = ready ? "Active" : (enabled ? "Needs Topic" : "Off");
+    }
+    if (ntfyServerUrlInput && s.ntfy_server_url) {
+      ntfyServerUrlInput.value = s.ntfy_server_url;
+    }
+    if (ntfyTopicMaskedHint) {
+      ntfyTopicMaskedHint.textContent = s.ntfy_topic_set ? `(${s.ntfy_topic_masked || "saved"})` : "(not set)";
+    }
+    if (ntfyTopicWarning) {
+      if (s.ntfy_topic_weak && s.ntfy_topic_warning) {
+        ntfyTopicWarning.textContent = s.ntfy_topic_warning;
+        ntfyTopicWarning.hidden = false;
+      } else {
+        ntfyTopicWarning.textContent = "";
+        ntfyTopicWarning.hidden = true;
+      }
+    }
+    if (ntfyTokenMaskedHint) {
+      ntfyTokenMaskedHint.textContent = s.ntfy_token_set ? `(${s.ntfy_token_masked || "saved"})` : "(optional)";
+    }
+    if (ntfyCallbackUrlInput && typeof s.ntfy_callback_base_url === "string") {
+      ntfyCallbackUrlInput.value = s.ntfy_callback_base_url;
+    }
     if (storeInteractionsToggle) {
       storeInteractionsToggle.checked = s.store_interactions !== false;
+    }
+    if (experimentalBrowserControlToggle) {
+      experimentalBrowserControlToggle.checked = s.experimental_browser_control === true;
+    }
+    if (browserComputerUseModelInput && s.browser_computer_use_model) {
+      browserComputerUseModelInput.value = s.browser_computer_use_model;
     }
 
     if (settingsPathsSummary && s.paths) {
@@ -1718,6 +1931,7 @@
       ai_brain_mode: currentAiMode,
       ollama_model: ollamaModelInput ? ollamaModelInput.value.trim() : "",
       ollama_base_url: ollamaUrlInput ? ollamaUrlInput.value.trim() : "",
+      gemini_live_model: geminiLiveModelInput ? (geminiLiveModelInput.value.trim() || "gemini-live-1") : "gemini-live-1",
       preferred_languages: langs.length ? langs : ["en"],
       personality_mode: settingsPersonalitySelect ? settingsPersonalitySelect.value : "default",
       features,
@@ -1728,6 +1942,40 @@
     if (storeInteractionsToggle) {
       payload.store_interactions = Boolean(storeInteractionsToggle.checked);
     }
+    if (experimentalBrowserControlToggle) {
+      payload.experimental_browser_control = Boolean(experimentalBrowserControlToggle.checked);
+    }
+    if (browserComputerUseModelInput && browserComputerUseModelInput.value.trim()) {
+      payload.browser_computer_use_model = browserComputerUseModelInput.value.trim();
+    }
+    if (proactiveBriefingToggle) {
+      payload.proactive_briefing_enabled = Boolean(proactiveBriefingToggle.checked);
+    }
+    if (briefingTimeInput && briefingTimeInput.value) {
+      payload.briefing_time = briefingTimeInput.value;
+    }
+    if (dndEnabledToggle) {
+      payload.dnd_enabled = Boolean(dndEnabledToggle.checked);
+    }
+    if (dndStartInput && dndStartInput.value) {
+      payload.dnd_start = dndStartInput.value;
+    }
+    if (dndEndInput && dndEndInput.value) {
+      payload.dnd_end = dndEndInput.value;
+    }
+    if (ntfyEnabledToggle) {
+      payload.ntfy_enabled = Boolean(ntfyEnabledToggle.checked);
+    }
+    if (ntfyServerUrlInput && ntfyServerUrlInput.value.trim()) {
+      payload.ntfy_server_url = ntfyServerUrlInput.value.trim();
+    }
+    if (ntfyCallbackUrlInput) {
+      payload.ntfy_callback_base_url = ntfyCallbackUrlInput.value.trim();
+    }
+    const ntTopic = ntfyTopicInput ? ntfyTopicInput.value.trim() : "";
+    const ntToken = ntfyTokenInput ? ntfyTokenInput.value.trim() : "";
+    if (ntTopic) payload.ntfy_topic = ntTopic;
+    if (ntToken) payload.ntfy_token = ntToken;
     const gk = geminiKeyInput ? geminiKeyInput.value.trim() : "";
     const sk = sarvamKeyInput ? sarvamKeyInput.value.trim() : "";
     if (gk) payload.gemini_api_key = gk;
@@ -1792,6 +2040,86 @@
   if (clearSarvamKeyBtn) {
     clearSarvamKeyBtn.addEventListener("click", () => saveSettingsPatch({ clear_sarvam_api_key: true }, "SARVAM_API_KEY cleared."));
   }
+
+  async function refreshNtfyQr(openBox) {
+    if (!ntfyQrBox || !ntfyQrImg) return;
+    try {
+      const resp = await fetch("/api/dashboard/ntfy/qr");
+      const data = await resp.json();
+      if (!resp.ok) {
+        if (ntfyFeedbackText) ntfyFeedbackText.textContent = data.detail || "Set or generate a secret topic first.";
+        return;
+      }
+      lastNtfySubscribeUrl = data.subscribe_url || "";
+      ntfyQrImg.src = data.qr || "";
+      if (ntfySubscribeUrlText) ntfySubscribeUrlText.textContent = lastNtfySubscribeUrl;
+      if (openBox) ntfyQrBox.style.display = "flex";
+    } catch (err) {
+      if (ntfyFeedbackText) ntfyFeedbackText.textContent = "Could not load QR code.";
+    }
+  }
+
+  if (ntfyGenerateTopicBtn) {
+    ntfyGenerateTopicBtn.addEventListener("click", async () => {
+      try {
+        const resp = await fetch("/api/dashboard/ntfy/generate-topic", { method: "POST" });
+        const data = await resp.json();
+        if (!resp.ok) {
+          if (ntfyFeedbackText) ntfyFeedbackText.textContent = data.detail || "Failed to generate topic.";
+          return;
+        }
+        lastNtfySubscribeUrl = data.subscribe_url || "";
+        if (ntfyTopicInput) ntfyTopicInput.value = "";
+        if (ntfyQrImg && data.qr) ntfyQrImg.src = data.qr;
+        if (ntfySubscribeUrlText) ntfySubscribeUrlText.textContent = lastNtfySubscribeUrl;
+        if (ntfyQrBox) ntfyQrBox.style.display = "flex";
+        if (data.settings) applySettingsToForm(data.settings);
+        if (ntfyFeedbackText) ntfyFeedbackText.textContent = "Generated new secret topic! Scan the QR or click Copy URL.";
+      } catch (err) {
+        if (ntfyFeedbackText) ntfyFeedbackText.textContent = "Network error generating topic.";
+      }
+    });
+  }
+
+  if (ntfyShowQrBtn) {
+    ntfyShowQrBtn.addEventListener("click", () => {
+      if (ntfyQrBox && ntfyQrBox.style.display === "flex") {
+        ntfyQrBox.style.display = "none";
+      } else {
+        refreshNtfyQr(true);
+      }
+    });
+  }
+
+  if (ntfyCopyTopicBtn) {
+    ntfyCopyTopicBtn.addEventListener("click", async () => {
+      if (!lastNtfySubscribeUrl) await refreshNtfyQr(false);
+      if (!lastNtfySubscribeUrl) return;
+      try {
+        await navigator.clipboard.writeText(lastNtfySubscribeUrl);
+        if (ntfyFeedbackText) ntfyFeedbackText.textContent = "Copied ntfy subscription URL.";
+      } catch (err) {
+        if (ntfyFeedbackText) ntfyFeedbackText.textContent = lastNtfySubscribeUrl;
+      }
+    });
+  }
+
+  if (ntfyTestAlertBtn) {
+    ntfyTestAlertBtn.addEventListener("click", async () => {
+      if (ntfyFeedbackText) ntfyFeedbackText.textContent = "Sending test alert…";
+      try {
+        const resp = await fetch("/api/dashboard/ntfy/test", { method: "POST" });
+        const data = await resp.json();
+        if (resp.ok && data.ok) {
+          if (ntfyFeedbackText) ntfyFeedbackText.textContent = "Test alert sent! Check your phone.";
+        } else {
+          if (ntfyFeedbackText) ntfyFeedbackText.textContent = data.detail || data.error || "Test alert failed.";
+        }
+      } catch (err) {
+        if (ntfyFeedbackText) ntfyFeedbackText.textContent = "Offline or network error sending test alert.";
+      }
+    });
+  }
   if (checkUpdatesBtn) {
     checkUpdatesBtn.addEventListener("click", async () => {
       if (updateStatusText) updateStatusText.textContent = "Checking for updates…";
@@ -1825,14 +2153,28 @@
       memListContainer.innerHTML = items.map((m) => `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #e2e8f0;">
           <div style="flex:1;min-width:0;">
-            <strong>${escapeHtml(m.key || "")}</strong>: <span>${escapeHtml(m.value || "")}</span>
+            <strong>${escapeHtml(m.key || "")}</strong>${m.pinned ? ' <span class="scope-tag" style="font-size:10px;">Pinned</span>' : ""}: <span>${escapeHtml(m.value || "")}</span>
           </div>
           <div style="display:flex;gap:4px;">
+            <button type="button" class="btn btn-ghost btn-sm mem-pin-btn" data-k="${escapeHtml(m.key || "")}" data-pinned="${m.pinned ? "1" : "0"}">${m.pinned ? "Unpin" : "Pin"}</button>
             <button type="button" class="btn btn-ghost btn-sm mem-edit-btn" data-k="${escapeHtml(m.key || "")}" data-v="${escapeHtml(m.value || "")}">Edit</button>
             <button type="button" class="btn btn-ghost btn-sm mem-del-btn" data-k="${escapeHtml(m.key || "")}">Delete</button>
           </div>
         </div>
       `).join("");
+      memListContainer.querySelectorAll(".mem-pin-btn").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const k = b.getAttribute("data-k") || "";
+          const currentlyPinned = b.getAttribute("data-pinned") === "1";
+          if (!k) return;
+          await fetch(`/api/dashboard/memories/${encodeURIComponent(k)}/pin`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pinned: !currentlyPinned }),
+          });
+          loadMemoryManager(memSearchInput ? memSearchInput.value.trim() : "");
+        });
+      });
       memListContainer.querySelectorAll(".mem-edit-btn").forEach((b) => {
         b.addEventListener("click", () => {
           if (memKeyInput) memKeyInput.value = b.getAttribute("data-k") || "";
@@ -1872,6 +2214,142 @@
   }
   if (memListContainer) {
     loadMemoryManager("");
+  }
+
+  if (memCleanupBtn) {
+    memCleanupBtn.addEventListener("click", async () => {
+      memCleanupBtn.disabled = true;
+      if (memCleanupStatus) {
+        memCleanupStatus.hidden = false;
+        memCleanupStatus.textContent = "Backing up DB and cleaning up memory…";
+      }
+      try {
+        const resp = await fetch("/api/dashboard/memories/cleanup", { method: "POST" });
+        const data = await resp.json();
+        if (memCleanupStatus) {
+          memCleanupStatus.textContent = data.summary || (data.ok ? "Memory cleanup complete." : (data.error || "Cleanup failed."));
+        }
+        loadMemoryManager(memSearchInput ? memSearchInput.value.trim() : "");
+      } catch (_err) {
+        if (memCleanupStatus) memCleanupStatus.textContent = "Memory cleanup request failed.";
+      } finally {
+        memCleanupBtn.disabled = false;
+      }
+    });
+  }
+
+  function showRoutineStatus(text) {
+    if (!routinesStatusBanner) return;
+    routinesStatusBanner.hidden = !text;
+    routinesStatusBanner.textContent = text || "";
+  }
+
+  async function loadRoutines() {
+    if (!routinesListContainer) return;
+    try {
+      const resp = await fetch("/api/dashboard/routines");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const items = data.routines || [];
+      if (routinesCountBadge) routinesCountBadge.textContent = `${items.length} saved`;
+      if (!items.length) {
+        routinesListContainer.innerHTML = `<div class="muted">No routines saved yet.</div>`;
+        return;
+      }
+      routinesListContainer.innerHTML = items.map((r) => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #e2e8f0;">
+          <div style="flex:1;min-width:0;">
+            <strong>${escapeHtml(r.name || r.key)}</strong> <span class="muted">(${r.step_count || (r.steps || []).length} steps)</span>
+            ${r.description ? `<div class="muted" style="font-size:11px;">${escapeHtml(r.description)}</div>` : ""}
+          </div>
+          <div style="display:flex;gap:4px;">
+            <button type="button" class="btn btn-primary btn-sm rt-run-btn" data-k="${escapeHtml(r.key)}">Run</button>
+            <button type="button" class="btn btn-ghost btn-sm rt-edit-btn" data-k="${escapeHtml(r.key)}">Edit</button>
+            <button type="button" class="btn btn-ghost btn-sm rt-del-btn" data-k="${escapeHtml(r.key)}">Delete</button>
+          </div>
+        </div>
+      `).join("");
+
+      const byKey = new Map(items.map((it) => [it.key, it]));
+      routinesListContainer.querySelectorAll(".rt-edit-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          const item = byKey.get(b.getAttribute("data-k") || "");
+          if (!item) return;
+          if (routineNameInput) routineNameInput.value = item.name || item.key;
+          if (routineDescInput) routineDescInput.value = item.description || "";
+          if (routineStepsInput) routineStepsInput.value = JSON.stringify(item.steps || [], null, 2);
+          showRoutineStatus(`Editing '${item.name || item.key}'.`);
+        });
+      });
+      routinesListContainer.querySelectorAll(".rt-del-btn").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const k = b.getAttribute("data-k") || "";
+          if (!k) return;
+          await fetch(`/api/dashboard/routines/${encodeURIComponent(k)}`, { method: "DELETE" });
+          showRoutineStatus(`Deleted routine '${k}'.`);
+          loadRoutines();
+        });
+      });
+      routinesListContainer.querySelectorAll(".rt-run-btn").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const k = b.getAttribute("data-k") || "";
+          if (!k) return;
+          showRoutineStatus(`Running '${k}'…`);
+          const rResp = await fetch(`/api/dashboard/routines/${encodeURIComponent(k)}/run`, { method: "POST" });
+          const rData = await rResp.json();
+          if (rData.confirmation_required && rData.pause_id) {
+            showRoutineStatus(rData.summary || "Routine paused for approval. Check Pending Approvals.");
+            loadSnapshot();
+          } else {
+            showRoutineStatus(rData.summary || (rData.ok ? "Routine completed." : (rData.error || "Routine failed.")));
+          }
+        });
+      });
+    } catch (_err) {
+      routinesListContainer.innerHTML = `<div class="muted">Could not load routines.</div>`;
+    }
+  }
+
+  if (routineSaveBtn) {
+    routineSaveBtn.addEventListener("click", async () => {
+      const name = routineNameInput ? routineNameInput.value.trim() : "";
+      const description = routineDescInput ? routineDescInput.value.trim() : "";
+      const rawSteps = routineStepsInput ? routineStepsInput.value.trim() : "";
+      if (!name || !rawSteps) {
+        showRoutineStatus("Please enter a routine name and steps JSON.");
+        return;
+      }
+      let steps;
+      try {
+        steps = JSON.parse(rawSteps);
+      } catch (_err) {
+        showRoutineStatus("Steps must be valid JSON array of tool step objects.");
+        return;
+      }
+      const resp = await fetch("/api/dashboard/routines", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, description, steps, overwrite: true }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showRoutineStatus(data.detail || "Could not save routine.");
+        return;
+      }
+      showRoutineStatus(`Saved routine '${data.routine.name}'.`);
+      loadRoutines();
+    });
+  }
+  if (routineClearBtn) {
+    routineClearBtn.addEventListener("click", () => {
+      if (routineNameInput) routineNameInput.value = "";
+      if (routineDescInput) routineDescInput.value = "";
+      if (routineStepsInput) routineStepsInput.value = "";
+      showRoutineStatus("");
+    });
+  }
+  if (routinesListContainer) {
+    loadRoutines();
   }
 
   if (exportBackupBtn) {
@@ -1915,6 +2393,131 @@
       }
     });
   }
+  // ---------------- Proactive Morning Briefing Card ----------------
+  let currentBriefing = null;
+
+  function renderBriefingQuietBadge(quietHours) {
+    if (!briefingQuietBadge) return;
+    if (quietHours && quietHours.active) {
+      briefingQuietBadge.hidden = false;
+      briefingQuietBadge.textContent = "Quiet Hours On";
+      briefingQuietBadge.title = quietHours.reason || "Spoken alerts suppressed";
+    } else {
+      briefingQuietBadge.hidden = true;
+    }
+  }
+
+  function renderBriefingLatest(br) {
+    if (!briefingCard) return;
+    currentBriefing = br && br.id ? br : null;
+    if (!currentBriefing) {
+      briefingCard.hidden = false;
+      if (briefingTitle) briefingTitle.textContent = "Morning Briefing";
+      if (briefingMeta) briefingMeta.textContent = "Ready when you are — click Run Briefing Now for a smart summary.";
+      if (briefingChips) briefingChips.hidden = true;
+      if (briefingBullets) briefingBullets.innerHTML = "";
+      if (briefingDrafts) briefingDrafts.hidden = true;
+      return;
+    }
+    briefingCard.hidden = Boolean(currentBriefing.dismissed);
+    if (briefingTitle) briefingTitle.textContent = currentBriefing.headline || "Morning Briefing";
+    if (briefingMeta) {
+      const stamp = [currentBriefing.time, currentBriefing.date].filter(Boolean).join(" • ");
+      briefingMeta.textContent = stamp || "Updated just now";
+    }
+    renderBriefingQuietBadge(currentBriefing.quiet_hours);
+
+    const counts = currentBriefing.counts || {};
+    if (briefingChips) briefingChips.hidden = false;
+    if (briefingUrgentChip) briefingUrgentChip.textContent = `${counts.URGENT_NUDGE || 0} Urgent`;
+    if (briefingDigestChip) briefingDigestChip.textContent = `${counts.DIGEST || 0} Digest`;
+    if (briefingDraftChip) briefingDraftChip.textContent = `${counts.QUIET_DRAFT || 0} Drafts`;
+    if (briefingSilentChip) briefingSilentChip.textContent = `${counts.SILENT || 0} Silent`;
+
+    if (briefingBullets) {
+      const bullets = Array.isArray(currentBriefing.bullets) ? currentBriefing.bullets.slice(0, 5) : [];
+      if (bullets.length) {
+        briefingBullets.innerHTML = bullets.map((b) => `<li>${escapeHtml(String(b))}</li>`).join("");
+      } else {
+        briefingBullets.innerHTML = `<li class="muted">No urgent changes or digest items right now.</li>`;
+      }
+    }
+
+    const drafts = Array.isArray(currentBriefing.quiet_drafts) ? currentBriefing.quiet_drafts : [];
+    if (briefingDrafts && briefingDraftsList) {
+      if (drafts.length) {
+        briefingDrafts.hidden = false;
+        briefingDraftsList.innerHTML = drafts.map((d) => `
+          <div class="briefing-draft-item">
+            <div class="briefing-draft-head">
+              <strong>${escapeHtml(String(d.title || "Draft"))}</strong>
+              <span class="scope-tag">${escapeHtml(String(d.kind === "reply_draft" ? "Reply Draft" : "Checklist"))}</span>
+            </div>
+            <div class="briefing-draft-body">${escapeHtml(String(d.content || ""))}</div>
+          </div>
+        `).join("");
+      } else {
+        briefingDrafts.hidden = true;
+        briefingDraftsList.innerHTML = "";
+      }
+    }
+  }
+
+  function renderBriefingState(state) {
+    if (!state) return;
+    renderBriefingQuietBadge(state.quiet_hours);
+    if (state.latest) {
+      renderBriefingLatest(state.latest);
+    }
+  }
+
+  if (briefingRunBtn) {
+    briefingRunBtn.addEventListener("click", async () => {
+      briefingRunBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/dashboard/briefing/run", { method: "POST" });
+        const data = await resp.json();
+        if (data && data.state) renderBriefingState(data.state);
+        else if (data && data.briefing) renderBriefingLatest(data.briefing);
+      } catch (err) {
+        if (briefingMeta) briefingMeta.textContent = `Could not run briefing: ${err}`;
+      } finally {
+        briefingRunBtn.disabled = false;
+      }
+    });
+  }
+
+  if (briefingDismissBtn) {
+    briefingDismissBtn.addEventListener("click", async () => {
+      try {
+        await fetch("/api/dashboard/briefing/dismiss", { method: "POST" });
+        if (briefingCard) briefingCard.hidden = true;
+      } catch (_err) {
+        if (briefingCard) briefingCard.hidden = true;
+      }
+    });
+  }
+
+  if (briefingPlayBtn) {
+    briefingPlayBtn.addEventListener("click", async () => {
+      briefingPlayBtn.disabled = true;
+      try {
+        const resp = await fetch("/api/dashboard/briefing/play", { method: "POST" });
+        const data = await resp.json();
+        const text = (data && data.spoken_text) || (currentBriefing && currentBriefing.spoken_text) || "";
+        if (text && "speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(text);
+          window.speechSynthesis.speak(utter);
+        }
+      } catch (err) {
+        if (briefingMeta) briefingMeta.textContent = `Voice summary failed: ${err}`;
+      } finally {
+        briefingPlayBtn.disabled = false;
+      }
+    });
+  }
+
   if (saveSettingsBtn) {
     saveSettingsBtn.addEventListener("click", () => saveSettingsPatch(collectSettingsFromForm(), "Settings saved locally and applied live."));
   }
@@ -1991,6 +2594,37 @@
   }
 
   if (openWizardBtn) openWizardBtn.addEventListener("click", openSetupWizard);
+  if (runSelfTestBtn) {
+    runSelfTestBtn.addEventListener("click", async () => {
+      const origLabel = runSelfTestBtn.textContent;
+      runSelfTestBtn.disabled = true;
+      runSelfTestBtn.textContent = "Running Self-Test…";
+      showSettingsBanner("Running offline sandbox self-test against eval_cases.json…", "ok");
+      try {
+        const res = await fetch("/api/dashboard/self-test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Self-test request failed.");
+        }
+        const ok = Number(data.failed || 0) === 0;
+        const msg =
+          `Self-Test ${ok ? "PASSED" : "FAILED"}: ${data.passed}/${data.total} (${data.pass_rate_pct}%) | ` +
+          `Avg ${Number(data.avg_latency_ms || 0).toFixed(1)} ms | ` +
+          `Safety ${data.safety_lock_passed}/${data.safety_lock_total} | ` +
+          `Guest ${data.guest_boundary_passed}/${data.guest_boundary_total} | ` +
+          `Offline ${data.offline_fallback_passed}/${data.offline_fallback_total} — Saved to logs/jarvis_report_card.md`;
+        showSettingsBanner(msg, ok ? "ok" : "error");
+      } catch (err) {
+        showSettingsBanner(`Self-Test error: ${err.message || err}`, "error");
+      } finally {
+        runSelfTestBtn.disabled = false;
+        runSelfTestBtn.textContent = origLabel;
+      }
+    });
+  }
   if (wizardSkipBtn) {
     wizardSkipBtn.addEventListener("click", async () => {
       closeSetupWizard();
@@ -2046,10 +2680,115 @@
     });
   }
 
+  function renderMcpPlugins(servers) {
+    if (!mcpPluginsList) return;
+    if (!servers || servers.length === 0) {
+      mcpPluginsList.innerHTML = '<p class="empty-state">No plug-ins configured in mcp_servers.json yet.</p>';
+      if (mcpPluginsSummary) mcpPluginsSummary.textContent = "0 enabled";
+      return;
+    }
+    const enabledCount = servers.filter((s) => s.enabled).length;
+    if (mcpPluginsSummary) mcpPluginsSummary.textContent = `${enabledCount}/${servers.length} enabled`;
+    mcpPluginsList.innerHTML = servers
+      .map((s) => {
+        const dotClass = s.connected
+          ? "online"
+          : s.status === "error"
+          ? "error"
+          : s.enabled
+          ? "standby"
+          : "";
+        const statusLabel = s.connected
+          ? `Connected (${s.tool_count || 0} tools)`
+          : s.status === "error"
+          ? `Offline: ${escapeHtml(s.error || "connection failed")}`
+          : s.enabled
+          ? "Enabled (loads on first use)"
+          : "Disabled";
+        const tokenHint =
+          s.token_secret && !s.token_configured
+            ? ` • Missing ${escapeHtml(s.token_secret)}`
+            : s.token_secret
+            ? ` • ${escapeHtml(s.token_secret)} set`
+            : "";
+        return `
+        <div class="mcp-plugin-row" data-mcp-server="${escapeHtml(s.name)}">
+          <div class="mcp-plugin-head">
+            <div class="device-left">
+              <span class="dot ${dotClass}" title="${statusLabel}"></span>
+              <div>
+                <div class="device-name">${escapeHtml(s.name)}</div>
+                <div class="device-sub">${escapeHtml(s.transport)} • ${escapeHtml(s.scope)}${tokenHint}</div>
+                <div class="device-sub">${statusLabel}</div>
+              </div>
+            </div>
+            <span class="tool-chip">${s.safe_count || 0} safe · ${s.confirm_count || 0} confirm</span>
+          </div>
+          ${s.description ? `<div class="device-sub">${escapeHtml(s.description)}</div>` : ""}
+          <div class="mcp-plugin-controls">
+            <label class="mcp-inline-toggle">
+              <span>On / Off</span>
+              <input type="checkbox" class="ui-switch" data-mcp-toggle="enabled" data-server="${escapeHtml(s.name)}" ${s.enabled ? "checked" : ""} />
+            </label>
+            <label class="mcp-inline-toggle">
+              <span>Read-Only Lock</span>
+              <input type="checkbox" class="ui-switch" data-mcp-toggle="read_only_lock" data-server="${escapeHtml(s.name)}" ${s.read_only_lock ? "checked" : ""} />
+            </label>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    mcpPluginsList.querySelectorAll('input[data-mcp-toggle]').forEach((input) => {
+      input.addEventListener("change", async () => {
+        const serverName = input.getAttribute("data-server");
+        const field = input.getAttribute("data-mcp-toggle");
+        if (!serverName || !field) return;
+        input.disabled = true;
+        try {
+          const resp = await fetch(`/api/dashboard/mcp/servers/${encodeURIComponent(serverName)}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ [field]: Boolean(input.checked) }),
+          });
+          if (!resp.ok) {
+            input.checked = !input.checked;
+            showSettingsBanner(`Could not update plug-in "${serverName}".`, "error");
+            return;
+          }
+          const data = await resp.json();
+          if (data.servers) renderMcpPlugins(data.servers);
+          showSettingsBanner(
+            `Updated "${serverName}" (${field === "enabled" ? (input.checked ? "enabled" : "disabled") : (input.checked ? "read-only locked" : "write actions unlocked with confirmation")}).`,
+            "success"
+          );
+        } catch (err) {
+          input.checked = !input.checked;
+          showSettingsBanner(`Plug-in update error: ${err}`, "error");
+        } finally {
+          input.disabled = false;
+        }
+      });
+    });
+  }
+
+  async function loadMcpPlugins() {
+    if (!mcpPluginsList) return;
+    try {
+      const resp = await fetch("/api/dashboard/mcp/servers");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      renderMcpPlugins(data.servers || []);
+    } catch (err) {
+      console.error("Failed to load MCP plug-ins:", err);
+    }
+  }
+
   if (tabSettings) {
     tabSettings.addEventListener("click", () => {
       switchDashboardTab("settings");
       loadAppSettings();
+      loadMcpPlugins();
       loadPairingQr(true);
     });
   }

@@ -20,11 +20,14 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -33,7 +36,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCodeScanner
@@ -123,6 +129,12 @@ private val JarvisColorScheme = lightColorScheme(
     outline = Color(0xFFCBD5E1)
 )
 
+data class ChatMessage(
+    val text: String,
+    val isUser: Boolean,
+    val language: String = ""
+)
+
 data class JarvisMainUiState(
     val selectedTab: JarvisTab = JarvisTab.HOME,
     val orbMode: VoiceOrbMode = VoiceOrbMode.IDLE,
@@ -134,7 +146,8 @@ data class JarvisMainUiState(
     val localUiError: String? = null,
     val lastUserTranscript: String = "",
     val lastAssistantReply: String = "",
-    val lastLanguage: String = "en",
+    val lastLanguage: String = "",
+    val chatMessages: List<ChatMessage> = emptyList(),
     val isSendingPrompt: Boolean = false,
     val pendingApprovals: List<PendingApprovalItem> = emptyList(),
     val approvalsLoading: Boolean = false,
@@ -143,6 +156,9 @@ data class JarvisMainUiState(
     val visionQuestion: String = "Explain what you see clearly.",
     val visionReply: String = "",
     val isVisionLoading: Boolean = false,
+    val liveCoachState: LiveCoachState = LiveCoachState(),
+    val geminiLiveModel: String = LiveCoachConfig.DEFAULT_MODEL,
+    val pendingLaptopTasks: List<PendingTaskItem> = emptyList(),
     val serverUrl: String = "",
     val authToken: String = "",
     val deviceId: String = "android-phone-main",
@@ -150,6 +166,9 @@ data class JarvisMainUiState(
     val accessibilityEnabled: Boolean = false,
     val notificationShieldEnabled: Boolean = false,
     val offlineBrainPreferred: Boolean = false,
+    val isTestingConnection: Boolean = false,
+    val connectionTestStatus: String? = null,
+    val connectionTestOk: Boolean? = null,
     val showQrScanner: Boolean = false
 )
 
@@ -168,12 +187,20 @@ fun JarvisCompanionApp(
     onShowJarvisCapture: () -> Unit,
     onVisionQuestionChange: (String) -> Unit,
     onAskVision: () -> Unit,
+    onToggleLiveCoach: () -> Unit = {},
+    onLiveCoachFrame: (ByteArray) -> Unit = {},
+    onLiveCoachBargeIn: () -> Unit = {},
+    onReplayPendingTasks: () -> Unit = {},
+    onRemovePendingTask: (Long) -> Unit = {},
+    onClearPendingTasks: () -> Unit = {},
+    onUpdateLiveModel: (String) -> Unit = {},
     onOpenQrScanner: () -> Unit,
     onCloseQrScanner: () -> Unit,
     onQrDecoded: (PairingQrPayload) -> Unit,
     onUpdateConnectionConfig: (serverUrl: String, authToken: String, deviceId: String, pcMac: String) -> Unit,
     onConnectService: () -> Unit,
     onDisconnectService: () -> Unit,
+    onTestConnection: (serverUrl: String, authToken: String) -> Unit = { _, _ -> },
     onTogglePauseService: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
@@ -194,6 +221,7 @@ fun JarvisCompanionApp(
 
         Scaffold(
             containerColor = JarvisBg,
+            contentWindowInsets = WindowInsets.safeDrawing,
             bottomBar = {
                 NavigationBar(containerColor = Color.White, tonalElevation = 2.dp) {
                     JarvisTab.entries.forEach { tab ->
@@ -231,7 +259,10 @@ fun JarvisCompanionApp(
                         onPushToTalk = onPushToTalk,
                         onSendPrompt = onSendPrompt,
                         onTogglePauseService = onTogglePauseService,
-                        onOpenHudSimulator = onOpenHudSimulator
+                        onOpenSetup = { onSelectTab(JarvisTab.SETTINGS) },
+                        onReplayPendingTasks = onReplayPendingTasks,
+                        onRemovePendingTask = onRemovePendingTask,
+                        onClearPendingTasks = onClearPendingTasks
                     )
                     JarvisTab.APPROVALS -> ApprovalsActionsTab(
                         state = state,
@@ -239,20 +270,29 @@ fun JarvisCompanionApp(
                         onResolveApproval = onResolveApproval,
                         onWakeLaptop = onWakeLaptop,
                         onToggleMeetingScribe = onToggleMeetingScribe,
-                        onSystemCheck = onSystemCheck
+                        onSystemCheck = onSystemCheck,
+                        onReplayPendingTasks = onReplayPendingTasks,
+                        onRemovePendingTask = onRemovePendingTask,
+                        onClearPendingTasks = onClearPendingTasks
                     )
                     JarvisTab.CAMERA -> CameraEyesTab(
                         state = state,
+                        onOpenSetup = { onSelectTab(JarvisTab.SETTINGS) },
                         onCapturePhoto = onShowJarvisCapture,
                         onQuestionChange = onVisionQuestionChange,
-                        onAskVision = onAskVision
+                        onAskVision = onAskVision,
+                        onToggleLiveCoach = onToggleLiveCoach,
+                        onLiveCoachFrame = onLiveCoachFrame,
+                        onLiveCoachBargeIn = onLiveCoachBargeIn
                     )
                     JarvisTab.SETTINGS -> SettingsPairingTab(
                         state = state,
                         onOpenQrScanner = onOpenQrScanner,
                         onSaveConfig = onUpdateConnectionConfig,
+                        onUpdateLiveModel = onUpdateLiveModel,
                         onConnect = onConnectService,
                         onDisconnect = onDisconnectService,
+                        onTestConnection = onTestConnection,
                         onOpenAccessibility = onOpenAccessibilitySettings,
                         onOpenNotifications = onOpenNotificationSettings,
                         onToggleOfflineBrain = onToggleOfflineBrain,
@@ -260,11 +300,53 @@ fun JarvisCompanionApp(
                         onRefreshHybridMode = onRefreshHybridMode,
                         onSyncNotes = onSyncNotes,
                         onSendPrompt = onSendPrompt,
-                        onCancelReply = onCancelReply
+                        onCancelReply = onCancelReply,
+                        onOpenHudSimulator = onOpenHudSimulator
                     )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun NotConnectedBanner(onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color(0xFFFEF2F2))
+            .border(1.dp, Color(0xFFFECACA), RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.LinkOff,
+            contentDescription = null,
+            tint = JarvisDanger,
+            modifier = Modifier.size(18.dp)
+        )
+        Text(
+            text = "Not connected to laptop — Tap to set up",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = Color(0xFF991B1B),
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+private fun formatLanguageBadge(rawCode: String): String {
+    return when (rawCode.trim().lowercase()) {
+        "mr", "mr-in", "marathi" -> "MR • मराठी"
+        "hi", "hi-in", "hindi" -> "HI • हिंदी"
+        "en", "en-in", "en-us", "english" -> "EN"
+        "hinglish", "en-hi", "hi-en" -> "HI • EN"
+        "marathish", "en-mr", "mr-en" -> "MR • EN"
+        "" -> "EN • MR • HI"
+        else -> rawCode.trim().uppercase()
     }
 }
 
@@ -274,36 +356,44 @@ private fun HomeVoiceTab(
     onPushToTalk: () -> Unit,
     onSendPrompt: (String) -> Unit,
     onTogglePauseService: () -> Unit,
-    onOpenHudSimulator: () -> Unit
+    onOpenSetup: () -> Unit,
+    onReplayPendingTasks: () -> Unit,
+    onRemovePendingTask: (Long) -> Unit,
+    onClearPendingTasks: () -> Unit
 ) {
     var typedPrompt by remember { mutableStateOf("") }
     val pcLinked = state.connectionState.isConnected || state.hybridState.isOnline
+    val isPaired = state.serverUrl.isNotBlank() && state.authToken.isNotBlank()
     val badgeLabel = when {
         state.connectionState.isPaused -> "Paused"
-        state.offlineBrainPreferred -> "Offline Phone Brain"
-        pcLinked -> "Connected to PC"
-        else -> "Offline Phone Brain"
+        state.offlineBrainPreferred && state.activeModelPath != null -> "Offline Brain"
+        pcLinked -> "Connected"
+        else -> "Not Connected"
     }
     val badgeBg = when {
         state.connectionState.isPaused -> Color(0xFFF1F5F9)
-        pcLinked && !state.offlineBrainPreferred -> Color(0xFFDCFCE7)
-        else -> Color(0xFFDBEAFE)
+        state.offlineBrainPreferred && state.activeModelPath != null -> Color(0xFFDBEAFE)
+        pcLinked -> Color(0xFFDCFCE7)
+        else -> Color(0xFFFEE2E2)
     }
     val badgeDot = when {
         state.connectionState.isPaused -> Color(0xFF94A3B8)
-        pcLinked && !state.offlineBrainPreferred -> JarvisSuccess
-        else -> JarvisBluePrimary
+        state.offlineBrainPreferred && state.activeModelPath != null -> JarvisBluePrimary
+        pcLinked -> JarvisSuccess
+        else -> JarvisDanger
     }
     val badgeFg = when {
         state.connectionState.isPaused -> Color(0xFF475569)
-        pcLinked && !state.offlineBrainPreferred -> Color(0xFF166534)
-        else -> JarvisBlueDark
+        state.offlineBrainPreferred && state.activeModelPath != null -> JarvisBlueDark
+        pcLinked -> Color(0xFF166534)
+        else -> Color(0xFF991B1B)
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .statusBarsPadding()
             .padding(horizontal = 20.dp, vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -336,7 +426,12 @@ private fun HomeVoiceTab(
             }
         }
 
-        Spacer(modifier = Modifier.height(26.dp))
+        if (!isPaired || !pcLinked) {
+            Spacer(modifier = Modifier.height(12.dp))
+            NotConnectedBanner(onClick = onOpenSetup)
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
 
         // Large animated blue-and-white Voice Orb
         AnimatedVoiceOrb(
@@ -425,9 +520,9 @@ private fun HomeVoiceTab(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Live Transcript", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisTextDark)
+                    Text("Conversation", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisTextDark)
                     Text(
-                        text = state.lastLanguage.uppercase(),
+                        text = formatLanguageBadge(state.lastLanguage),
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = JarvisBlueDark,
@@ -438,28 +533,53 @@ private fun HomeVoiceTab(
                     )
                 }
 
-                if (state.lastUserTranscript.isNotBlank()) {
+                if (state.chatMessages.isEmpty() && !state.isSendingPrompt) {
                     Text(
-                        text = "You: ${state.lastUserTranscript}",
-                        fontSize = 13.sp,
+                        text = "Ready whenever you are. Ask in English, मराठी, or हिंदी.",
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
                         color = JarvisTextMuted
                     )
+                } else {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        state.chatMessages.takeLast(8).forEach { msg ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = if (msg.isUser) Arrangement.End else Arrangement.Start
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(
+                                            RoundedCornerShape(
+                                                topStart = 14.dp,
+                                                topEnd = 14.dp,
+                                                bottomStart = if (msg.isUser) 14.dp else 4.dp,
+                                                bottomEnd = if (msg.isUser) 4.dp else 14.dp
+                                            )
+                                        )
+                                        .background(if (msg.isUser) JarvisBluePrimary else Color(0xFFF1F5F9))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = msg.text,
+                                        fontSize = 14.sp,
+                                        lineHeight = 20.sp,
+                                        color = if (msg.isUser) Color.White else JarvisTextDark
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
-                if (state.isSendingPrompt && state.lastAssistantReply.isBlank()) {
+                if (state.isSendingPrompt) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = JarvisBluePrimary)
                         Text("Jarvis is thinking…", fontSize = 13.sp, color = JarvisBlueDark)
                     }
-                } else {
-                    Text(
-                        text = state.lastAssistantReply.ifBlank {
-                            "Ready whenever you are. Try asking to check system health, summarize notes, or run a command on your laptop."
-                        },
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = JarvisTextDark
-                    )
                 }
 
                 state.localUiError?.let { err ->
@@ -469,11 +589,85 @@ private fun HomeVoiceTab(
         }
 
         Spacer(modifier = Modifier.height(10.dp))
-        OutlinedButton(
-            onClick = onOpenHudSimulator,
-            shape = RoundedCornerShape(12.dp)
+        if (state.pendingLaptopTasks.isNotEmpty()) {
+            PendingLaptopTasksCard(
+                tasks = state.pendingLaptopTasks,
+                onReplayAll = onReplayPendingTasks,
+                onRemove = onRemovePendingTask,
+                onClearAll = onClearPendingTasks
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+        }
+    }
+}
+
+@Composable
+private fun PendingLaptopTasksCard(
+    tasks: List<PendingTaskItem>,
+    onReplayAll: () -> Unit,
+    onRemove: (Long) -> Unit,
+    onClearAll: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text("Open Glasses HUD Simulator", fontSize = 12.sp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text(
+                        "Pending Laptop Tasks (${tasks.size})",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = JarvisTextDark
+                    )
+                    Text(
+                        STATUS_QUEUED_PC_ASLEEP,
+                        fontSize = 11.sp,
+                        color = JarvisBlueDark
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = onReplayAll, shape = RoundedCornerShape(10.dp)) {
+                        Text("Run Now", fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = onClearAll, shape = RoundedCornerShape(10.dp)) {
+                        Text("Clear", fontSize = 11.sp)
+                    }
+                }
+            }
+            tasks.forEach { task ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(JarvisBlueSoft)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(task.commandText, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = JarvisTextDark)
+                        Text(
+                            task.status + if (task.attempts > 0) " • ${task.attempts} retry" else "",
+                            fontSize = 10.sp,
+                            color = JarvisTextMuted
+                        )
+                    }
+                    OutlinedButton(onClick = { onRemove(task.id) }, shape = RoundedCornerShape(8.dp)) {
+                        Text("Drop", fontSize = 10.sp)
+                    }
+                }
+            }
         }
     }
 }
@@ -568,12 +762,16 @@ private fun ApprovalsActionsTab(
     onResolveApproval: (String, Boolean) -> Unit,
     onWakeLaptop: () -> Unit,
     onToggleMeetingScribe: () -> Unit,
-    onSystemCheck: () -> Unit
+    onSystemCheck: () -> Unit,
+    onReplayPendingTasks: () -> Unit,
+    onRemovePendingTask: (Long) -> Unit,
+    onClearPendingTasks: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .statusBarsPadding()
             .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -635,6 +833,15 @@ private fun ApprovalsActionsTab(
             ) {
                 Text(msg, fontSize = 13.sp, color = JarvisBlueDark)
             }
+        }
+
+        if (state.pendingLaptopTasks.isNotEmpty()) {
+            PendingLaptopTasksCard(
+                tasks = state.pendingLaptopTasks,
+                onReplayAll = onReplayPendingTasks,
+                onRemove = onRemovePendingTask,
+                onClearAll = onClearPendingTasks
+            )
         }
 
         if (state.approvalsLoading) {
@@ -727,19 +934,110 @@ private fun ApprovalsActionsTab(
 @Composable
 private fun CameraEyesTab(
     state: JarvisMainUiState,
+    onOpenSetup: () -> Unit,
     onCapturePhoto: () -> Unit,
     onQuestionChange: (String) -> Unit,
-    onAskVision: () -> Unit
+    onAskVision: () -> Unit,
+    onToggleLiveCoach: () -> Unit,
+    onLiveCoachFrame: (ByteArray) -> Unit,
+    onLiveCoachBargeIn: () -> Unit
 ) {
+    val live = state.liveCoachState
+    val isPaired = state.serverUrl.isNotBlank() && state.authToken.isNotBlank()
+    val pcLinked = state.connectionState.isConnected || state.hybridState.isOnline
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .statusBarsPadding()
             .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Text("Camera Eyes", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = JarvisTextDark)
-        Text("Snap circuits, whiteboards, or notes and ask Jarvis about them.", fontSize = 12.sp, color = JarvisTextMuted)
+        Text("Use single-photo Snap & Ask, or toggle Live Coach (1 FPS + voice barge-in).", fontSize = 12.sp, color = JarvisTextMuted)
+
+        if (!isPaired || !pcLinked) {
+            NotConnectedBanner(onClick = onOpenSetup)
+        }
+
+        // Wave 3: Live Coach Mode Card (gemini-live-1, 16 kHz PCM in / 1 FPS JPEG / 24 kHz PCM out)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Live Coach (1 FPS)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = JarvisTextDark)
+                        Text(
+                            "${state.geminiLiveModel} • 16kHz mic • 24kHz reply • barge-in",
+                            fontSize = 11.sp,
+                            color = JarvisTextMuted
+                        )
+                    }
+                    Switch(
+                        checked = live.isActive,
+                        onCheckedChange = { onToggleLiveCoach() },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = JarvisDanger
+                        )
+                    )
+                }
+
+                if (live.isActive) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(JarvisDanger)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("CAMERA LIVE • ${live.framesSent} frames", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
+                    LiveCoachCameraPreview(onJpegFrame = onLiveCoachFrame)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onLiveCoachBargeIn,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Interrupt Jarvis")
+                        }
+                        Button(
+                            onClick = onToggleLiveCoach,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = JarvisDanger)
+                        ) {
+                            Text("Stop Live Coach")
+                        }
+                    }
+                }
+
+                Text(live.statusText, fontSize = 12.sp, color = JarvisBlueDark)
+                if (live.lastTranscript.isNotBlank()) {
+                    Text(live.lastTranscript, fontSize = 13.sp, color = JarvisTextDark)
+                }
+                live.error?.let { err ->
+                    Text(err, fontSize = 11.sp, color = JarvisDanger)
+                }
+            }
+        }
 
         Card(
             modifier = Modifier
@@ -841,8 +1139,10 @@ private fun SettingsPairingTab(
     state: JarvisMainUiState,
     onOpenQrScanner: () -> Unit,
     onSaveConfig: (String, String, String, String) -> Unit,
+    onUpdateLiveModel: (String) -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
+    onTestConnection: (String, String) -> Unit,
     onOpenAccessibility: () -> Unit,
     onOpenNotifications: () -> Unit,
     onToggleOfflineBrain: (Boolean) -> Unit,
@@ -850,48 +1150,76 @@ private fun SettingsPairingTab(
     onRefreshHybridMode: () -> Unit,
     onSyncNotes: () -> Unit,
     onSendPrompt: (String) -> Unit,
-    onCancelReply: () -> Unit
+    onCancelReply: () -> Unit,
+    onOpenHudSimulator: () -> Unit
 ) {
     var serverUrlDraft by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
     var tokenDraft by remember(state.authToken) { mutableStateOf(state.authToken) }
     var deviceIdDraft by remember(state.deviceId) { mutableStateOf(state.deviceId) }
     var macDraft by remember(state.pcMacAddress) { mutableStateOf(state.pcMacAddress) }
+    var liveModelDraft by remember(state.geminiLiveModel) { mutableStateOf(state.geminiLiveModel) }
     var revealToken by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
+
+    val isConnected = state.connectionState.isConnected || state.hybridState.isOnline
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
+            .statusBarsPadding()
             .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("Settings & Pairing", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = JarvisTextDark)
+        Text("Settings", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = JarvisTextDark)
 
-        // One-tap QR pairing hero card
-        Button(
-            onClick = onOpenQrScanner,
-            modifier = Modifier.fillMaxWidth().height(54.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = JarvisBluePrimary)
-        ) {
-            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Scan QR Code from PC Dashboard", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-        }
-
-        // Connection credentials card (stored in EncryptedSharedPreferences)
+        // Single clean Connect to Laptop card at the very top
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Windows Jarvis Connection", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisTextDark)
-                Text(
-                    "Stored encrypted on device. Works with Local Wi-Fi (http://192.168.x.x:8000) or Tailscale HTTPS.",
-                    fontSize = 11.sp,
-                    color = JarvisTextMuted
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Connect to Laptop", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = JarvisTextDark)
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (isConnected) Color(0xFFDCFCE7) else Color(0xFFFEE2E2))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (isConnected) JarvisSuccess else JarvisDanger)
+                        )
+                        Text(
+                            text = if (isConnected) "Connected" else "Not Connected",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isConnected) Color(0xFF166534) else Color(0xFF991B1B)
+                        )
+                    }
+                }
+
+                Button(
+                    onClick = onOpenQrScanner,
+                    modifier = Modifier.fillMaxWidth().height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = JarvisBluePrimary)
+                ) {
+                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Scan QR Code", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                }
 
                 OutlinedTextField(
                     value = serverUrlDraft,
@@ -906,7 +1234,7 @@ private fun SettingsPairingTab(
                 OutlinedTextField(
                     value = tokenDraft,
                     onValueChange = { tokenDraft = it },
-                    label = { Text("JARVIS_AUTH_TOKEN") },
+                    label = { Text("Token (JARVIS_AUTH_TOKEN)") },
                     singleLine = true,
                     visualTransformation = if (revealToken) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
@@ -921,29 +1249,11 @@ private fun SettingsPairingTab(
                     shape = RoundedCornerShape(12.dp)
                 )
 
-                OutlinedTextField(
-                    value = deviceIdDraft,
-                    onValueChange = { deviceIdDraft = it },
-                    label = { Text("Phone Device ID") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                )
-
-                OutlinedTextField(
-                    value = macDraft,
-                    onValueChange = { macDraft = it },
-                    label = { Text("PC MAC Address (for Wake Laptop)") },
-                    placeholder = { Text("AA:BB:CC:DD:EE:FF") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                )
-
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
                         onClick = {
                             onSaveConfig(serverUrlDraft, tokenDraft, deviceIdDraft, macDraft)
+                            onUpdateLiveModel(liveModelDraft)
                             onConnect()
                         },
                         modifier = Modifier.weight(1f),
@@ -952,13 +1262,41 @@ private fun SettingsPairingTab(
                         Text("Save & Connect")
                     }
                     OutlinedButton(
-                        onClick = onDisconnect,
+                        onClick = {
+                            onSaveConfig(serverUrlDraft, tokenDraft, deviceIdDraft, macDraft)
+                            onTestConnection(serverUrlDraft, tokenDraft)
+                        },
+                        enabled = !state.isTestingConnection,
                         modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        if (state.isTestingConnection) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text("Test Connection")
+                        }
+                    }
+                }
+
+                if (isConnected) {
+                    OutlinedButton(
+                        onClick = onDisconnect,
+                        modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text("Disconnect")
                     }
                 }
+
+                state.connectionTestStatus?.let { msg ->
+                    Text(
+                        text = msg,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (state.connectionTestOk == true) JarvisSuccess else JarvisDanger
+                    )
+                }
+
                 Text(
                     text = "Service: ${state.connectionState.statusText}",
                     fontSize = 11.sp,
@@ -967,14 +1305,14 @@ private fun SettingsPairingTab(
             }
         }
 
-        // System permissions & mode toggles
+        // Essential Android permissions
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = Color.White)
         ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Permissions & Brain Mode", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisTextDark)
+                Text("Permissions", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisTextDark)
                 Spacer(modifier = Modifier.height(6.dp))
 
                 SettingToggleRow(
@@ -990,32 +1328,113 @@ private fun SettingsPairingTab(
                     checked = state.notificationShieldEnabled,
                     onCheckedChange = { onOpenNotifications() }
                 )
-                HorizontalDivider(color = Color(0xFFE2E8F0))
-                SettingToggleRow(
-                    title = "Offline Phone Brain Mode",
-                    subtitle = "Prefer on-device local AI when away from Wi-Fi",
-                    checked = state.offlineBrainPreferred,
-                    onCheckedChange = onToggleOfflineBrain
-                )
             }
         }
 
-        // Existing Milestone 30 on-device LiteRT-LM controls cleanly embedded
-        OfflineBrainPanel(
-            hybridState = state.hybridState,
-            engineState = state.engineState,
-            activeModelPath = state.activeModelPath,
-            activeBackend = state.activeBackend,
-            lastError = state.localUiError,
-            replyText = state.lastAssistantReply,
-            isStreaming = state.isSendingPrompt,
-            onLoadModel = onLoadLocalModel,
-            onRefreshMode = onRefreshHybridMode,
-            onSyncNotes = onSyncNotes,
-            onSendPrompt = onSendPrompt,
-            onCancelReply = onCancelReply,
-            onQuickAction = onSendPrompt
-        )
+        // Collapsed Advanced / Experimental section at the bottom of Settings
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White)
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAdvanced = !showAdvanced }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Advanced / Experimental",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = JarvisTextDark
+                        )
+                        Text(
+                            "Offline Phone Brain (.litertlm), Safe Offline Intents, Glasses HUD Simulator",
+                            fontSize = 11.sp,
+                            color = JarvisTextMuted
+                        )
+                    }
+                    Icon(
+                        imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (showAdvanced) "Collapse" else "Expand",
+                        tint = JarvisTextMuted
+                    )
+                }
+
+                if (showAdvanced) {
+                    HorizontalDivider(color = Color(0xFFE2E8F0))
+
+                    OutlinedTextField(
+                        value = deviceIdDraft,
+                        onValueChange = { deviceIdDraft = it },
+                        label = { Text("Phone Device ID") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    OutlinedTextField(
+                        value = macDraft,
+                        onValueChange = { macDraft = it },
+                        label = { Text("PC MAC Address (for Wake Laptop)") },
+                        placeholder = { Text("AA:BB:CC:DD:EE:FF") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    OutlinedTextField(
+                        value = liveModelDraft,
+                        onValueChange = { liveModelDraft = it },
+                        label = { Text("Gemini Live Coach Model") },
+                        placeholder = { Text("gemini-live-1") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    SettingToggleRow(
+                        title = "Offline Phone Brain Mode",
+                        subtitle = if (state.activeModelPath != null) {
+                            "Prefer local .litertlm model when away from Wi-Fi"
+                        } else {
+                            "Off by default — no .litertlm model loaded"
+                        },
+                        checked = state.offlineBrainPreferred,
+                        onCheckedChange = onToggleOfflineBrain
+                    )
+
+                    OfflineBrainPanel(
+                        hybridState = state.hybridState,
+                        engineState = state.engineState,
+                        activeModelPath = state.activeModelPath,
+                        activeBackend = state.activeBackend,
+                        lastError = state.localUiError,
+                        replyText = state.lastAssistantReply,
+                        isStreaming = state.isSendingPrompt,
+                        onLoadModel = onLoadLocalModel,
+                        onRefreshMode = onRefreshHybridMode,
+                        onSyncNotes = onSyncNotes,
+                        onSendPrompt = onSendPrompt,
+                        onCancelReply = onCancelReply,
+                        onQuickAction = onSendPrompt
+                    )
+
+                    OutlinedButton(
+                        onClick = onOpenHudSimulator,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Open Glasses HUD Simulator", fontSize = 13.sp)
+                    }
+                }
+            }
+        }
     }
 }
 

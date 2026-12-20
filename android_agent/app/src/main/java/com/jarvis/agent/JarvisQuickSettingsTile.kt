@@ -26,9 +26,11 @@ class JarvisQuickSettingsTile : TileService() {
 
     override fun onClick() {
         super.onClick()
+        JarvisConnectionService.wakeServiceNow(this)
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_START_VOICE, true)
+            putExtra(MainActivity.EXTRA_WAKE_SERVICE, true)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pi = PendingIntent.getActivity(

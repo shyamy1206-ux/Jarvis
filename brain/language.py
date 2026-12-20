@@ -157,8 +157,9 @@ def sanitize_spoken_reply(text: str) -> str:
     s = re.sub(r"\[([^\]]+)\]\([^\)]+\)", r"\1", s)
     # Remove heading/blockquote/bullet markers at line starts
     s = re.sub(r"(?m)^\s{0,3}(#{1,6}|>+|\*|-|\+)\s+", "", s)
-    # Strip emphasis/strikethrough/table/underscore markdown characters
-    s = re.sub(r"[*_~|#>]+", "", s)
+    # Strip emphasis/strikethrough/table markdown characters while preserving underscores inside filenames/identifiers
+    s = re.sub(r"[*~|#>]+", "", s)
+    s = re.sub(r"(?<!\w)_+|_+(?!\w)", "", s)
     # Collapse whitespace
     s = re.sub(r"\s+", " ", s).strip()
     return s

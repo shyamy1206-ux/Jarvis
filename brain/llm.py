@@ -46,6 +46,15 @@ from brain.resilience import (
 )
 from brain.overnight import OvernightEngine
 from brain.personas import PersonaManager
+from brain.planner import (
+    TaskPlan,
+    TaskPlanner,
+    build_planner_prompt,
+    build_verify_prompt,
+    format_final_plan_answer,
+    should_use_planner,
+    strip_planner_prefix,
+)
 from brain.robot_bridge import (
     HARD_MAX_DURATION_SEC,
     HARD_MAX_SPEED_PCT,
@@ -57,7 +66,7 @@ from brain.scenes import SceneRunner
 from brain.scheduler import ReminderScheduler
 from brain.skills_manager import SkillsManager
 from brain.study_coach import StudyCoach
-from brain.telemetry import estimate_tokens
+from brain.telemetry import estimate_tokens, redact_secrets
 from brain.time_travel import TimeTravelWorkflowEngine
 from brain.workers import BackgroundJobManager
 from pc_agent.session import LOCKED_USER_MESSAGE, is_tool_blocked_while_locked, is_windows_locked
@@ -177,6 +186,26 @@ STARTER_TOOL_SPECS: dict[str, ToolSpec] = {
                 "query": {"type": "string", "description": "Short search query."},
             },
             "required": ["query"],
+        },
+    ),
+    "send_phone_alert": ToolSpec(
+        name="send_phone_alert",
+        description="Send an instant push notification alert to my phone via ntfy.",
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Short alert title."},
+                "message": {"type": "string", "description": "Alert message body (markdown supported)."},
+                "priority": {"type": "integer", "description": "Priority 1 (min) to 5 (urgent). Default 3."},
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional emoji shortcode tags.",
+                },
+            },
+            "required": ["message"],
         },
     ),
 }
@@ -1205,6 +1234,19 @@ ALL_VOICE_TOOL_SPECS: dict[str, ToolSpec] = {
 # Harmless Q&A tools allowed for unrecognized 'guest' voices (ZERO device/file/memory access)
 GUEST_ALLOWED_TOOLS: frozenset[str] = frozenset({"get_current_time", "web_search_summary"})
 
+# Safe general + shared ProjectFiles + Meeting Scribe tools allowed for 'roommate_guest'
+ROOMMATE_GUEST_ALLOWED_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_current_time",
+        "web_search_summary",
+        "list_shared_files",
+        "read_project_document",
+        "search_project_knowledge",
+        "start_meeting",
+        "stop_meeting",
+    }
+)
+
 # Team-scoped tools allowed when a verified 'teammate' speaks
 TEAMMATE_VOICE_ALLOWED_TOOLS: frozenset[str] = frozenset(
     {
@@ -1319,6 +1361,7 @@ class VoiceLLMResult:
     detail_text: str | None = None
     selected_model: str = ""
     interaction_id: str | None = None
+    plan: dict[str, Any] | None = None
 
 
 class VoiceLLMAgent:
@@ -1357,6 +1400,8 @@ class VoiceLLMAgent:
         cad_fabricator: CADFabricator | None = None,
         robot_bridge: RobotBridge | None = None,
         app_settings_store: Any | None = None,
+        planner: TaskPlanner | None = None,
+        ntfy_bridge: Any | None = None,
         fallback_status: FallbackStatusTracker | None = None,
         api_counter: DailyApiCounter | None = None,
         cloud_timeout_seconds: float = CLOUD_TIMEOUT_SECONDS,
@@ -1399,9 +1444,14 @@ class VoiceLLMAgent:
         self.time_travel = time_travel_engine
         self.cad_fabricator = cad_fabricator
         self.app_settings = app_settings_store
+        self.ntfy_bridge = ntfy_bridge
         self._is_locked_fn = is_locked_fn or is_windows_locked
         self.safety_gate = SafetyGate(ALL_VOICE_TOOL_SPECS)
         self.confirmations = confirmation_manager or ConfirmationManager(ttl_seconds=60.0)
+        self.planner = planner or TaskPlanner(
+            max_steps=self.max_tool_steps,
+            available_tools=set(ALL_VOICE_TOOL_SPECS.keys()),
+        )
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -1485,6 +1535,16 @@ class VoiceLLMAgent:
             try:
                 if tool_name == "get_current_time":
                     output = get_current_time()
+                elif tool_name == "send_phone_alert":
+                    if self.ntfy_bridge is None:
+                        raise RuntimeError("ntfy Phone Alerts bridge is not configured.")
+                    output = await self.ntfy_bridge.publish(
+                        title=str(arguments.get("title") or "JARVIS Alert"),
+                        message=str(arguments.get("message") or ""),
+                        priority=arguments.get("priority", 3),
+                        tags=arguments.get("tags") if isinstance(arguments.get("tags"), list) else ["robot"],
+                        markdown=True,
+                    )
                 elif tool_name == "web_search_summary":
                     output = web_search_summary(
                         str(arguments.get("query", "")),
@@ -2087,6 +2147,205 @@ class VoiceLLMAgent:
         )
         return resp, None
 
+    async def plan_and_execute(
+        self,
+        user_text: str,
+        *,
+        session_id: str = "dashboard",
+        detected: LanguageCode | None = None,
+        tts_lang: str | None = None,
+        voice_mode: bool = True,
+        plan_json_override: str | None = None,
+    ) -> VoiceLLMResult:
+        """Whole Job Mode: Plan -> Execute -> Verify loop with live streaming and SafetyGate pauses."""
+        lang = detected or detect_language(user_text)
+        lang_code = tts_lang or to_sarvam_tts_language(lang)
+        goal = strip_planner_prefix(user_text)
+
+        llm_t0 = time.perf_counter()
+        raw_plan_json = plan_json_override
+        selected_model = select_gemini_model(
+            user_text,
+            fast_model=self.settings.gemini_model,
+            deep_model=getattr(self.settings, "gemini_deep_model", "gemini-3.6-flash"),
+        )
+
+        if raw_plan_json is None:
+            if self._client is None and not self.settings.gemini_api_key:
+                msg = "Whole Job Mode requires a configured AI model to generate a step plan."
+                return VoiceLLMResult(
+                    assistant_text=sanitize_spoken_reply(msg),
+                    detected_language=lang,
+                    language_code=lang_code,
+                    error=msg,
+                    offline_mode=True,
+                    provider="planner",
+                )
+            try:
+                client = self._get_client()
+                prompt = build_planner_prompt(
+                    goal,
+                    list(ALL_VOICE_TOOL_SPECS.keys()),
+                    max_steps=self.max_tool_steps,
+                )
+                resp, _ = await call_with_timeout_and_retry(
+                    lambda: self._invoke_gemini_turn(
+                        client=client,
+                        model=selected_model,
+                        user_text=prompt,
+                        system_instruction=VOICE_SYSTEM_INSTRUCTION,
+                        config={"system_instruction": VOICE_SYSTEM_INSTRUCTION},
+                        session_id=f"{session_id}:planner",
+                        store=False,
+                    ),
+                    timeout_seconds=self.cloud_timeout_seconds,
+                    max_retries=self.cloud_max_retries,
+                    should_retry=is_fallback_worthy_error,
+                    label="gemini.planner",
+                )
+                raw_plan_json = (
+                    getattr(resp, "text", None)
+                    or getattr(resp, "output_text", None)
+                    or ""
+                )
+            except Exception as exc:  # noqa: BLE001
+                err = f"Could not generate plan: {summarize_cloud_error(exc)}"
+                logger.warning("Planner LLM call failed: %s", exc)
+                return VoiceLLMResult(
+                    assistant_text=sanitize_spoken_reply(err),
+                    detected_language=lang,
+                    language_code=lang_code,
+                    error=err,
+                    llm_ms=round((time.perf_counter() - llm_t0) * 1000.0, 2),
+                    provider=selected_model or "planner",
+                )
+
+        try:
+            plan = self.planner.create_plan_from_json(
+                user_text,
+                raw_plan_json,
+                session_id=session_id,
+                max_steps=self.max_tool_steps,
+            )
+        except ValueError as exc:
+            err = f"Invalid plan generated: {exc}"
+            return VoiceLLMResult(
+                assistant_text=sanitize_spoken_reply(err),
+                detected_language=lang,
+                language_code=lang_code,
+                error=err,
+                llm_ms=round((time.perf_counter() - llm_t0) * 1000.0, 2),
+                provider=selected_model or "planner",
+            )
+
+        llm_ms = round((time.perf_counter() - llm_t0) * 1000.0, 2)
+        tool_t0 = time.perf_counter()
+
+        async def _verify_with_llm(completed_plan: TaskPlan) -> str | None:
+            if self._client is None and not self.settings.gemini_api_key:
+                return None
+            try:
+                client = self._get_client()
+                verify_prompt = build_verify_prompt(completed_plan)
+                resp, _ = await call_with_timeout_and_retry(
+                    lambda: self._invoke_gemini_turn(
+                        client=client,
+                        model=selected_model,
+                        user_text=verify_prompt,
+                        system_instruction=VOICE_SYSTEM_INSTRUCTION,
+                        config={"system_instruction": VOICE_SYSTEM_INSTRUCTION},
+                        session_id=f"{session_id}:planner_verify",
+                        store=False,
+                    ),
+                    timeout_seconds=self.cloud_timeout_seconds,
+                    max_retries=1,
+                    should_retry=is_fallback_worthy_error,
+                    label="gemini.planner_verify",
+                )
+                text = (
+                    getattr(resp, "text", None)
+                    or getattr(resp, "output_text", None)
+                    or ""
+                ).strip()
+                return sanitize_spoken_reply(text) if text else None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Planner self-check failed (using deterministic summary): %s", exc)
+                return None
+
+        executed_plan = await self.planner.execute_plan(
+            plan,
+            safety_gate=self.safety_gate,
+            execute_step=self.execute_tool,
+            verify_fn=_verify_with_llm,
+        )
+        tool_ms = round((time.perf_counter() - tool_t0) * 1000.0, 2)
+        plan_dict = executed_plan.to_dict()
+
+        tool_calls_out = [
+            {
+                "name": s.tool,
+                "args": dict(s.arguments),
+                "status": s.status,
+                "ok": s.status in {"Done", "Recovered"},
+                "output": s.output,
+                "error": s.error,
+                "fallback_used": s.fallback_used,
+                "fallback_tool": s.fallback_tool,
+            }
+            for s in executed_plan.steps
+        ]
+
+        if executed_plan.status == "waiting_for_approval" and executed_plan.active_approval_id:
+            waiting_step = next(
+                (s for s in executed_plan.steps if s.approval_id == executed_plan.active_approval_id),
+                None,
+            )
+            step_label = waiting_step.title if waiting_step else "next step"
+            step_tool = waiting_step.tool if waiting_step else "unknown"
+            step_args = dict(waiting_step.arguments) if waiting_step else {}
+            step_target = waiting_step.target if waiting_step else "pc"
+            spoken = f"Plan paused for your approval before step {waiting_step.index if waiting_step else ''}: {step_label}. Click Allow or Deny to continue."
+            return VoiceLLMResult(
+                assistant_text=sanitize_spoken_reply(spoken),
+                detected_language=lang,
+                language_code=lang_code,
+                tool_calls=tool_calls_out,
+                confirmation_required=True,
+                pending_confirmation={
+                    "kind": "plan_step",
+                    "confirmation_id": executed_plan.active_approval_id,
+                    "plan_id": executed_plan.plan_id,
+                    "tool_name": step_tool,
+                    "arguments": step_args,
+                    "target": step_target,
+                    "reason": f"Whole Job Mode step '{step_label}' requires approval.",
+                    "spoken_prompt": spoken,
+                    "ttl_seconds": 120.0,
+                },
+                llm_ms=llm_ms,
+                tool_ms=tool_ms,
+                provider=selected_model or "planner",
+                selected_model=selected_model,
+                plan=plan_dict,
+            )
+
+        final_answer = executed_plan.summary or format_final_plan_answer(executed_plan)
+        if voice_mode:
+            final_answer = sanitize_spoken_reply(final_answer)
+        return VoiceLLMResult(
+            assistant_text=final_answer,
+            detected_language=lang,
+            language_code=lang_code,
+            tool_calls=tool_calls_out,
+            error=None if executed_plan.status in {"completed", "cancelled"} else "One or more plan steps failed.",
+            llm_ms=llm_ms,
+            tool_ms=tool_ms,
+            provider=selected_model or "planner",
+            selected_model=selected_model,
+            estimated_tokens=estimate_tokens(user_text, final_answer),
+            plan=plan_dict,
+        )
+
     async def generate_reply(
         self,
         user_text: str,
@@ -2178,14 +2437,24 @@ class VoiceLLMAgent:
                 estimated_tokens=estimate_tokens(user_text, summary),
             )
 
-        # 2. Normal turn: use Gemini when configured, else route directly to Zero-Key local Ollama.
+        # 2. Multi-step Whole Job Mode ("Plan and do..." or clearly multi-step request)
         role = (speaker_role or "host").strip().lower()
+        if role == "host" and should_use_planner(user_text):
+            return await self.plan_and_execute(
+                user_text,
+                session_id=session_id,
+                detected=detected,
+                tts_lang=tts_lang,
+                voice_mode=voice_mode,
+            )
+
+        # 3. Normal turn: use Gemini when configured, else route directly to Zero-Key local Ollama.
         memory_context = ""
         if self.memory is not None:
             if role == "host":
                 memory_context = self.memory.format_memories_for_prompt(user_text, limit=8)
-            elif role == "teammate":
-                # Teammates ONLY receive scope='team' memories — personal memories never leak
+            elif role in {"teammate", "roommate_guest"}:
+                # Teammates & roommate_guest ONLY receive scope='team' memories — personal memories never leak
                 memory_context = self.memory.format_memories_for_prompt(user_text, limit=8, scope="team")
             # 'guest' receives ZERO stored memories
 
@@ -2285,7 +2554,7 @@ class VoiceLLMAgent:
                     fallback_res.assistant_text = status_entry.notice
                 return fallback_res
             err = f"Gemini error: {summarize_cloud_error(exc)}"
-            logger.warning("Gemini generate_content failed: %s", exc)
+            logger.warning("Gemini generate_content failed: %s", redact_secrets(str(exc)))
             return VoiceLLMResult(
                 assistant_text=sanitize_spoken_reply(err),
                 detected_language=detected,
@@ -2335,6 +2604,24 @@ class VoiceLLMAgent:
         for name, args in calls:
             if role == "guest" and name not in GUEST_ALLOWED_TOOLS:
                 msg = "Guest mode only allows general Q&A like time and web summaries."
+                return VoiceLLMResult(
+                    assistant_text=msg,
+                    detected_language=detected,
+                    language_code=tts_lang,
+                    tool_calls=[
+                        {
+                            "name": name,
+                            "args": args,
+                            "safety_level": ToolTier.CONFIRM_REQUIRED.value,
+                            "ok": False,
+                            "output": None,
+                            "error": msg,
+                        }
+                    ],
+                    error=msg,
+                )
+            if role == "roommate_guest" and name not in ROOMMATE_GUEST_ALLOWED_TOOLS:
+                msg = f"Roommate guest mode cannot execute '{name}'. Only SAFE general tools, shared ProjectFiles, and Meeting Scribe are allowed."
                 return VoiceLLMResult(
                     assistant_text=msg,
                     detected_language=detected,
@@ -2524,7 +2811,7 @@ class VoiceLLMAgent:
             )
             final_text = sanitize_spoken_reply(getattr(second_resp, "text", None) or "")
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Gemini follow-up formatting failed, using tool summary: %s", exc)
+            logger.warning("Gemini follow-up formatting failed, using tool summary: %s", redact_secrets(str(exc)))
         finally:
             llm_elapsed_ms += (time.perf_counter() - followup_t0) * 1000.0
 

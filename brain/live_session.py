@@ -215,7 +215,7 @@ async def run_gemini_live_bridge(
     """Connect bidirectionally via client.aio.live.connect(...) with 16kHz PCM audio."""
     cfg = settings or get_settings()
     client = genai_client or create_gemini_live_client(cfg)
-    live_model = model or cfg.gemini_model
+    live_model = model or getattr(cfg, "gemini_live_model", "gemini-live-1") or "gemini-live-1"
     live_cfg = config or {"response_modalities": ["AUDIO"]}
 
     received_chunks = 0

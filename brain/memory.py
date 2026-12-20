@@ -49,7 +49,17 @@ class MemoryStore:
                     category TEXT NOT NULL DEFAULT 'general',
                     scope TEXT NOT NULL DEFAULT 'personal',
                     owner_name TEXT NOT NULL DEFAULT 'host',
+                    pinned INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS reminder_feedback (
+                    reminder_key TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    dismiss_count INTEGER NOT NULL DEFAULT 0,
+                    priority_offset INTEGER NOT NULL DEFAULT 0,
+                    priority_level TEXT NOT NULL DEFAULT 'normal',
+                    last_dismissed_at TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS confirmations (
@@ -89,6 +99,8 @@ class MemoryStore:
                 self._conn.execute("ALTER TABLE facts ADD COLUMN scope TEXT NOT NULL DEFAULT 'personal'")
             if "owner_name" not in cols:
                 self._conn.execute("ALTER TABLE facts ADD COLUMN owner_name TEXT NOT NULL DEFAULT 'host'")
+            if "pinned" not in cols:
+                self._conn.execute("ALTER TABLE facts ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
 
             # FTS5 keyword index for crash-proof BM25 memory search
             self._conn.execute(
@@ -147,21 +159,28 @@ class MemoryStore:
         category: str = "general",
         scope: str = "personal",
         owner_name: str = "host",
+        pinned: bool | None = None,
     ) -> None:
         normalized_key = key.strip().lower()
         normalized_scope = scope.strip().lower()
         if normalized_scope not in {"personal", "team"}:
             raise ValueError("scope must be 'personal' or 'team'.")
         with self._lock, self._conn:
+            if pinned is None:
+                row = self._conn.execute("SELECT pinned FROM facts WHERE key = ?", (normalized_key,)).fetchone()
+                pin_val = int(row["pinned"]) if row else 0
+            else:
+                pin_val = 1 if pinned else 0
             self._conn.execute(
                 """
-                INSERT INTO facts (key, value, category, scope, owner_name, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO facts (key, value, category, scope, owner_name, pinned, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET
                     value = excluded.value,
                     category = excluded.category,
                     scope = excluded.scope,
                     owner_name = excluded.owner_name,
+                    pinned = excluded.pinned,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -170,6 +189,7 @@ class MemoryStore:
                     category.strip(),
                     normalized_scope,
                     owner_name.strip(),
+                    pin_val,
                     utc_now_iso(),
                 ),
             )
@@ -179,16 +199,26 @@ class MemoryStore:
                 (normalized_key, value.strip(), category.strip(), normalized_scope),
             )
 
+    def set_fact_pinned(self, key: str, pinned: bool) -> bool:
+        """Mark or unmark a fact as pinned so nightly cleanup never deletes it."""
+        normalized_key = key.strip().lower()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE facts SET pinned = ? WHERE key = ?",
+                (1 if pinned else 0, normalized_key),
+            )
+            return cur.rowcount > 0
+
     def get_fact(self, key: str, *, scope: str | None = None) -> dict[str, Any] | None:
         with self._lock:
             if scope is not None:
                 row = self._conn.execute(
-                    "SELECT key, value, category, scope, owner_name, updated_at FROM facts WHERE key = ? AND scope = ?",
+                    "SELECT key, value, category, scope, owner_name, pinned, updated_at FROM facts WHERE key = ? AND scope = ?",
                     (key.strip().lower(), scope.strip().lower()),
                 ).fetchone()
             else:
                 row = self._conn.execute(
-                    "SELECT key, value, category, scope, owner_name, updated_at FROM facts WHERE key = ?",
+                    "SELECT key, value, category, scope, owner_name, pinned, updated_at FROM facts WHERE key = ?",
                     (key.strip().lower(),),
                 ).fetchone()
         return dict(row) if row else None
@@ -219,7 +249,7 @@ class MemoryStore:
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = (
-            "SELECT key, value, category, scope, owner_name, updated_at "
+            "SELECT key, value, category, scope, owner_name, pinned, updated_at "
             f"FROM facts {where_sql} ORDER BY updated_at DESC LIMIT ?"
         )
         params.append(limit)
@@ -243,7 +273,7 @@ class MemoryStore:
                 if scope is not None:
                     rows = self._conn.execute(
                         """
-                        SELECT f.key, f.value, f.category, f.scope, f.owner_name, f.updated_at,
+                        SELECT f.key, f.value, f.category, f.scope, f.owner_name, f.pinned, f.updated_at,
                                bm25(facts_fts) AS rank_score
                         FROM facts_fts
                         JOIN facts f ON f.key = facts_fts.key
@@ -256,7 +286,7 @@ class MemoryStore:
                 else:
                     rows = self._conn.execute(
                         """
-                        SELECT f.key, f.value, f.category, f.scope, f.owner_name, f.updated_at,
+                        SELECT f.key, f.value, f.category, f.scope, f.owner_name, f.pinned, f.updated_at,
                                bm25(facts_fts) AS rank_score
                         FROM facts_fts
                         JOIN facts f ON f.key = facts_fts.key
@@ -509,6 +539,85 @@ class MemoryStore:
                     utc_now_iso(),
                 ),
             )
+
+    # --- Proactive Reminder Feedback ---
+
+    def record_reminder_dismissal(
+        self,
+        reminder_key: str,
+        title: str = "",
+        *,
+        threshold: int = 3,
+    ) -> dict[str, Any]:
+        """Increment dismissal count for a proactive reminder and lower priority after threshold."""
+        key = (reminder_key or "").strip().lower()
+        if not key:
+            raise ValueError("reminder_key cannot be empty.")
+        now_iso = utc_now_iso()
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT dismiss_count, title FROM reminder_feedback WHERE reminder_key = ?",
+                (key,),
+            ).fetchone()
+            new_count = (int(row["dismiss_count"]) if row else 0) + 1
+            eff_title = title.strip() or (str(row["title"]) if row else key)
+            if new_count >= max(2, threshold * 2):
+                level = "muted"
+                offset = -2
+            elif new_count >= max(1, threshold):
+                level = "low"
+                offset = -1
+            else:
+                level = "normal"
+                offset = 0
+            self._conn.execute(
+                """
+                INSERT INTO reminder_feedback (
+                    reminder_key, title, dismiss_count, priority_offset, priority_level, last_dismissed_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(reminder_key) DO UPDATE SET
+                    title = excluded.title,
+                    dismiss_count = excluded.dismiss_count,
+                    priority_offset = excluded.priority_offset,
+                    priority_level = excluded.priority_level,
+                    last_dismissed_at = excluded.last_dismissed_at
+                """,
+                (key, eff_title, new_count, offset, level, now_iso),
+            )
+            return {
+                "reminder_key": key,
+                "title": eff_title,
+                "dismiss_count": new_count,
+                "priority_offset": offset,
+                "priority_level": level,
+                "last_dismissed_at": now_iso,
+            }
+
+    def get_reminder_priority(self, reminder_key: str) -> dict[str, Any] | None:
+        key = (reminder_key or "").strip().lower()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reminder_feedback WHERE reminder_key = ?",
+                (key,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_reminder_feedback(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM reminder_feedback ORDER BY dismiss_count DESC, last_dismissed_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_reminder_priority(self, reminder_key: str, *, priority_level: str, priority_offset: int) -> bool:
+        key = (reminder_key or "").strip().lower()
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE reminder_feedback SET priority_level = ?, priority_offset = ? WHERE reminder_key = ?",
+                (priority_level, priority_offset, key),
+            )
+            return cur.rowcount > 0
 
     def get_tool_audit(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:

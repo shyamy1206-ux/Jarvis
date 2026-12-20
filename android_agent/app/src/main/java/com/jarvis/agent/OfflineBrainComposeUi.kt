@@ -63,7 +63,6 @@ fun OfflineBrainPanel(
     onQuickAction: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var promptText by remember { mutableStateOf("") }
     var noteInput by remember { mutableStateOf("") }
 
     val badgeBg = if (hybridState.isOnline) Color(0xFF14532D) else Color(0xFF78350F)
@@ -183,76 +182,49 @@ fun OfflineBrainPanel(
                 }
             }
 
-            // Prompt input + Send / Cancel
-            OutlinedTextField(
-                value = promptText,
-                onValueChange = { promptText = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Ask JARVIS (auto Online/Offline)") },
-                placeholder = { Text("e.g., set alarm 7:30 am, or ask a question") },
-                singleLine = false,
-                maxLines = 3
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(
-                    onClick = {
-                        val submitted = promptText.trim()
-                        if (submitted.isNotEmpty()) {
-                            onSendPrompt(submitted)
-                            promptText = ""
-                        }
-                    },
-                    enabled = promptText.isNotBlank() && !isStreaming,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(if (hybridState.isOnline) "Send (Online)" else "Send (Offline)")
-                }
-                if (isStreaming) {
-                    Button(
-                        onClick = onCancelReply,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
-                    ) {
-                        Text("Stop")
-                    }
-                }
-            }
-
-            // Safe Offline Quick Intents
+            // Safe Offline Quick Intents (clean 2x2 grid with full readable labels)
             Text(
                 text = "Safe Offline Intents",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold
             )
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedButton(
-                    onClick = { onQuickAction("open settings") },
-                    modifier = Modifier.weight(1f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Settings", fontSize = 11.sp, maxLines = 1)
+                    OutlinedButton(
+                        onClick = { onQuickAction("open settings") },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Open Settings", fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { onQuickAction("set alarm 7:00 am") },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("7 AM Alarm", fontSize = 12.sp, maxLines = 1)
+                    }
                 }
-                OutlinedButton(
-                    onClick = { onQuickAction("set alarm 7:00 am") },
-                    modifier = Modifier.weight(1f)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("7 AM Alarm", fontSize = 11.sp, maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = { onQuickAction("vibrate") },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Vibrate", fontSize = 11.sp, maxLines = 1)
-                }
-                OutlinedButton(
-                    onClick = { onQuickAction("silent") },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Silent", fontSize = 11.sp, maxLines = 1)
+                    OutlinedButton(
+                        onClick = { onQuickAction("vibrate") },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Vibrate", fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { onQuickAction("silent") },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Silent Mode", fontSize = 12.sp, maxLines = 1)
+                    }
                 }
             }
 

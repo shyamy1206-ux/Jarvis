@@ -21,9 +21,11 @@ class JarvisVoiceInteractionSessionService : VoiceInteractionSessionService() {
 class JarvisVoiceInteractionSession(context: Context) : VoiceInteractionSession(context) {
     override fun onShow(args: Bundle?, showFlags: Int) {
         super.onShow(args, showFlags)
+        JarvisConnectionService.wakeServiceNow(context)
         val launch = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(MainActivity.EXTRA_START_VOICE, true)
+            putExtra(MainActivity.EXTRA_WAKE_SERVICE, true)
         }
         context.startActivity(launch)
         hide()

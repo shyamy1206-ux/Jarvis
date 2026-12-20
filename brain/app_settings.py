@@ -11,6 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from brain.field_mode import build_qr_data_uri, detect_local_ip
+from brain.ntfy_bridge import (
+    DEFAULT_NTFY_SERVER_URL,
+    generate_ntfy_topic,
+    is_weak_ntfy_topic,
+    normalize_callback_base_url,
+    normalize_ntfy_server_url,
+)
 from brain.tts_stream import DEFAULT_V4_FLASH_SPEAKER, resolve_v4_flash_speaker
 from shared.app_paths import get_settings_path
 from shared.secrets_store import SecretsStore
@@ -18,6 +25,23 @@ from shared.secrets_store import SecretsStore
 logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_LIVE_MODEL = "gemini-live-1"
+DEFAULT_BROWSER_COMPUTER_USE_MODEL = "gemini-3.8-flash"
+_RETIRED_LIVE_PREFIXES = ("gemini-2.0", "gemini-2.5", "gemini-1.5", "gemini-1.0")
+
+
+def normalize_gemini_live_model(raw: str | None) -> str:
+    """Normalize configured Live model and reject retired Gemini 2.0/2.5 preview Live models."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return DEFAULT_GEMINI_LIVE_MODEL
+    lowered = cleaned.lower()
+    if any(lowered.startswith(prefix) for prefix in _RETIRED_LIVE_PREFIXES) or (
+        "preview" in lowered and "live" in lowered
+    ):
+        logger.warning("Replacing retired Gemini Live model '%s' with '%s'.", cleaned, DEFAULT_GEMINI_LIVE_MODEL)
+        return DEFAULT_GEMINI_LIVE_MODEL
+    return cleaned
 VALID_AI_MODES = frozenset({"cloud", "ollama"})
 VALID_LANGUAGES = frozenset({"en", "mr", "hi"})
 VALID_PERSONALITY_MODES = frozenset({"default", "study_buddy", "demo_mode"})
@@ -74,6 +98,21 @@ def _normalize_features(raw: Any) -> dict[str, bool]:
     return merged
 
 
+def _normalize_hhmm(raw: Any, default: str) -> str:
+    """Normalize an HH:MM 24-hour time string safely."""
+    text = str(raw or default).strip()
+    parts = text.split(":")
+    if len(parts) != 2:
+        return default
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        return default
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return f"{hour:02d}:{minute:02d}"
+    return default
+
+
 @dataclass
 class AppSettingsData:
     """Serializable user preferences saved in ``settings.json``."""
@@ -84,13 +123,26 @@ class AppSettingsData:
     sarvam_api_key: str = ""
     jarvis_auth_token: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_live_model: str = DEFAULT_GEMINI_LIVE_MODEL
     store_interactions: bool = True
+    experimental_browser_control: bool = False
+    browser_computer_use_model: str = DEFAULT_BROWSER_COMPUTER_USE_MODEL
     sarvam_tts_speaker: str = DEFAULT_V4_FLASH_SPEAKER
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
     preferred_languages: list[str] = field(default_factory=lambda: ["en", "mr", "hi"])
     personality_mode: str = "default"
     features: dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_FEATURE_TOGGLES))
+    proactive_briefing_enabled: bool = True
+    briefing_time: str = "08:00"
+    dnd_enabled: bool = True
+    dnd_start: str = "22:00"
+    dnd_end: str = "07:00"
+    ntfy_enabled: bool = False
+    ntfy_server_url: str = DEFAULT_NTFY_SERVER_URL
+    ntfy_topic: str = ""
+    ntfy_token: str = ""
+    ntfy_callback_base_url: str = ""
 
 
 class AppSettingsStore:
@@ -131,6 +183,8 @@ class AppSettingsStore:
             if not gemini_model or gemini_model == "gemini-2.5-flash":
                 gemini_model = DEFAULT_GEMINI_MODEL
 
+            gemini_live_model = normalize_gemini_live_model(raw.get("gemini_live_model"))
+
             self.data = AppSettingsData(
                 setup_completed=bool(raw.get("setup_completed", False)),
                 ai_brain_mode=ai_mode,
@@ -138,13 +192,29 @@ class AppSettingsStore:
                 sarvam_api_key=str(raw.get("sarvam_api_key") or "").strip(),
                 jarvis_auth_token=str(raw.get("jarvis_auth_token") or "").strip(),
                 gemini_model=gemini_model,
+                gemini_live_model=gemini_live_model,
                 store_interactions=bool(raw.get("store_interactions", True)),
+                experimental_browser_control=bool(raw.get("experimental_browser_control", False)),
+                browser_computer_use_model=(
+                    str(raw.get("browser_computer_use_model") or DEFAULT_BROWSER_COMPUTER_USE_MODEL).strip()
+                    or DEFAULT_BROWSER_COMPUTER_USE_MODEL
+                ),
                 sarvam_tts_speaker=resolve_v4_flash_speaker(raw.get("sarvam_tts_speaker")),
                 ollama_base_url=str(raw.get("ollama_base_url") or "http://localhost:11434").strip(),
                 ollama_model=str(raw.get("ollama_model") or "qwen2.5:7b").strip(),
                 preferred_languages=_normalize_languages(raw.get("preferred_languages")),
                 personality_mode=_normalize_personality(raw.get("personality_mode")),
                 features=_normalize_features(raw.get("features")),
+                proactive_briefing_enabled=bool(raw.get("proactive_briefing_enabled", True)),
+                briefing_time=_normalize_hhmm(raw.get("briefing_time"), "08:00"),
+                dnd_enabled=bool(raw.get("dnd_enabled", True)),
+                dnd_start=_normalize_hhmm(raw.get("dnd_start"), "22:00"),
+                dnd_end=_normalize_hhmm(raw.get("dnd_end"), "07:00"),
+                ntfy_enabled=bool(raw.get("ntfy_enabled", False)),
+                ntfy_server_url=normalize_ntfy_server_url(raw.get("ntfy_server_url")),
+                ntfy_topic=str(raw.get("ntfy_topic") or "").strip(),
+                ntfy_token=str(raw.get("ntfy_token") or "").strip(),
+                ntfy_callback_base_url=normalize_callback_base_url(raw.get("ntfy_callback_base_url")),
             )
             if self.secrets.keyring_active:
                 # Hydrate secrets from Windows Credential Manager (never stored on disk).
@@ -154,6 +224,10 @@ class AppSettingsStore:
                     self.data.sarvam_api_key = self.secrets.get_secret("SARVAM_API_KEY", fallback_env=False)
                 if not self.data.jarvis_auth_token:
                     self.data.jarvis_auth_token = self.secrets.get_secret("JARVIS_AUTH_TOKEN", fallback_env=False)
+                if not self.data.ntfy_topic:
+                    self.data.ntfy_topic = self.secrets.get_secret("NTFY_TOPIC", fallback_env=False)
+                if not self.data.ntfy_token:
+                    self.data.ntfy_token = self.secrets.get_secret("NTFY_TOKEN", fallback_env=False)
             return self.data
 
     def save(self) -> Path:
@@ -166,9 +240,13 @@ class AppSettingsStore:
                 self.secrets.set_secret("GEMINI_API_KEY", self.data.gemini_api_key)
                 self.secrets.set_secret("SARVAM_API_KEY", self.data.sarvam_api_key)
                 self.secrets.set_secret("JARVIS_AUTH_TOKEN", self.data.jarvis_auth_token)
+                self.secrets.set_secret("NTFY_TOPIC", self.data.ntfy_topic)
+                self.secrets.set_secret("NTFY_TOKEN", self.data.ntfy_token)
                 payload["gemini_api_key"] = ""
                 payload["sarvam_api_key"] = ""
                 payload["jarvis_auth_token"] = ""
+                payload["ntfy_topic"] = ""
+                payload["ntfy_token"] = ""
             tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
             tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
             tmp_path.replace(self.path)
@@ -224,8 +302,19 @@ class AppSettingsStore:
                 if model:
                     self.data.gemini_model = model
 
+            if "gemini_live_model" in patch:
+                self.data.gemini_live_model = normalize_gemini_live_model(patch["gemini_live_model"])
+
             if "store_interactions" in patch:
                 self.data.store_interactions = bool(patch["store_interactions"])
+
+            if "experimental_browser_control" in patch:
+                self.data.experimental_browser_control = bool(patch["experimental_browser_control"])
+
+            if "browser_computer_use_model" in patch:
+                cu_model = str(patch["browser_computer_use_model"] or "").strip()
+                if cu_model:
+                    self.data.browser_computer_use_model = cu_model
 
             if "sarvam_tts_speaker" in patch:
                 self.data.sarvam_tts_speaker = resolve_v4_flash_speaker(patch["sarvam_tts_speaker"])
@@ -253,6 +342,40 @@ class AppSettingsStore:
                         merged[key] = bool(patch["features"][key])
                 self.data.features = merged
 
+            if "proactive_briefing_enabled" in patch:
+                self.data.proactive_briefing_enabled = bool(patch["proactive_briefing_enabled"])
+            if "briefing_time" in patch:
+                self.data.briefing_time = _normalize_hhmm(patch["briefing_time"], self.data.briefing_time)
+            if "dnd_enabled" in patch:
+                self.data.dnd_enabled = bool(patch["dnd_enabled"])
+            if "dnd_start" in patch:
+                self.data.dnd_start = _normalize_hhmm(patch["dnd_start"], self.data.dnd_start)
+            if "dnd_end" in patch:
+                self.data.dnd_end = _normalize_hhmm(patch["dnd_end"], self.data.dnd_end)
+
+            if "ntfy_enabled" in patch:
+                self.data.ntfy_enabled = bool(patch["ntfy_enabled"])
+            if "ntfy_server_url" in patch:
+                self.data.ntfy_server_url = normalize_ntfy_server_url(patch["ntfy_server_url"])
+            if "ntfy_callback_base_url" in patch:
+                self.data.ntfy_callback_base_url = normalize_callback_base_url(patch["ntfy_callback_base_url"])
+
+            if patch.get("generate_ntfy_topic"):
+                self.data.ntfy_topic = generate_ntfy_topic()
+            elif patch.get("clear_ntfy_topic"):
+                self.data.ntfy_topic = ""
+            elif "ntfy_topic" in patch:
+                val = str(patch["ntfy_topic"] or "").strip()
+                if val and "•" not in val:
+                    self.data.ntfy_topic = val
+
+            if patch.get("clear_ntfy_token"):
+                self.data.ntfy_token = ""
+            elif "ntfy_token" in patch:
+                val = str(patch["ntfy_token"] or "").strip()
+                if val and "•" not in val:
+                    self.data.ntfy_token = val
+
         self.save()
         return self.data
 
@@ -275,21 +398,49 @@ class AppSettingsStore:
             cfg.ollama_model = data.ollama_model
         if data.gemini_model:
             cfg.gemini_model = data.gemini_model
+        if data.gemini_live_model and hasattr(cfg, "gemini_live_model"):
+            cfg.gemini_live_model = normalize_gemini_live_model(data.gemini_live_model)
         cfg.gemini_store_interactions = bool(data.store_interactions)
+        if hasattr(cfg, "experimental_browser_control"):
+            cfg.experimental_browser_control = bool(data.experimental_browser_control)
+        if data.browser_computer_use_model and hasattr(cfg, "browser_computer_use_model"):
+            cfg.browser_computer_use_model = data.browser_computer_use_model
         if data.sarvam_tts_speaker:
             cfg.sarvam_tts_speaker = resolve_v4_flash_speaker(data.sarvam_tts_speaker)
+        if hasattr(cfg, "ntfy_enabled"):
+            cfg.ntfy_enabled = bool(data.ntfy_enabled)
+        if hasattr(cfg, "ntfy_server_url") and data.ntfy_server_url:
+            cfg.ntfy_server_url = normalize_ntfy_server_url(data.ntfy_server_url)
+        if hasattr(cfg, "ntfy_topic") and data.ntfy_topic and (not prefer_env or not cfg.ntfy_topic):
+            cfg.ntfy_topic = data.ntfy_topic
+        if hasattr(cfg, "ntfy_token") and data.ntfy_token and (not prefer_env or not cfg.ntfy_token):
+            cfg.ntfy_token = data.ntfy_token
+        if hasattr(cfg, "ntfy_callback_base_url") and data.ntfy_callback_base_url:
+            cfg.ntfy_callback_base_url = normalize_callback_base_url(data.ntfy_callback_base_url)
 
     def to_public_dict(self, *, runtime_cfg: Any | None = None) -> dict[str, Any]:
         """Return a safe, dashboard-ready view of settings with masked secrets."""
         eff_gemini = self.data.gemini_api_key or (getattr(runtime_cfg, "gemini_api_key", "") if runtime_cfg else "")
         eff_sarvam = self.data.sarvam_api_key or (getattr(runtime_cfg, "sarvam_api_key", "") if runtime_cfg else "")
         eff_token = self.data.jarvis_auth_token or (getattr(runtime_cfg, "jarvis_auth_token", "") if runtime_cfg else "")
+        eff_ntfy_topic = self.data.ntfy_topic or (getattr(runtime_cfg, "ntfy_topic", "") if runtime_cfg else "")
+        eff_ntfy_token = self.data.ntfy_token or (getattr(runtime_cfg, "ntfy_token", "") if runtime_cfg else "")
+        eff_ntfy_server = normalize_ntfy_server_url(
+            self.data.ntfy_server_url or (getattr(runtime_cfg, "ntfy_server_url", "") if runtime_cfg else "")
+        )
+        eff_ntfy_cb = normalize_callback_base_url(
+            self.data.ntfy_callback_base_url or (getattr(runtime_cfg, "ntfy_callback_base_url", "") if runtime_cfg else "")
+        )
+        weak_topic, topic_warning = is_weak_ntfy_topic(eff_ntfy_topic) if eff_ntfy_topic else (False, "")
         return {
             "settings_path": str(self.path),
             "setup_completed": self.data.setup_completed,
             "ai_brain_mode": self.data.ai_brain_mode,
             "gemini_model": self.data.gemini_model or DEFAULT_GEMINI_MODEL,
+            "gemini_live_model": normalize_gemini_live_model(self.data.gemini_live_model),
             "store_interactions": bool(self.data.store_interactions),
+            "experimental_browser_control": bool(self.data.experimental_browser_control),
+            "browser_computer_use_model": self.data.browser_computer_use_model or DEFAULT_BROWSER_COMPUTER_USE_MODEL,
             "sarvam_tts_speaker": resolve_v4_flash_speaker(self.data.sarvam_tts_speaker),
             "ollama_base_url": self.data.ollama_base_url,
             "ollama_model": self.data.ollama_model,
@@ -302,6 +453,20 @@ class AppSettingsStore:
             "preferred_languages": list(self.data.preferred_languages),
             "personality_mode": self.data.personality_mode,
             "features": dict(self.data.features),
+            "proactive_briefing_enabled": bool(self.data.proactive_briefing_enabled),
+            "briefing_time": _normalize_hhmm(self.data.briefing_time, "08:00"),
+            "dnd_enabled": bool(self.data.dnd_enabled),
+            "dnd_start": _normalize_hhmm(self.data.dnd_start, "22:00"),
+            "dnd_end": _normalize_hhmm(self.data.dnd_end, "07:00"),
+            "ntfy_enabled": bool(self.data.ntfy_enabled),
+            "ntfy_server_url": eff_ntfy_server,
+            "ntfy_topic_set": bool(eff_ntfy_topic),
+            "ntfy_topic_masked": mask_secret(eff_ntfy_topic),
+            "ntfy_topic_weak": bool(weak_topic),
+            "ntfy_topic_warning": topic_warning,
+            "ntfy_token_set": bool(eff_ntfy_token),
+            "ntfy_token_masked": mask_secret(eff_ntfy_token),
+            "ntfy_callback_base_url": eff_ntfy_cb,
             "zero_env_ready": True,
         }
 

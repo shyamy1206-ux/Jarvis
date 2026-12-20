@@ -23,6 +23,8 @@ MANAGED_SECRET_NAMES: tuple[str, ...] = (
     "GEMINI_API_KEY",
     "SARVAM_API_KEY",
     "JARVIS_AUTH_TOKEN",
+    "NTFY_TOPIC",
+    "NTFY_TOKEN",
 )
 
 

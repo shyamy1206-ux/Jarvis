@@ -138,6 +138,7 @@
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="scope-tag" id="settingsSavedBadge">Saved Locally</span>
+            <button type="button" class="btn btn-outline" id="runSelfTestBtn">Run Self-Test</button>
             <button type="button" class="btn btn-outline" id="openWizardBtn">Setup Wizard</button>
             <button type="button" class="btn btn-primary" id="saveSettingsBtn">Save Settings</button>
           </div>
@@ -200,6 +201,10 @@
               <label class="settings-label" for="ollamaUrlInput">Ollama URL</label>
               <input type="text" id="ollamaUrlInput" placeholder="http://localhost:11434" />
             </div>
+          </div>
+          <div class="settings-field" style="margin-top:8px;">
+            <label class="settings-label" for="geminiLiveModelInput">Gemini Live Coach Model (Camera Eyes 1 FPS)</label>
+            <input type="text" id="geminiLiveModelInput" placeholder="gemini-live-1" />
           </div>
           <div class="lang-chip-group" id="ollamaPresetsGroup" style="margin-top:6px;">
             <button type="button" class="btn btn-outline btn-sm ollama-preset-btn" data-ollama-model="qwen2.5:3b" title="~3 GB RAM — fastest on CPU / low-RAM laptops">qwen2.5:3b (Fast • 3 GB)</button>
@@ -286,8 +291,12 @@
         <section class="card" id="memoryManagerCard">
           <div class="card-header">
             <h2>Memory Manager</h2>
-            <span class="muted" id="memoryWalBadge">WAL + FTS5</span>
+            <div style="display:flex;align-items:center;gap:8px;">
+              <button type="button" class="btn btn-outline btn-sm" id="memCleanupBtn">Clean Up Memory</button>
+              <span class="muted" id="memoryWalBadge">WAL + FTS5</span>
+            </div>
           </div>
+          <div id="memCleanupStatus" class="muted" style="font-size:12px;margin-bottom:8px;" hidden></div>
           <div class="settings-inline-fields" style="margin-bottom:8px;">
             <input type="text" id="memSearchInput" placeholder="Search saved memories (e.g. C++, project, notes)…" style="flex:1;" />
             <button type="button" class="btn btn-outline btn-sm" id="memSearchBtn">Search</button>
@@ -298,6 +307,30 @@
             <button type="button" class="btn btn-primary btn-sm" id="memSaveBtn">Save</button>
           </div>
           <div id="memListContainer" class="muted" style="max-height:220px;overflow:auto;font-size:13px;">Loading memories…</div>
+        </section>
+
+        <!-- Teachable Routines Card -->
+        <section class="card" id="routinesCard">
+          <div class="card-header">
+            <h2>Routines</h2>
+            <span class="muted" id="routinesCountBadge">0 saved</span>
+          </div>
+          <p class="muted" style="margin:0 0 8px;font-size:12px;">
+            Save multi-step routines in <code>scenes.json</code>. Risky steps always pause for your approval.
+          </p>
+          <div id="routinesStatusBanner" class="settings-status-banner" hidden role="status"></div>
+          <div class="settings-inline-fields" style="margin-bottom:6px;">
+            <input type="text" id="routineNameInput" placeholder="Routine name (e.g. Start Project Mode)" style="flex:1;" />
+            <input type="text" id="routineDescInput" placeholder="Description (optional)" style="flex:1;" />
+          </div>
+          <div class="settings-inline-fields" style="margin-bottom:8px;">
+            <textarea id="routineStepsInput" rows="3" placeholder='Steps JSON, e.g. [{"tool":"open_application","arguments":{"app_name":"vscode"},"target":"pc"}]' style="flex:1;font-family:monospace;font-size:12px;"></textarea>
+          </div>
+          <div style="display:flex;gap:8px;margin-bottom:10px;">
+            <button type="button" class="btn btn-primary btn-sm" id="routineSaveBtn">Save Routine</button>
+            <button type="button" class="btn btn-outline btn-sm" id="routineClearBtn">Clear</button>
+          </div>
+          <div id="routinesListContainer" class="muted" style="max-height:260px;overflow:auto;font-size:13px;">Loading routines…</div>
         </section>
 
         <!-- Feature Toggles Card -->
@@ -370,12 +403,165 @@
               </div>
               <input type="checkbox" class="ui-switch" id="storeInteractionsToggle" checked />
             </label>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Experimental Browser Control — Paid Gemini API Tier</div>
+                <div class="device-sub">OFF by default. Opens an isolated visible Chromium window (max 10 steps, approval required for forms, logins, and new domains).</div>
+              </div>
+              <input type="checkbox" class="ui-switch" id="experimentalBrowserControlToggle" />
+            </label>
+            <div class="toggle-row">
+              <div>
+                <div class="device-name">Browser Computer Use Model</div>
+                <div class="device-sub">Default <code>gemini-3.8-flash</code></div>
+              </div>
+              <input type="text" id="browserComputerUseModelInput" value="gemini-3.8-flash" aria-label="Browser Computer Use Model" />
+            </div>
+            <div class="toggle-row">
+              <div>
+                <div class="device-name">Browser Agent Emergency Stop</div>
+                <div class="device-sub">Immediately halts the sandboxed Playwright Chromium agent</div>
+              </div>
+              <button type="button" class="btn btn-deny" id="stopBrowserAgentBtn" style="font-weight:700;padding:10px 18px;">Stop Browser Agent</button>
+            </div>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Proactive Morning Briefing</div>
+                <div class="device-sub">Daily 30-second summary (max 5 bullets) without spam</div>
+              </div>
+              <input type="checkbox" class="ui-switch" id="proactiveBriefingToggle" checked />
+            </label>
+            <div class="toggle-row">
+              <div>
+                <div class="device-name">Morning Briefing Time</div>
+                <div class="device-sub">Default 08:00 AM</div>
+              </div>
+              <input type="time" id="briefingTimeInput" value="08:00" aria-label="Morning Briefing Time" />
+            </div>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Do Not Disturb (Quiet Hours)</div>
+                <div class="device-sub">Suppress spoken alerts late at night or during focus sessions</div>
+              </div>
+              <input type="checkbox" class="ui-switch" id="dndEnabledToggle" checked />
+            </label>
+            <div class="toggle-row">
+              <div>
+                <div class="device-name">DND Window</div>
+                <div class="device-sub">Start and end time (overnight supported)</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <input type="time" id="dndStartInput" value="22:00" aria-label="DND Start Time" />
+                <span class="muted">to</span>
+                <input type="time" id="dndEndInput" value="07:00" aria-label="DND End Time" />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ntfy Phone Alerts & 1-Tap Approvals Card -->
+        <section class="card" id="ntfyAlertsCard">
+          <div class="card-header">
+            <h2>ntfy Phone Alerts</h2>
+            <span class="scope-tag" id="ntfyStatusBadge">Off</span>
+          </div>
+          <p class="muted" style="margin:0 0 10px;">
+            Send instant alerts, morning briefings, files, and 1-tap Allow/Deny buttons to the
+            <code>ntfy</code> app on your phone. Off by default; never sends your master auth token.
+          </p>
+          <div class="toggle-list">
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Enable ntfy Phone Alerts</div>
+                <div class="device-sub">Push urgent nudges, briefings, and approval prompts</div>
+              </div>
+              <input type="checkbox" class="ui-switch" id="ntfyEnabledToggle" />
+            </label>
+          </div>
+          <div class="form-grid" style="display:grid;gap:10px;margin-top:10px;">
+            <label class="field-group">
+              <span class="device-name">Server URL</span>
+              <input type="url" id="ntfyServerUrlInput" value="https://ntfy.sh" placeholder="https://ntfy.sh" />
+            </label>
+            <label class="field-group">
+              <span class="device-name">Secret Topic <span class="muted" id="ntfyTopicMaskedHint"></span></span>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                <input type="password" id="ntfyTopicInput" placeholder="jarvis-..." autocomplete="off" style="flex:1;min-width:180px;" />
+                <button type="button" class="btn btn-secondary" id="ntfyGenerateTopicBtn">Generate Secret Topic</button>
+                <button type="button" class="btn btn-secondary" id="ntfyCopyTopicBtn">Copy URL</button>
+                <button type="button" class="btn btn-secondary" id="ntfyShowQrBtn">QR</button>
+              </div>
+              <div class="muted" id="ntfyTopicWarning" style="color:#b45309;font-size:0.85em;margin-top:4px;" hidden></div>
+            </label>
+            <div id="ntfyQrBox" style="display:none;align-items:center;gap:12px;padding:10px;border:1px solid rgba(148,163,184,0.3);border-radius:8px;">
+              <img id="ntfyQrImg" alt="ntfy subscription QR code" style="width:128px;height:128px;background:#fff;border-radius:6px;padding:4px;" />
+              <div class="muted" style="font-size:0.85em;">
+                Scan in your phone camera or <code>ntfy</code> app to subscribe to your private topic.
+                <div id="ntfySubscribeUrlText" style="word-break:break-all;margin-top:4px;"></div>
+              </div>
+            </div>
+            <label class="field-group">
+              <span class="device-name">Bearer Access Token <span class="muted" id="ntfyTokenMaskedHint">(optional)</span></span>
+              <input type="password" id="ntfyTokenInput" placeholder="Optional tk_... token for private/self-hosted ntfy" autocomplete="off" />
+            </label>
+            <label class="field-group">
+              <span class="device-name">Callback Base URL</span>
+              <input type="url" id="ntfyCallbackUrlInput" placeholder="https://my-laptop.tailnet.ts.net or http://192.168.1.x:8000" />
+              <span class="device-sub">Used for 1-tap Allow/Deny buttons (single-use 5-min tokens, never your master token).</span>
+            </label>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:4px;">
+              <button type="button" class="btn btn-primary" id="ntfyTestAlertBtn">Send Test Alert</button>
+              <span class="muted" id="ntfyFeedbackText" style="font-size:0.88em;"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- App Plug-ins (MCP) Card -->
+        <section class="card" id="mcpPluginsCard">
+          <div class="card-header">
+            <h2>App Plug-ins (MCP)</h2>
+            <span class="scope-tag" id="mcpPluginsSummary">0 enabled</span>
+          </div>
+          <p class="muted" style="margin:0 0 10px;">
+            Connect everyday apps like GitHub, Gmail, and Google Calendar from <code>mcp_servers.json</code>.
+            Read-only tools (<code>get_</code>, <code>list_</code>, <code>search_</code>, <code>read_</code>, <code>fetch_</code>) run automatically;
+            write actions always require confirmation.
+          </p>
+          <div id="mcpPluginsList" class="toggle-list">
+            <p class="empty-state">Loading configured plug-ins…</p>
           </div>
         </section>
       </div>
     </section>
 
     <div id="overviewView" class="overview-view">
+    <!-- Morning Briefing Card (Proactive 4-Decision Engine) -->
+    <section class="card briefing-card" id="briefingCard" aria-live="polite">
+      <div class="card-header">
+        <div>
+          <h2 id="briefingTitle">Morning Briefing</h2>
+          <p class="muted" id="briefingMeta" style="margin:2px 0 0;">Ready when you are — click Run Briefing Now for a smart summary.</p>
+        </div>
+        <div class="briefing-actions">
+          <span class="scope-tag" id="briefingQuietBadge" hidden>Quiet Hours</span>
+          <button type="button" class="btn btn-primary btn-sm" id="briefingPlayBtn">Play Voice Summary</button>
+          <button type="button" class="btn btn-outline btn-sm" id="briefingRunBtn">Run Briefing Now</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="briefingDismissBtn">Dismiss</button>
+        </div>
+      </div>
+      <div class="briefing-chips" id="briefingChips" hidden>
+        <span class="briefing-chip urgent" id="briefingUrgentChip">0 Urgent</span>
+        <span class="briefing-chip digest" id="briefingDigestChip">0 Digest</span>
+        <span class="briefing-chip draft" id="briefingDraftChip">0 Drafts</span>
+        <span class="briefing-chip silent" id="briefingSilentChip">0 Silent</span>
+      </div>
+      <ul class="briefing-bullets" id="briefingBullets"></ul>
+      <div class="briefing-drafts" id="briefingDrafts" hidden>
+        <div class="briefing-drafts-title">Quiet Drafts (no interruption)</div>
+        <div id="briefingDraftsList" class="briefing-drafts-list"></div>
+      </div>
+    </section>
+
     <!-- Clean 1-line Cloud-to-Ollama Fallback Notice -->
     <section class="card" id="brainNoticeBanner" hidden style="padding:10px 14px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;font-size:13px;" aria-live="polite">
       <span id="brainNoticeText"></span>
@@ -394,6 +580,23 @@
         <span class="count-badge urgent-badge" id="urgentAlertsCount">0</span>
       </div>
       <div id="urgentAlertsList" class="urgent-alerts-list"></div>
+    </section>
+
+    <!-- Multi-Step Task Planner ("Whole Job Mode") Live Checklist -->
+    <section class="card planner-card" id="plannerCard" hidden aria-live="polite">
+      <div class="card-header">
+        <div>
+          <h2 id="plannerTitle">Whole Job Plan</h2>
+          <p class="muted" id="plannerGoal" style="margin:2px 0 0;"></p>
+        </div>
+        <div class="planner-header-actions">
+          <span class="scope-tag" id="plannerProgress">0 / 0</span>
+          <span class="planner-status-badge" id="plannerStatusBadge">Running</span>
+          <button type="button" class="btn btn-deny" id="cancelPlanBtn">Cancel Plan</button>
+        </div>
+      </div>
+      <ol id="plannerStepsList" class="planner-steps-list"></ol>
+      <p class="planner-verify-note muted" id="plannerVerifyNote" hidden></p>
     </section>
 
     <!-- Clickable Approval Queue (shown prominently at top) -->

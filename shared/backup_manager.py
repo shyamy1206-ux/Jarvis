@@ -28,6 +28,9 @@ SECRET_SETTINGS_KEYS = frozenset(
         "gemini_api_key",
         "sarvam_api_key",
         "jarvis_auth_token",
+        "jarvis_guest_token",
+        "ntfy_token",
+        "hass_token",
     }
 )
 FORBIDDEN_ARCHIVE_NAMES = frozenset(

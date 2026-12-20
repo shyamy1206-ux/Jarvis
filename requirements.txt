@@ -30,7 +30,8 @@ Pillow>=10.4.0
 # --- Persistent Scheduler (Milestone 12) ---
 APScheduler>=3.11.0,<4.0.0
 
-# --- Plug-and-Play MCP Bridge (Milestone 13) ---
+# --- Plug-and-Play MCP Bridge & Client Manager (Milestone 13 / App Plug-ins) ---
+mcp>=2.0.0
 fastmcp>=2.0.0
 
 # --- Offline Speaker Recognition / Voice ID (Milestone 14) ---
@@ -41,7 +42,7 @@ sqlite-vec>=0.1.6
 watchdog>=5.0.0
 
 # --- LLM Router ---
-google-genai>=1.0.0
+google-genai>=2.7.0
 
 # --- Windows PC Control ---
 pywinauto>=0.6.8; sys_platform == "win32"

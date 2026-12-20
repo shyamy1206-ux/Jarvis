@@ -42,17 +42,33 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_START_VOICE = "com.jarvis.agent.extra.START_VOICE"
         const val EXTRA_WAKE_LAPTOP = "com.jarvis.agent.extra.WAKE_LAPTOP"
+        const val EXTRA_WAKE_SERVICE = "com.jarvis.agent.extra.WAKE_SERVICE"
     }
 
     private lateinit var apiClient: JarvisApiClient
     private lateinit var localBrainManager: LocalBrainManager
     private lateinit var hybridRouter: HybridRouter
+    private lateinit var pendingTaskQueue: PendingTaskQueueManager
+    private lateinit var liveCoachClient: LiveCoachClient
+    private var lastServiceConnected: Boolean = false
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var meetingRecording = false
 
     private var uiState by mutableStateOf(JarvisMainUiState())
     private var pendingCameraAction: (() -> Unit)? = null
+    private var pendingAudioAction: (() -> Unit)? = null
+
+    private val audioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            pendingAudioAction?.invoke()
+        } else {
+            uiState = uiState.copy(actionFeedback = "Microphone permission is required for Live Coach voice streaming.")
+        }
+        pendingAudioAction = null
+    }
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -96,6 +112,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         apiClient = JarvisApiClient()
+        pendingTaskQueue = PendingTaskQueueManager(SqlitePendingTaskStore(applicationContext))
+        liveCoachClient = LiveCoachClient()
         val prefs = encryptedPrefs()
         val initialServer = prefs.getString("server_url", "")
             ?.ifBlank { JarvisEndpoints.normalizeHttpBase(BuildConfig.DEFAULT_WS_URL).orEmpty() }
@@ -104,17 +122,27 @@ class MainActivity : ComponentActivity() {
         val initialDeviceId = prefs.getString("device_id", "android-phone-main").orEmpty()
             .ifBlank { "android-phone-main" }
         val initialMac = prefs.getString("pc_mac", "").orEmpty()
-        val initialOfflinePref = prefs.getBoolean("offline_brain_preferred", false)
+        val hasLocalModel = LocalModelStorage.resolveModelFile(applicationContext) != null
+        val initialOfflinePref = if (hasLocalModel) {
+            prefs.getBoolean("offline_brain_preferred", false)
+        } else {
+            false
+        }
+        val initialLiveModel = LiveCoachConfig.normalizeModel(
+            prefs.getString("gemini_live_model", LiveCoachConfig.DEFAULT_MODEL)
+        )
 
         uiState = uiState.copy(
             serverUrl = initialServer,
             authToken = initialToken,
             deviceId = initialDeviceId,
             pcMacAddress = initialMac,
-            offlineBrainPreferred = initialOfflinePref
+            offlineBrainPreferred = initialOfflinePref,
+            geminiLiveModel = initialLiveModel
         )
 
         initHybridRouter()
+        observeConnectionForTaskReplay()
         requestNotificationPermissionIfNeeded()
 
         setContent {
@@ -124,6 +152,8 @@ class MainActivity : ComponentActivity() {
             val activeModelPath by localBrainManager.activeModelPath.collectAsState()
             val activeBackend by localBrainManager.activeBackend.collectAsState()
             val engineError by localBrainManager.lastError.collectAsState()
+            val liveCoachState by liveCoachClient.state.collectAsState()
+            val pendingTasks by pendingTaskQueue.tasks.collectAsState()
 
             val effectiveOrb = when {
                 connState.isPaused -> VoiceOrbMode.PAUSED
@@ -139,6 +169,8 @@ class MainActivity : ComponentActivity() {
                     activeModelPath = activeModelPath,
                     activeBackend = activeBackend,
                     localUiError = uiState.localUiError ?: engineError,
+                    liveCoachState = liveCoachState,
+                    pendingLaptopTasks = pendingTasks,
                     orbMode = effectiveOrb
                 ),
                 onSelectTab = { tab ->
@@ -162,6 +194,17 @@ class MainActivity : ComponentActivity() {
                 },
                 onVisionQuestionChange = { q -> uiState = uiState.copy(visionQuestion = q) },
                 onAskVision = { analyzeCapturedPhoto() },
+                onToggleLiveCoach = { toggleLiveCoach() },
+                onLiveCoachFrame = { jpeg -> liveCoachClient.sendCameraFrameJpeg(jpeg) },
+                onLiveCoachBargeIn = { liveCoachClient.triggerBargeIn() },
+                onReplayPendingTasks = { flushPendingLaptopTasks() },
+                onRemovePendingTask = { id -> pendingTaskQueue.remove(id) },
+                onClearPendingTasks = { pendingTaskQueue.clearAll() },
+                onUpdateLiveModel = { rawModel ->
+                    val safe = LiveCoachConfig.normalizeModel(rawModel)
+                    encryptedPrefs().edit().putString("gemini_live_model", safe).apply()
+                    uiState = uiState.copy(geminiLiveModel = safe)
+                },
                 onOpenQrScanner = {
                     withCameraPermission {
                         uiState = uiState.copy(showQrScanner = true)
@@ -187,6 +230,7 @@ class MainActivity : ComponentActivity() {
                 },
                 onConnectService = { startConnectionService() },
                 onDisconnectService = { stopConnectionService() },
+                onTestConnection = { url, token -> testConnection(url, token) },
                 onTogglePauseService = { togglePauseService() },
                 onOpenAccessibilitySettings = {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -195,8 +239,16 @@ class MainActivity : ComponentActivity() {
                     startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 },
                 onToggleOfflineBrain = { enabled ->
-                    encryptedPrefs().edit().putBoolean("offline_brain_preferred", enabled).apply()
-                    uiState = uiState.copy(offlineBrainPreferred = enabled)
+                    val hasModel = LocalModelStorage.resolveModelFile(applicationContext) != null
+                    if (enabled && !hasModel) {
+                        uiState = uiState.copy(
+                            offlineBrainPreferred = false,
+                            localUiError = "No .litertlm model file found. Place one in app storage before enabling Offline Phone Brain Mode."
+                        )
+                    } else {
+                        encryptedPrefs().edit().putBoolean("offline_brain_preferred", enabled).apply()
+                        uiState = uiState.copy(offlineBrainPreferred = enabled, localUiError = null)
+                    }
                 },
                 onLoadLocalModel = { loadLocalModelFromAppStorage() },
                 onRefreshHybridMode = {
@@ -235,6 +287,11 @@ class MainActivity : ComponentActivity() {
 
     private fun handleLaunchIntent(launchIntent: Intent?) {
         if (launchIntent == null) return
+        if (launchIntent.getBooleanExtra(EXTRA_WAKE_SERVICE, false)) {
+            launchIntent.removeExtra(EXTRA_WAKE_SERVICE)
+            JarvisConnectionService.wakeServiceNow(this)
+            flushPendingLaptopTasks()
+        }
         if (launchIntent.getBooleanExtra(EXTRA_START_VOICE, false)) {
             launchIntent.removeExtra(EXTRA_START_VOICE)
             uiState = uiState.copy(selectedTab = JarvisTab.HOME)
@@ -260,6 +317,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         networkCallback = null
+        if (::liveCoachClient.isInitialized) {
+            liveCoachClient.stop()
+        }
         if (::localBrainManager.isInitialized) {
             localBrainManager.close()
         }
@@ -361,16 +421,70 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun detectPromptLanguage(text: String): String {
+        val hasDevanagari = text.any { it in '\u0900'..'\u097F' }
+        if (!hasDevanagari) return "en"
+        val marathiMarkers = listOf("आहे", "नाही", "करा", "कसे", "माझं", "माझे", "तुम्ही", "मला", "काय", "हो", "पाहिजे", "ळ")
+        return if (marathiMarkers.any { text.contains(it) }) "mr" else "hi"
+    }
+
+    private fun testConnection(rawUrl: String, rawToken: String) {
+        val cleanUrl = JarvisEndpoints.normalizeHttpBase(rawUrl)
+        if (cleanUrl == null) {
+            uiState = uiState.copy(
+                isTestingConnection = false,
+                connectionTestOk = false,
+                connectionTestStatus = "Enter a valid Server URL (e.g. http://192.168.1.42:8000)."
+            )
+            return
+        }
+        uiState = uiState.copy(
+            isTestingConnection = true,
+            connectionTestOk = null,
+            connectionTestStatus = "Testing connection…"
+        )
+        lifecycleScope.launch {
+            val res = apiClient.runSystemCheck(cleanUrl, rawToken.trim())
+            res.onSuccess { summary ->
+                uiState = uiState.copy(
+                    isTestingConnection = false,
+                    connectionTestOk = true,
+                    connectionTestStatus = "Connected: $summary"
+                )
+            }.onFailure { exc ->
+                uiState = uiState.copy(
+                    isTestingConnection = false,
+                    connectionTestOk = false,
+                    connectionTestStatus = "Could not connect: ${exc.message ?: "Laptop unreachable"}"
+                )
+            }
+        }
+    }
+
     private fun sendPrompt(prompt: String) {
+        val detectedLang = detectPromptLanguage(prompt)
+        val userBubble = ChatMessage(text = prompt, isUser = true, language = detectedLang)
         uiState = uiState.copy(
             lastUserTranscript = prompt,
             lastAssistantReply = "",
+            lastLanguage = detectedLang,
+            chatMessages = (uiState.chatMessages + userBubble).takeLast(30),
             localUiError = null,
             isSendingPrompt = true,
             orbMode = VoiceOrbMode.THINKING
         )
         lifecycleScope.launch {
             try {
+                if (!uiState.offlineBrainPreferred && uiState.serverUrl.isBlank()) {
+                    val guideMsg = "Not connected to your laptop yet. Tap the red banner above or open Settings to scan the QR code and pair."
+                    uiState = uiState.copy(
+                        lastAssistantReply = guideMsg,
+                        chatMessages = (uiState.chatMessages + ChatMessage(text = guideMsg, isUser = false, language = detectedLang)).takeLast(30),
+                        localUiError = null
+                    )
+                    return@launch
+                }
+
                 if (!uiState.offlineBrainPreferred && uiState.serverUrl.isNotBlank()) {
                     val remote = apiClient.sendCommand(
                         rawServerUrl = uiState.serverUrl,
@@ -379,9 +493,12 @@ class MainActivity : ComponentActivity() {
                         sessionId = uiState.deviceId
                     )
                     if (remote.ok) {
+                        val replyLang = remote.language.ifBlank { detectedLang }
+                        val replyText = remote.replyText.ifBlank { "Done." }
                         uiState = uiState.copy(
-                            lastAssistantReply = remote.replyText,
-                            lastLanguage = remote.language,
+                            lastAssistantReply = replyText,
+                            lastLanguage = replyLang,
+                            chatMessages = (uiState.chatMessages + ChatMessage(text = replyText, isUser = false, language = replyLang)).takeLast(30),
                             localUiError = remote.error,
                             isSendingPrompt = false,
                             orbMode = VoiceOrbMode.IDLE
@@ -389,11 +506,33 @@ class MainActivity : ComponentActivity() {
                         if (remote.confirmationRequired) {
                             refreshApprovals()
                         }
+                        flushPendingLaptopTasks()
+                        return@launch
+                    } else if (PendingTaskQueueManager.isPcUnreachableError(remote.error)) {
+                        pendingTaskQueue.enqueue(
+                            commandText = prompt,
+                            sessionId = uiState.deviceId,
+                            lastError = remote.error
+                        )
+                        uiState = uiState.copy(
+                            actionFeedback = STATUS_QUEUED_PC_ASLEEP,
+                            lastAssistantReply = STATUS_QUEUED_PC_ASLEEP,
+                            chatMessages = (uiState.chatMessages + ChatMessage(text = STATUS_QUEUED_PC_ASLEEP, isUser = false, language = detectedLang)).takeLast(30),
+                            localUiError = null
+                        )
+                        return@launch
+                    } else {
+                        val errReply = "Could not reach laptop: ${remote.error ?: "check URL and token in Settings"}"
+                        uiState = uiState.copy(
+                            lastAssistantReply = errReply,
+                            chatMessages = (uiState.chatMessages + ChatMessage(text = errReply, isUser = false, language = detectedLang)).takeLast(30),
+                            localUiError = remote.error
+                        )
                         return@launch
                     }
                 }
 
-                // Fallback cleanly to HybridRouter / Offline Phone Brain
+                // Fallback cleanly to HybridRouter / Offline Phone Brain when explicitly enabled
                 val outcome = hybridRouter.routeCommand(
                     text = prompt,
                     sessionId = uiState.deviceId,
@@ -403,8 +542,12 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 )
+                val finalReply = outcome.replyText.ifBlank {
+                    outcome.error ?: "Offline Phone Brain has no model loaded. Connect to your laptop in Settings."
+                }
                 uiState = uiState.copy(
-                    lastAssistantReply = outcome.replyText.ifBlank { uiState.lastAssistantReply },
+                    lastAssistantReply = finalReply,
+                    chatMessages = (uiState.chatMessages + ChatMessage(text = finalReply, isUser = false, language = detectedLang)).takeLast(30),
                     localUiError = outcome.error
                 )
             } finally {
@@ -561,6 +704,62 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun withAudioPermission(onGranted: () -> Unit) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            onGranted()
+        } else {
+            pendingAudioAction = onGranted
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun toggleLiveCoach() {
+        if (liveCoachClient.state.value.isActive) {
+            liveCoachClient.stop()
+            return
+        }
+        withCameraPermission {
+            withAudioPermission {
+                liveCoachClient.start(
+                    rawServerUrl = uiState.serverUrl,
+                    authToken = uiState.authToken,
+                    model = uiState.geminiLiveModel,
+                    enableMicCapture = true
+                )
+            }
+        }
+    }
+
+    private fun observeConnectionForTaskReplay() {
+        lifecycleScope.launch {
+            JarvisConnectionService.state.collect { connState ->
+                if (connState.isConnected && !lastServiceConnected) {
+                    flushPendingLaptopTasks()
+                }
+                lastServiceConnected = connState.isConnected
+            }
+        }
+    }
+
+    private fun flushPendingLaptopTasks() {
+        if (uiState.serverUrl.isBlank() || pendingTaskQueue.tasks.value.isEmpty()) return
+        lifecycleScope.launch {
+            val summary = pendingTaskQueue.replayPendingTasks { task ->
+                apiClient.sendCommand(
+                    rawServerUrl = uiState.serverUrl,
+                    authToken = uiState.authToken,
+                    text = task.commandText,
+                    sessionId = task.sessionId
+                )
+            }
+            if (summary.completed > 0) {
+                uiState = uiState.copy(
+                    actionFeedback = "Ran ${summary.completed} queued laptop task(s)."
+                )
+            }
+        }
+    }
+
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -609,7 +808,10 @@ class MainActivity : ComponentActivity() {
         connectivityManager = cm
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                lifecycleScope.launch { hybridRouter.refreshConnectivityAndSync() }
+                lifecycleScope.launch {
+                    hybridRouter.refreshConnectivityAndSync()
+                    flushPendingLaptopTasks()
+                }
             }
 
             override fun onLost(network: Network) {

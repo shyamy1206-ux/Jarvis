@@ -73,9 +73,20 @@ static void hapticPulse(uint16_t onMs, uint16_t offMs = 0, uint8_t count = 1) {
     }
 }
 
-static void hapticRecordStart() { hapticPulse(80, 0, 1); }      // 1 short buzz
-static void hapticReplyStart()  { hapticPulse(40, 60, 2); }     // 2 tiny buzzes
-static void hapticError()       { hapticPulse(450, 0, 1); }     // 1 long buzz
+// Screen-free haptic feedback patterns (Wave 3):
+//   - Listening started:        1 short buzz   (90 ms)
+//   - Task completed:           2 quick buzzes (65 ms ON, 70 ms OFF, x2)
+//   - Approval required:        1 long buzz    (500 ms)
+//   - Wi-Fi / server offline:   3 rapid buzzes (50 ms ON, 50 ms OFF, x3)
+static void hapticListeningStarted() { hapticPulse(90, 0, 1); }     // 1 short buzz
+static void hapticTaskCompleted()    { hapticPulse(65, 70, 2); }    // 2 quick buzzes
+static void hapticApprovalRequired() { hapticPulse(500, 0, 1); }    // 1 long buzz
+static void hapticOffline()          { hapticPulse(50, 50, 3); }    // 3 rapid buzzes
+
+// Backward-compatible aliases kept for existing firmware tests
+static void hapticRecordStart() { hapticListeningStarted(); }
+static void hapticReplyStart()  { hapticTaskCompleted(); }
+static void hapticError()       { hapticApprovalRequired(); }
 
 // ---------------- I2S Setup & Click-Free Isolation ----------------
 
@@ -238,6 +249,19 @@ static void handleWsEvent(WStype_t type, uint8_t* payload, size_t length) {
                 hapticError();
                 return;
             }
+            if (strcmp(respType, "approval_required") == 0 || doc["confirmation_required"].as<bool>()) {
+                Serial.println("[WS] Approval required on phone/PC");
+                hapticApprovalRequired();
+            } else if (strcmp(respType, "offline") == 0) {
+                Serial.println("[WS] Server/Wi-Fi offline");
+                hapticOffline();
+                return;
+            } else if (strcmp(respType, "task_completed") == 0 || strcmp(respType, "voice_response") == 0) {
+                const char* errText = doc["error"] | "";
+                if (strlen(errText) == 0 && !doc["audio_base64"].is<const char*>()) {
+                    hapticTaskCompleted();
+                }
+            }
             const char* audioB64 = doc["audio_base64"];
             if (audioB64 && strlen(audioB64) > 0) {
                 size_t b64Len = strlen(audioB64);
@@ -310,7 +334,7 @@ static bool parseMacBytes(const char* macStr, uint8_t out[6]) {
 
 static bool wake_laptop() {
     if (!connectWiFi()) {
-        hapticError();
+        hapticOffline();
         return false;
     }
 
@@ -369,7 +393,7 @@ static bool wake_laptop() {
     }
 
     Serial.println("[WoL] Timed out waiting for PC /health");
-    hapticError();
+    hapticOffline();
     return false;
 }
 
@@ -379,7 +403,7 @@ static void networkTask(void* _param) {
     static String authHeader = String("Authorization: Bearer ") + JARVIS_AUTH_TOKEN;
 
     if (!connectWiFi()) {
-        hapticError();
+        hapticOffline();
     }
 
     g_webSocket.setExtraHeaders(authHeader.c_str());
@@ -409,7 +433,7 @@ static void networkTask(void* _param) {
         if (xQueueReceive(g_txQueue, &txJob, 0) == pdTRUE && txJob.length > 0) {
             if (!g_wsConnected) {
                 Serial.println("[WS] Cannot send audio — server unreachable");
-                hapticError();
+                hapticOffline();
             } else {
                 // Stream raw 16kHz 16-bit mono PCM binary frame directly to /ws/voice
                 xSemaphoreTake(g_bufMutex, portMAX_DELAY);
@@ -480,7 +504,7 @@ static void audioTask(void* _param) {
                 g_wakeRequested = true;
             } else if (recordedBytes >= 3200) { // Ignore tiny accidental clicks (<100ms)
                 if (!g_wsConnected || g_wifiFailed) {
-                    hapticError();
+                    hapticOffline();
                 } else {
                     AudioJob txJob{recordedBytes};
                     xQueueOverwrite(g_txQueue, &txJob);

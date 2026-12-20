@@ -188,6 +188,24 @@ def build_approval_preview(
         exact_target = str(args.get("key") or args.get("name") or "").strip()
         change_summary = f"Remove saved item '{exact_target}'."
         reversible = False
+    elif low.startswith("mcp_"):
+        if args:
+            rendered_args = []
+            for k, v in args.items():
+                key_str = str(k)
+                if re.search(r"(token|secret|password|passwd|api_?key|authorization|bearer|cookie|credential)", key_str, re.I):
+                    rendered_args.append(f"{key_str}=[REDACTED]")
+                else:
+                    val_str = str(v).replace("\n", " ").strip()
+                    if len(val_str) > 200:
+                        val_str = val_str[:197] + "..."
+                    rendered_args.append(f"{key_str}={val_str}")
+            exact_target = ", ".join(rendered_args)
+            change_summary = reason.strip() or f"Run {tname} with {exact_target}"
+        else:
+            exact_target = tname
+            change_summary = reason.strip() or f"Run {tname} with no arguments."
+        reversible = False
     elif args:
         first_val = next((str(v) for v in args.values() if str(v).strip()), "")
         exact_target = first_val[:300]

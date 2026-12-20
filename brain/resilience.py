@@ -14,6 +14,7 @@ Provides:
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import datetime as dt
 import inspect
 import logging
@@ -248,7 +249,7 @@ class DailyApiCounter:
 
     def _ensure_schema(self) -> None:
         try:
-            with self._lock, self._connect() as conn:
+            with self._lock, closing(self._connect()) as conn:
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS api_usage_daily (
@@ -268,7 +269,7 @@ class DailyApiCounter:
         day = day_iso or dt.date.today().isoformat()
         prov = (provider or "gemini").strip().lower()
         try:
-            with self._lock, self._connect() as conn:
+            with self._lock, closing(self._connect()) as conn:
                 conn.execute(
                     """
                     INSERT INTO api_usage_daily (day_iso, provider, call_count)
@@ -300,7 +301,7 @@ class DailyApiCounter:
     def get_today_counts(self, *, day_iso: str | None = None) -> dict[str, int]:
         day = day_iso or dt.date.today().isoformat()
         try:
-            with self._lock, self._connect() as conn:
+            with self._lock, closing(self._connect()) as conn:
                 rows = conn.execute(
                     "SELECT provider, call_count FROM api_usage_daily WHERE day_iso = ?",
                     (day,),

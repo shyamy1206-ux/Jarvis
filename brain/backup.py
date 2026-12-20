@@ -12,7 +12,10 @@ logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 DEFAULT_KEEP_BACKUPS = 7
-FORBIDDEN_BACKUP_NAMES = frozenset({".env", ".env.local", ".env.production", "config.h", "credentials.json"})
+FORBIDDEN_BACKUP_NAMES = frozenset(
+    {".env", ".env.local", ".env.production", "config.h", "credentials.json", "keystore.properties"}
+)
+FORBIDDEN_BACKUP_SUFFIXES = (".jks", ".keystore", ".pem", ".key")
 
 
 def create_backup_zip(
@@ -41,7 +44,11 @@ def create_backup_zip(
         for item in candidates:
             fp = Path(item)
             name_lower = fp.name.lower()
-            if name_lower in FORBIDDEN_BACKUP_NAMES or name_lower.startswith(".env"):
+            if (
+                name_lower in FORBIDDEN_BACKUP_NAMES
+                or name_lower.startswith(".env")
+                or name_lower.endswith(FORBIDDEN_BACKUP_SUFFIXES)
+            ):
                 skipped_secrets.append(fp.name)
                 continue
             if not fp.is_file():
