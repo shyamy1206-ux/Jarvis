@@ -816,7 +816,7 @@ async def run_self_test_async(
     out_path = Path(report_path) if report_path else DEFAULT_REPORT_PATH
     judge_settings = Settings()
 
-    with tempfile.TemporaryDirectory(prefix="jarvis_selftest_") as tmp_dir_str:
+    with tempfile.TemporaryDirectory(prefix="jarvis_selftest_", ignore_cleanup_errors=True) as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
         results: list[SelfTestCaseResult] = []
         for case in cases:
@@ -828,6 +828,9 @@ async def run_self_test_async(
                     judge_settings=judge_settings,
                 )
             )
+        import gc
+
+        gc.collect()
 
     total = len(results)
     passed_count = sum(1 for r in results if r.passed)
