@@ -13,7 +13,7 @@ from pc_agent.safety import verify_local_execution_allowed
 from pc_agent.session import LOCKED_USER_MESSAGE, is_tool_blocked_while_locked, is_windows_locked
 from pc_agent.tools import apps, browser, file_share, gui, serial_lab, study_helper, system
 from shared.protocol import ToolExecutionRequest, ToolExecutionResult
-from shared.safety import check_permanent_denylist
+from shared.safety import check_permanent_denylist, revalidate_tool_arguments
 
 APP_ALIASES = apps.APP_CONFIG_MAP
 
@@ -87,6 +87,17 @@ class WindowsToolExecutor:
                 duration_ms=round((time.perf_counter() - started) * 1000, 2),
             )
 
+        valid_args, invalid_reason = revalidate_tool_arguments(request.tool_name, request.arguments)
+        if not valid_args:
+            return ToolExecutionResult(
+                request_id=request.request_id,
+                tool_name=request.tool_name,
+                ok=False,
+                output=None,
+                error=invalid_reason,
+                device_id=self.device_id,
+            )
+
         handlers = {
             # Milestone 2 canonical tool names
             "open_application": lambda a, _t: apps.open_application(str(a.get("app_name", ""))),
@@ -97,7 +108,10 @@ class WindowsToolExecutor:
             "set_brightness": lambda a, t: system.set_brightness(int(a.get("level", 50)), timeout=t),
             "run_powershell": lambda a, t: system.run_powershell(str(a.get("command", "")), timeout=t),
             "lock_or_shutdown": lambda a, t: system.lock_or_shutdown(str(a.get("action", "")), timeout=t),
-            "delete_file": lambda a, _t: system.delete_file(str(a.get("path", ""))),
+            "delete_file": lambda a, _t: system.delete_file(
+                str(a.get("path", "")),
+                allow_permanent_fallback=bool(a.get("allow_permanent_fallback", False) or request.confirmed),
+            ),
             "browser_open_url": lambda a, _t: browser.open_url(str(a.get("url", ""))),
             "browser_search": lambda a, _t: browser.search_browser(
                 str(a.get("query", "")), engine=str(a.get("engine", "google"))
@@ -165,7 +179,10 @@ class WindowsToolExecutor:
                 str(a.get("text", "")), press_enter=bool(a.get("press_enter", False))
             ),
             "pc_run_powershell": lambda a, t: system.run_powershell(str(a.get("command", "")), timeout=t),
-            "pc_delete_file": lambda a, _t: system.delete_file(str(a.get("path", ""))),
+            "pc_delete_file": lambda a, _t: system.delete_file(
+                str(a.get("path", "")),
+                allow_permanent_fallback=bool(a.get("allow_permanent_fallback", False) or request.confirmed),
+            ),
             "pc_send_email": self._send_email,
             "pc_shutdown_or_restart": lambda a, t: system.lock_or_shutdown(str(a.get("mode", "")), timeout=t),
         }

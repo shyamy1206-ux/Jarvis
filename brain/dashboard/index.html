@@ -272,6 +272,32 @@
             <button type="button" class="btn btn-secondary" id="checkUpdatesBtn">Check for Updates</button>
             <span class="muted" id="updateStatusText">Version 1.0.0</span>
           </div>
+          <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-outline btn-sm" id="exportBackupBtn">Export Brain Backup (.zip)</button>
+            <label class="btn btn-outline btn-sm" style="cursor:pointer;">
+              Restore Backup
+              <input type="file" id="restoreBackupInput" accept=".zip" hidden />
+            </label>
+            <span class="muted" id="backupStatusText"></span>
+          </div>
+        </section>
+
+        <!-- Memory Manager Card -->
+        <section class="card" id="memoryManagerCard">
+          <div class="card-header">
+            <h2>Memory Manager</h2>
+            <span class="muted" id="memoryWalBadge">WAL + FTS5</span>
+          </div>
+          <div class="settings-inline-fields" style="margin-bottom:8px;">
+            <input type="text" id="memSearchInput" placeholder="Search saved memories (e.g. C++, project, notes)…" style="flex:1;" />
+            <button type="button" class="btn btn-outline btn-sm" id="memSearchBtn">Search</button>
+          </div>
+          <div class="settings-inline-fields" style="margin-bottom:8px;">
+            <input type="text" id="memKeyInput" placeholder="Key (e.g. preferred_editor)" style="flex:1;" />
+            <input type="text" id="memValInput" placeholder="Value" style="flex:2;" />
+            <button type="button" class="btn btn-primary btn-sm" id="memSaveBtn">Save</button>
+          </div>
+          <div id="memListContainer" class="muted" style="max-height:220px;overflow:auto;font-size:13px;">Loading memories…</div>
         </section>
 
         <!-- Feature Toggles Card -->

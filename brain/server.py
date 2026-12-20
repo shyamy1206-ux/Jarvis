@@ -100,7 +100,8 @@ from shared.protocol import (
     ToolExecutionResult,
     WSFrame,
 )
-from shared.safety import ToolTier
+from shared.backup_manager import export_brain_backup, restore_brain_backup
+from shared.safety import ToolTier, build_approval_preview
 
 logger = logging.getLogger(__name__)
 
@@ -1824,6 +1825,68 @@ def create_app(
         result = set_autostart_enabled(req.enabled)
         return result
 
+    @app.get("/api/dashboard/memories")
+    async def list_dashboard_memories(q: str = "", scope: str = "personal", limit: int = 50) -> dict[str, Any]:
+        clean_scope = scope.strip().lower() if scope.strip().lower() in {"personal", "team"} else None
+        items = (
+            memory.search_facts_fts(q, limit=min(max(1, limit), 200), scope=clean_scope)
+            if q.strip()
+            else memory.list_facts(limit=min(max(1, limit), 200), scope=clean_scope)
+        )
+        return {"memories": items, "wal_mode": memory.journal_mode()}
+
+    @app.post("/api/dashboard/memories")
+    async def upsert_dashboard_memory(req: FactRequest) -> dict[str, Any]:
+        memory.save_fact(req.key, req.value, category=req.category, scope="personal", owner_name="host")
+        return {"ok": True, "memory": memory.get_fact(req.key)}
+
+    @app.delete("/api/dashboard/memories/{key}")
+    async def delete_dashboard_memory(key: str) -> dict[str, Any]:
+        deleted = memory.delete_fact(key)
+        if not deleted:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
+        return {"ok": True, "deleted_key": key}
+
+    @app.post("/api/dashboard/backup/export")
+    async def export_dashboard_brain_backup() -> FileResponse:
+        backups_dir = get_backups_dir(create=True)
+        out_zip = backups_dir / f"jarvis_brain_backup_{int(time.time())}.zip"
+        export_brain_backup(
+            out_zip,
+            db_path=cfg.jarvis_db_path,
+            skills_dir=skills.skills_dir,
+            settings_path=settings_store.path,
+        )
+        return FileResponse(
+            str(out_zip),
+            media_type="application/zip",
+            filename=out_zip.name,
+        )
+
+    @app.post("/api/dashboard/backup/restore")
+    async def restore_dashboard_brain_backup(file: UploadFile = File(...)) -> dict[str, Any]:
+        import tempfile
+
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Backup ZIP file is empty.")
+        with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
+            tmp_zip = Path(tf.name)
+            tf.write(raw)
+        try:
+            res = restore_brain_backup(
+                tmp_zip,
+                db_path=cfg.jarvis_db_path,
+                skills_dir=skills.skills_dir,
+                settings_path=settings_store.path,
+            )
+            settings_store.load()
+            return res
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        finally:
+            tmp_zip.unlink(missing_ok=True)
+
     @app.get("/api/dashboard/updates/check")
     async def check_dashboard_updates(feed_url: str | None = None) -> dict[str, Any]:
         return check_for_updates(feed_url=feed_url)
@@ -2143,15 +2206,22 @@ def create_app(
 
         if llm_res.confirmation_required and llm_res.pending_confirmation:
             pend = llm_res.pending_confirmation
+            preview = build_approval_preview(
+                str(pend["tool_name"]),
+                pend.get("arguments") or {},
+                target=str(pend.get("target", "pc")),
+                reason=str(pend.get("reason") or pend.get("spoken_prompt") or ""),
+            )
             await dashboard.add_approval(
                 DashboardApproval(
                     approval_id=str(pend["confirmation_id"]),
                     kind="confirmation",
                     title=f"Confirm: {pend['tool_name'].replace('_', ' ')}",
-                    description=str(pend.get("reason") or pend.get("spoken_prompt") or ""),
+                    description=preview["preview_text"],
                     requester="Dashboard",
                     target_device=str(pend.get("target", "pc")),
                     expires_at_epoch=time.time() + float(pend.get("ttl_seconds", 60.0)),
+                    exact_preview=preview,
                 )
             )
 

@@ -119,15 +119,32 @@ def lock_or_shutdown(action: str, timeout: int = 30) -> dict[str, Any]:
     raise ValueError("action must be 'lock', 'sleep', 'restart', or 'shutdown'.")
 
 
-def delete_file(path: str) -> dict[str, Any]:
-    """CONFIRM_REQUIRED: Delete a single file on disk (refuses recursive directory deletion)."""
+def delete_file(path: str, *, allow_permanent_fallback: bool = False) -> dict[str, Any]:
+    """CONFIRM_REQUIRED: Move a single file safely to the Windows Recycle Bin via ``send2trash``.
+
+    Re-validates the exact path right at execution time and refuses recursive directory deletion.
+    If ``send2trash`` is unavailable, refuses silent permanent deletion unless
+    ``allow_permanent_fallback=True`` is explicitly passed after confirmation.
+    """
     raw = (path or "").strip()
-    if not raw:
-        raise ValueError("Missing required 'path' argument.")
-    target = Path(raw)
+    if not raw or "\x00" in raw:
+        raise ValueError("Missing or invalid 'path' argument.")
+    target = Path(raw).expanduser().resolve()
     if not target.exists():
         raise FileNotFoundError(f"File does not exist: {target}")
     if target.is_dir():
         raise ValueError("Refusing to recursively delete a directory via delete_file.")
-    target.unlink()
-    return {"deleted": str(target)}
+
+    try:
+        from send2trash import send2trash  # type: ignore[import-not-found]
+    except ImportError as exc:
+        if allow_permanent_fallback:
+            target.unlink()
+            return {"deleted": str(target), "method": "permanent", "reversible": False}
+        raise RuntimeError(
+            "Safe Recycle Bin deletion requires 'send2trash'. "
+            "Install it with: pip install send2trash (refusing permanent delete without explicit fallback)."
+        ) from exc
+
+    send2trash(str(target))
+    return {"deleted": str(target), "method": "recycle_bin", "reversible": True}

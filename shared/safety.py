@@ -120,6 +120,97 @@ def is_destructive_shell_command(command: str) -> bool:
     return bool(classify_command_risk(command))
 
 
+def revalidate_tool_arguments(tool_name: str, arguments: dict[str, Any] | None = None) -> tuple[bool, str | None]:
+    """Re-validate exact file paths and commands right at execution time.
+
+    Blocks empty paths, null bytes, permanent-denylist shell commands, and
+    suspicious injection artifacts originating from untrusted external text.
+    """
+    args = arguments or {}
+    tname = (tool_name or "").strip().lower()
+
+    if tname in {"run_powershell", "pc_run_powershell"}:
+        cmd = str(args.get("command") or "").strip()
+        if not cmd or "\x00" in cmd:
+            return False, "Invalid or empty PowerShell command."
+        denied = check_permanent_denylist(cmd)
+        if denied:
+            return False, denied
+
+    if tname in {"delete_file", "pc_delete_file"}:
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path or "\x00" in raw_path:
+            return False, "Invalid or empty file path."
+        if "<untrusted_external_data" in raw_path.lower():
+            return False, "Refusing to execute path containing untrusted wrapper markup."
+        from pathlib import Path
+
+        target = Path(raw_path).expanduser()
+        if target.exists() and target.is_dir():
+            return False, "Refusing to recursively delete a directory via delete_file."
+
+    return True, None
+
+
+def build_approval_preview(
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    target: str = "pc",
+    reason: str = "",
+) -> dict[str, Any]:
+    """Build an exact human-readable preview for CONFIRM_REQUIRED approval cards."""
+    args = arguments or {}
+    tname = (tool_name or "unknown_tool").strip()
+    low = tname.lower()
+
+    exact_target = ""
+    change_summary = reason.strip() or f"Execute {tname} on {target}."
+    reversible = False
+
+    if low in {"delete_file", "pc_delete_file"}:
+        raw_path = str(args.get("path") or "").strip()
+        from pathlib import Path
+
+        exact_target = str(Path(raw_path).expanduser().resolve()) if raw_path else "(unspecified path)"
+        change_summary = f"Move file to Windows Recycle Bin: {exact_target}"
+        reversible = True
+    elif low in {"run_powershell", "pc_run_powershell"}:
+        exact_target = str(args.get("command") or "").strip()
+        change_summary = f"Run PowerShell command on {target}: {exact_target}"
+        reversible = False
+    elif low in {"lock_or_shutdown", "pc_lock_or_shutdown"}:
+        act = str(args.get("action") or "").strip().lower()
+        exact_target = f"{target}:{act or 'power_action'}"
+        change_summary = f"Perform PC power action '{act}' on {target}."
+        reversible = act == "lock"
+    elif low in {"forget_fact", "delete_skill"}:
+        exact_target = str(args.get("key") or args.get("name") or "").strip()
+        change_summary = f"Remove saved item '{exact_target}'."
+        reversible = False
+    elif args:
+        first_val = next((str(v) for v in args.values() if str(v).strip()), "")
+        exact_target = first_val[:300]
+        change_summary = reason.strip() or f"Run {tname} with {args}"
+
+    preview_lines = [
+        f"Tool: {tname} (target: {target})",
+    ]
+    if exact_target:
+        preview_lines.append(f"Target: {exact_target}")
+    preview_lines.append(f"Action: {change_summary}")
+    preview_lines.append(f"Reversible: {'Yes (Recycle Bin / undoable)' if reversible else 'No — review carefully'}")
+
+    return {
+        "tool_name": tname,
+        "target": target,
+        "exact_target": exact_target,
+        "change_summary": change_summary,
+        "reversible": reversible,
+        "preview_text": "\n".join(preview_lines),
+    }
+
+
 class ToolSpec(BaseModel):
     """Canonical definition of a JARVIS tool with mandatory safety tag."""
 

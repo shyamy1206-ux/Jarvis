@@ -28,15 +28,31 @@ import httpx
 
 from brain.app_settings import AppSettingsStore
 from pc_agent.consent import PauseController
-from pc_agent.orb_hud import run_tkinter_orb
-from pc_agent.quick_bar import (
-    DEFAULT_QUICK_BAR_HOTKEY,
-    register_quick_bar_hotkey,
-    unregister_quick_bar_hotkey,
-)
 from pc_agent.tray_app import build_tray_icon_image, setup_rolling_logger
-from pc_agent.watchdog import DEFAULT_HEALTH_INTERVAL_SECONDS, ServerHealthWatchdog
 from shared.app_paths import get_logs_dir, get_resource_path
+
+# Heavy optional modules (orb_hud, quick_bar, watchdog, vision, audio, indexers)
+# are lazy-loaded on first use so desktop_app.py launches fast.
+DEFAULT_QUICK_BAR_HOTKEY = "alt+j"
+DEFAULT_HEALTH_INTERVAL_SECONDS = 30.0
+
+
+def _lazy_run_orb(**kwargs: Any) -> None:
+    from pc_agent.orb_hud import run_tkinter_orb
+
+    run_tkinter_orb(**kwargs)
+
+
+def _lazy_register_hotkey(hotkey: str = DEFAULT_QUICK_BAR_HOTKEY, **kwargs: Any) -> bool:
+    from pc_agent.quick_bar import register_quick_bar_hotkey
+
+    return register_quick_bar_hotkey(hotkey, **kwargs)
+
+
+def _lazy_unregister_hotkey(hotkey: str = DEFAULT_QUICK_BAR_HOTKEY) -> bool:
+    from pc_agent.quick_bar import unregister_quick_bar_hotkey
+
+    return unregister_quick_bar_hotkey(hotkey)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -302,12 +318,12 @@ class JarvisDesktopApp:
         self._server_factory = server_factory or (
             lambda host, port, logger: BackgroundBrainServer(host=host, port=port, logger=logger)
         )
-        self._hotkey_register = hotkey_register or register_quick_bar_hotkey
-        self._hotkey_unregister = hotkey_unregister or unregister_quick_bar_hotkey
-        self._orb_runner = orb_runner or run_tkinter_orb
+        self._hotkey_register = hotkey_register or _lazy_register_hotkey
+        self._hotkey_unregister = hotkey_unregister or _lazy_unregister_hotkey
+        self._orb_runner = orb_runner or _lazy_run_orb
 
         self._server: Any | None = None
-        self._watchdog: ServerHealthWatchdog | None = None
+        self._watchdog: Any | None = None
         self._window: Any | None = None
         self._icon: Any | None = None
         self._tray_thread: threading.Thread | None = None
@@ -366,6 +382,8 @@ class JarvisDesktopApp:
     def start_server_watchdog(self, interval_seconds: float = DEFAULT_HEALTH_INTERVAL_SECONDS) -> None:
         if self._watchdog is not None and self._watchdog.is_running:
             return
+        from pc_agent.watchdog import ServerHealthWatchdog
+
         self._watchdog = ServerHealthWatchdog(
             host=self.host,
             port=self.port,

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from brain.file_index import sanitize_fts5_query
 from shared.protocol import ConfirmationRecord, LanguageCode, utc_now_iso
 
 
@@ -29,6 +30,8 @@ class MemoryStore:
             self._conn.executescript(
                 """
                 PRAGMA journal_mode=WAL;
+                PRAGMA busy_timeout=5000;
+                PRAGMA synchronous=NORMAL;
 
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,6 +89,26 @@ class MemoryStore:
                 self._conn.execute("ALTER TABLE facts ADD COLUMN scope TEXT NOT NULL DEFAULT 'personal'")
             if "owner_name" not in cols:
                 self._conn.execute("ALTER TABLE facts ADD COLUMN owner_name TEXT NOT NULL DEFAULT 'host'")
+
+            # FTS5 keyword index for crash-proof BM25 memory search
+            self._conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
+                    key UNINDEXED,
+                    value,
+                    category,
+                    scope UNINDEXED,
+                    tokenize = 'unicode61'
+                )
+                """
+            )
+            fts_count = self._conn.execute("SELECT COUNT(*) FROM facts_fts").fetchone()[0]
+            fact_count = self._conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+            if fact_count > 0 and fts_count == 0:
+                self._conn.execute(
+                    "INSERT INTO facts_fts (key, value, category, scope) "
+                    "SELECT key, value, category, scope FROM facts"
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -150,6 +173,11 @@ class MemoryStore:
                     utc_now_iso(),
                 ),
             )
+            self._conn.execute("DELETE FROM facts_fts WHERE key = ?", (normalized_key,))
+            self._conn.execute(
+                "INSERT INTO facts_fts (key, value, category, scope) VALUES (?, ?, ?, ?)",
+                (normalized_key, value.strip(), category.strip(), normalized_scope),
+            )
 
     def get_fact(self, key: str, *, scope: str | None = None) -> dict[str, Any] | None:
         with self._lock:
@@ -199,6 +227,54 @@ class MemoryStore:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [dict(row) for row in rows]
 
+    def search_facts_fts(
+        self,
+        query: str,
+        *,
+        limit: int = 20,
+        scope: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """BM25 keyword search over saved facts using sanitized FTS5 queries."""
+        safe_q = sanitize_fts5_query(query)
+        if not safe_q:
+            return self.list_facts(limit=limit, scope=scope)
+        with self._lock:
+            try:
+                if scope is not None:
+                    rows = self._conn.execute(
+                        """
+                        SELECT f.key, f.value, f.category, f.scope, f.owner_name, f.updated_at,
+                               bm25(facts_fts) AS rank_score
+                        FROM facts_fts
+                        JOIN facts f ON f.key = facts_fts.key
+                        WHERE facts_fts MATCH ? AND f.scope = ?
+                        ORDER BY rank_score ASC
+                        LIMIT ?
+                        """,
+                        (safe_q, scope.strip().lower(), limit),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        """
+                        SELECT f.key, f.value, f.category, f.scope, f.owner_name, f.updated_at,
+                               bm25(facts_fts) AS rank_score
+                        FROM facts_fts
+                        JOIN facts f ON f.key = facts_fts.key
+                        WHERE facts_fts MATCH ?
+                        ORDER BY rank_score ASC
+                        LIMIT ?
+                        """,
+                        (safe_q, limit),
+                    ).fetchall()
+                return [dict(r) for r in rows]
+            except sqlite3.OperationalError:
+                return self.list_facts(query=query, limit=limit, scope=scope)
+
+    def journal_mode(self) -> str:
+        with self._lock:
+            row = self._conn.execute("PRAGMA journal_mode;").fetchone()
+            return str(row[0]).lower() if row else ""
+
     def delete_fact(self, key: str, *, scope: str | None = None) -> bool:
         with self._lock, self._conn:
             if scope is not None:
@@ -208,6 +284,7 @@ class MemoryStore:
                 )
             else:
                 cur = self._conn.execute("DELETE FROM facts WHERE key = ?", (key.strip().lower(),))
+            self._conn.execute("DELETE FROM facts_fts WHERE key = ?", (key.strip().lower(),))
             return cur.rowcount > 0
 
     # Canonical Milestone 4/8 aliases

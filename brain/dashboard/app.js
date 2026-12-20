@@ -105,6 +105,15 @@
   const storeInteractionsToggle = document.getElementById("storeInteractionsToggle");
   const checkUpdatesBtn = document.getElementById("checkUpdatesBtn");
   const updateStatusText = document.getElementById("updateStatusText");
+  const exportBackupBtn = document.getElementById("exportBackupBtn");
+  const restoreBackupInput = document.getElementById("restoreBackupInput");
+  const backupStatusText = document.getElementById("backupStatusText");
+  const memSearchInput = document.getElementById("memSearchInput");
+  const memSearchBtn = document.getElementById("memSearchBtn");
+  const memKeyInput = document.getElementById("memKeyInput");
+  const memValInput = document.getElementById("memValInput");
+  const memSaveBtn = document.getElementById("memSaveBtn");
+  const memListContainer = document.getElementById("memListContainer");
   const brainNoticeBanner = document.getElementById("brainNoticeBanner");
   const brainNoticeText = document.getElementById("brainNoticeText");
   const settingsPathsSummary = document.getElementById("settingsPathsSummary");
@@ -1797,6 +1806,112 @@
         }
       } catch (err) {
         if (updateStatusText) updateStatusText.textContent = `Update check failed: ${err}`;
+      }
+    });
+  }
+
+  async function loadMemoryManager(query) {
+    if (!memListContainer) return;
+    try {
+      const qs = query ? `?q=${encodeURIComponent(query)}` : "";
+      const resp = await fetch(`/api/dashboard/memories${qs}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      const items = data.memories || [];
+      if (!items.length) {
+        memListContainer.innerHTML = `<div class="muted">No saved memories found.</div>`;
+        return;
+      }
+      memListContainer.innerHTML = items.map((m) => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #e2e8f0;">
+          <div style="flex:1;min-width:0;">
+            <strong>${escapeHtml(m.key || "")}</strong>: <span>${escapeHtml(m.value || "")}</span>
+          </div>
+          <div style="display:flex;gap:4px;">
+            <button type="button" class="btn btn-ghost btn-sm mem-edit-btn" data-k="${escapeHtml(m.key || "")}" data-v="${escapeHtml(m.value || "")}">Edit</button>
+            <button type="button" class="btn btn-ghost btn-sm mem-del-btn" data-k="${escapeHtml(m.key || "")}">Delete</button>
+          </div>
+        </div>
+      `).join("");
+      memListContainer.querySelectorAll(".mem-edit-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          if (memKeyInput) memKeyInput.value = b.getAttribute("data-k") || "";
+          if (memValInput) memValInput.value = b.getAttribute("data-v") || "";
+        });
+      });
+      memListContainer.querySelectorAll(".mem-del-btn").forEach((b) => {
+        b.addEventListener("click", async () => {
+          const k = b.getAttribute("data-k") || "";
+          if (!k) return;
+          await fetch(`/api/dashboard/memories/${encodeURIComponent(k)}`, { method: "DELETE" });
+          loadMemoryManager(memSearchInput ? memSearchInput.value.trim() : "");
+        });
+      });
+    } catch (_err) {
+      memListContainer.innerHTML = `<div class="muted">Could not load memories.</div>`;
+    }
+  }
+
+  if (memSearchBtn) {
+    memSearchBtn.addEventListener("click", () => loadMemoryManager(memSearchInput ? memSearchInput.value.trim() : ""));
+  }
+  if (memSaveBtn) {
+    memSaveBtn.addEventListener("click", async () => {
+      const k = memKeyInput ? memKeyInput.value.trim() : "";
+      const v = memValInput ? memValInput.value.trim() : "";
+      if (!k || !v) return;
+      await fetch("/api/dashboard/memories", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: k, value: v, category: "general" }),
+      });
+      if (memKeyInput) memKeyInput.value = "";
+      if (memValInput) memValInput.value = "";
+      loadMemoryManager(memSearchInput ? memSearchInput.value.trim() : "");
+    });
+  }
+  if (memListContainer) {
+    loadMemoryManager("");
+  }
+
+  if (exportBackupBtn) {
+    exportBackupBtn.addEventListener("click", async () => {
+      if (backupStatusText) backupStatusText.textContent = "Creating secret-free backup…";
+      try {
+        const resp = await fetch("/api/dashboard/backup/export", { method: "POST" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "jarvis_brain_backup.zip";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        if (backupStatusText) backupStatusText.textContent = "Backup downloaded (API keys excluded).";
+      } catch (err) {
+        if (backupStatusText) backupStatusText.textContent = `Export failed: ${err}`;
+      }
+    });
+  }
+  if (restoreBackupInput) {
+    restoreBackupInput.addEventListener("change", async () => {
+      const file = restoreBackupInput.files && restoreBackupInput.files[0];
+      if (!file) return;
+      if (backupStatusText) backupStatusText.textContent = "Restoring backup…";
+      const form = new FormData();
+      form.append("file", file);
+      try {
+        const resp = await fetch("/api/dashboard/backup/restore", { method: "POST", body: form });
+        const data = await resp.json();
+        if (!resp.ok || !data.ok) throw new Error(data.detail || "Restore failed");
+        if (backupStatusText) backupStatusText.textContent = `Restored ${(data.restored_files || []).length} item(s).`;
+        loadMemoryManager("");
+      } catch (err) {
+        if (backupStatusText) backupStatusText.textContent = `Restore error: ${err}`;
+      } finally {
+        restoreBackupInput.value = "";
       }
     });
   }

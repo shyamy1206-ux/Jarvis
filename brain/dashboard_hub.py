@@ -77,10 +77,11 @@ class DashboardApproval:
     target_device: str
     expires_at_epoch: float
     created_at: str = field(default_factory=utc_now_iso)
+    exact_preview: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         remaining = max(0, int(round(self.expires_at_epoch - time.time())))
-        return {
+        data: dict[str, Any] = {
             "approval_id": self.approval_id,
             "kind": self.kind,
             "title": self.title,
@@ -91,6 +92,11 @@ class DashboardApproval:
             "remaining_seconds": remaining,
             "created_at": self.created_at,
         }
+        if self.exact_preview is not None:
+            data["exact_preview"] = dict(self.exact_preview)
+            if not data["description"]:
+                data["description"] = str(self.exact_preview.get("preview_text") or "")
+        return data
 
 
 class DashboardEventHub:
