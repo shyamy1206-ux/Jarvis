@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -1224,6 +1225,81 @@ TEAMMATE_VOICE_ALLOWED_TOOLS: frozenset[str] = frozenset(
 )
 
 
+VOICE_MODE_BREVITY_RULE = (
+    "Voice mode is ON: keep your spoken reply strictly to 1-2 short, natural conversational "
+    "sentences with zero markdown, zero tables, and zero code blocks. Put longer explanations "
+    "after a blank line marked 'DETAILS:' so the dashboard can show them instead of reading aloud."
+)
+
+_DEEP_MODEL_KEYWORDS: tuple[str, ...] = (
+    "```",
+    "refactor",
+    "debug",
+    "architecture",
+    "architect",
+    "algorithm",
+    "multi-step",
+    "step-by-step plan",
+    "roadmap",
+    "analyze pdf",
+    "deep analysis",
+    "compare documents",
+    "write a complete",
+    "implement ",
+    "full code",
+    "sql query",
+    "system design",
+    "stack trace",
+    "traceback",
+    "optimize code",
+)
+
+
+def select_gemini_model(
+    user_text: str,
+    *,
+    fast_model: str = "gemini-3.5-flash-lite",
+    deep_model: str = "gemini-3.6-flash",
+) -> str:
+    """Route simple voice/tool commands to fast Flash-Lite and complex work to Deep model."""
+    text = (user_text or "").strip()
+    low = text.lower()
+    if len(text) >= 420 or any(kw in low for kw in _DEEP_MODEL_KEYWORDS):
+        return deep_model or fast_model
+    return fast_model
+
+
+def split_voice_and_detail_text(
+    raw_text: str,
+    *,
+    voice_mode: bool = True,
+    max_spoken_sentences: int = 2,
+) -> tuple[str, str | None]:
+    """Separate concise spoken reply (1-2 sentences) from longer code/table details."""
+    text = (raw_text or "").strip()
+    if not text:
+        return "", None
+    if not voice_mode:
+        return sanitize_spoken_reply(text), None
+
+    if "DETAILS:" in text:
+        spoken_part, detail_part = text.split("DETAILS:", 1)
+        return sanitize_spoken_reply(spoken_part), detail_part.strip() or None
+
+    has_rich_content = "```" in text or ("\n|" in text and "|" in text)
+    if has_rich_content:
+        lead = text.split("```", 1)[0].strip()
+        if not lead:
+            lead = "I've sent the full details to your dashboard."
+        return sanitize_spoken_reply(lead), text
+
+    cleaned = sanitize_spoken_reply(text)
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?।])\s+", cleaned) if s.strip()]
+    if len(sentences) > max_spoken_sentences:
+        return " ".join(sentences[:max_spoken_sentences]), text
+    return cleaned, None
+
+
 @dataclass
 class VoiceLLMResult:
     """Structured output returned by VoiceLLMAgent."""
@@ -1240,6 +1316,9 @@ class VoiceLLMResult:
     tool_ms: float = 0.0
     provider: str = "gemini"
     estimated_tokens: int = 0
+    detail_text: str | None = None
+    selected_model: str = ""
+    interaction_id: str | None = None
 
 
 class VoiceLLMAgent:
@@ -1297,6 +1376,7 @@ class VoiceLLMAgent:
         self.cloud_timeout_seconds = cloud_timeout_seconds
         self.cloud_max_retries = cloud_max_retries
         self.max_tool_steps = max(1, int(max_tool_steps))
+        self._session_interaction_ids: dict[str, str] = {}
         self.hass = hass_controller or HomeAssistantTVController(self.settings)
         self.scheduler = scheduler
         self.scene_runner = scene_runner or SceneRunner()
@@ -1937,6 +2017,76 @@ class VoiceLLMAgent:
                     parts.append(f"Done, {clean_name} completed.")
         return sanitize_spoken_reply(" ".join(parts))
 
+    def reset_session(self, session_id: str) -> None:
+        """Clear server-side Interactions API chain for a session."""
+        self._session_interaction_ids.pop(session_id, None)
+
+    def _supports_interactions_api(self, client: Any) -> bool:
+        interactions = getattr(client, "interactions", None)
+        return interactions is not None and callable(getattr(interactions, "create", None))
+
+    def _should_store_interactions(self) -> bool:
+        if self.app_settings is not None:
+            app_data = getattr(self.app_settings, "data", None)
+            if app_data is not None and hasattr(app_data, "store_interactions"):
+                return bool(app_data.store_interactions)
+        return bool(getattr(self.settings, "gemini_store_interactions", True))
+
+    def _invoke_gemini_turn(
+        self,
+        *,
+        client: Any,
+        model: str,
+        user_text: str,
+        system_instruction: str,
+        config: dict[str, Any],
+        session_id: str,
+        store: bool,
+    ) -> tuple[Any, str | None]:
+        """Prefer Gemini Interactions API (previous_interaction_id) when enabled & supported.
+
+        Falls back automatically to stateless ``models.generate_content`` when
+        ``store=False`` or if the session chain resets / client lacks Interactions API.
+        """
+        if store and self._supports_interactions_api(client):
+            prev_id = self._session_interaction_ids.get(session_id)
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "input": user_text,
+                "system_instruction": system_instruction,
+                "store": True,
+            }
+            if prev_id:
+                kwargs["previous_interaction_id"] = prev_id
+            if config.get("tools"):
+                kwargs["tools"] = config["tools"]
+            try:
+                resp = client.interactions.create(**kwargs)
+                new_id = getattr(resp, "id", None) or getattr(resp, "interaction_id", None)
+                if new_id:
+                    self._session_interaction_ids[session_id] = str(new_id)
+                return resp, str(new_id) if new_id else None
+            except Exception as exc:  # noqa: BLE001
+                if prev_id and ("interaction" in str(exc).lower() or "not found" in str(exc).lower()):
+                    logger.info("Resetting stale interaction chain for session '%s'.", session_id)
+                    self._session_interaction_ids.pop(session_id, None)
+                    kwargs.pop("previous_interaction_id", None)
+                    resp = client.interactions.create(**kwargs)
+                    new_id = getattr(resp, "id", None) or getattr(resp, "interaction_id", None)
+                    if new_id:
+                        self._session_interaction_ids[session_id] = str(new_id)
+                    return resp, str(new_id) if new_id else None
+                if is_fallback_worthy_error(exc):
+                    raise
+                logger.warning("Interactions API failed (%s); falling back to stateless generate_content.", exc)
+
+        resp = client.models.generate_content(
+            model=model,
+            contents=[{"role": "user", "parts": [{"text": user_text}]}],
+            config=config,
+        )
+        return resp, None
+
     async def generate_reply(
         self,
         user_text: str,
@@ -1945,6 +2095,8 @@ class VoiceLLMAgent:
         sarvam_language_code: str | None = None,
         speaker_role: str = "host",
         speaker_name: str | None = None,
+        voice_mode: bool = True,
+        store_interactions: bool | None = None,
     ) -> VoiceLLMResult:
         """Process a user turn: check pending confirmation first, then route via Gemini 3.5 Flash Lite."""
         detected = detect_language(user_text, sarvam_language_code=sarvam_language_code)
@@ -2064,7 +2216,8 @@ class VoiceLLMAgent:
         system_instruction = (
             f"{VOICE_SYSTEM_INSTRUCTION}\n"
             f"{UNTRUSTED_DATA_GUARD}\n"
-            f"Detected user language style: {detected.value} (TTS code: {tts_lang}).\n"
+            + (f"{VOICE_MODE_BREVITY_RULE}\n" if voice_mode else "")
+            + f"Detected user language style: {detected.value} (TTS code: {tts_lang}).\n"
             f"Active speaker role: {role}"
             + (f" ({speaker_name})" if speaker_name else "")
             + "."
@@ -2085,24 +2238,36 @@ class VoiceLLMAgent:
             "tools": self._build_tools(),
         }
 
+        selected_model = select_gemini_model(
+            user_text,
+            fast_model=self.settings.gemini_model,
+            deep_model=getattr(self.settings, "gemini_deep_model", "gemini-3.6-flash"),
+        )
+        use_store = self._should_store_interactions() if store_interactions is None else bool(store_interactions)
+        interaction_id: str | None = None
+
         llm_elapsed_ms = 0.0
         tool_elapsed_ms = 0.0
         llm_t0 = time.perf_counter()
         if self.api_counter is not None:
             self.api_counter.increment("gemini")
         try:
-            first_resp = await call_with_timeout_and_retry(
-                lambda: client.models.generate_content(
-                    model=self.settings.gemini_model,
-                    contents=[{"role": "user", "parts": [{"text": user_text}]}],
+            first_resp, interaction_id = await call_with_timeout_and_retry(
+                lambda: self._invoke_gemini_turn(
+                    client=client,
+                    model=selected_model,
+                    user_text=user_text,
+                    system_instruction=system_instruction,
                     config=config,
+                    session_id=session_id,
+                    store=use_store,
                 ),
                 timeout_seconds=self.cloud_timeout_seconds,
                 max_retries=self.cloud_max_retries,
                 should_retry=is_fallback_worthy_error,
                 label="gemini.generate_content",
             )
-            self.fallback_status.record_cloud_ok(self.settings.gemini_model or "gemini")
+            self.fallback_status.record_cloud_ok(selected_model or "gemini")
             llm_elapsed_ms += (time.perf_counter() - llm_t0) * 1000.0
         except Exception as exc:  # noqa: BLE001
             llm_elapsed_ms += (time.perf_counter() - llm_t0) * 1000.0
@@ -2127,13 +2292,19 @@ class VoiceLLMAgent:
                 language_code=tts_lang,
                 error=err,
                 llm_ms=round(llm_elapsed_ms, 2),
-                provider=self.settings.gemini_model or "gemini",
+                provider=selected_model or "gemini",
+                selected_model=selected_model,
                 estimated_tokens=estimate_tokens(system_instruction, user_text),
             )
 
         calls = self._extract_function_calls(first_resp)
         if not calls:
-            reply = sanitize_spoken_reply(getattr(first_resp, "text", None) or "")
+            raw_text = (
+                getattr(first_resp, "text", None)
+                or getattr(first_resp, "output_text", None)
+                or ""
+            )
+            reply, detail = split_voice_and_detail_text(raw_text, voice_mode=voice_mode)
             if not reply:
                 return VoiceLLMResult(
                     assistant_text="I did not get a response from Gemini.",
@@ -2141,15 +2312,20 @@ class VoiceLLMAgent:
                     language_code=tts_lang,
                     error="Empty Gemini response.",
                     llm_ms=round(llm_elapsed_ms, 2),
-                    provider=self.settings.gemini_model or "gemini",
+                    provider=selected_model or "gemini",
+                    selected_model=selected_model,
+                    interaction_id=interaction_id,
                     estimated_tokens=estimate_tokens(system_instruction, user_text),
                 )
             return VoiceLLMResult(
                 assistant_text=reply,
+                detail_text=detail,
                 detected_language=detected,
                 language_code=tts_lang,
                 llm_ms=round(llm_elapsed_ms, 2),
-                provider=self.settings.gemini_model or "gemini",
+                provider=selected_model or "gemini",
+                selected_model=selected_model,
+                interaction_id=interaction_id,
                 estimated_tokens=estimate_tokens(system_instruction, user_text, reply),
             )
 
@@ -2364,7 +2540,9 @@ class VoiceLLMAgent:
             error=first_err,
             llm_ms=round(llm_elapsed_ms, 2),
             tool_ms=round(tool_elapsed_ms, 2),
-            provider=self.settings.gemini_model or "gemini",
+            provider=selected_model or "gemini",
+            selected_model=selected_model,
+            interaction_id=interaction_id,
             estimated_tokens=estimate_tokens(system_instruction, user_text, followup_prompt, final_text),
         )
 

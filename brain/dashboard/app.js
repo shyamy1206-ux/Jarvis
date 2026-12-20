@@ -102,6 +102,7 @@
   const langHiCheck = document.getElementById("langHiCheck");
   const settingsPersonalitySelect = document.getElementById("settingsPersonalitySelect");
   const launchAtStartupToggle = document.getElementById("launchAtStartupToggle");
+  const storeInteractionsToggle = document.getElementById("storeInteractionsToggle");
   const checkUpdatesBtn = document.getElementById("checkUpdatesBtn");
   const updateStatusText = document.getElementById("updateStatusText");
   const brainNoticeBanner = document.getElementById("brainNoticeBanner");
@@ -1641,6 +1642,9 @@
         launchAtStartupToggle.title = "";
       }
     }
+    if (storeInteractionsToggle) {
+      storeInteractionsToggle.checked = s.store_interactions !== false;
+    }
 
     if (settingsPathsSummary && s.paths) {
       const p = s.paths;
@@ -1712,6 +1716,9 @@
     if (launchAtStartupToggle && !launchAtStartupToggle.disabled) {
       payload.launch_at_startup = Boolean(launchAtStartupToggle.checked);
     }
+    if (storeInteractionsToggle) {
+      payload.store_interactions = Boolean(storeInteractionsToggle.checked);
+    }
     const gk = geminiKeyInput ? geminiKeyInput.value.trim() : "";
     const sk = sarvamKeyInput ? sarvamKeyInput.value.trim() : "";
     if (gk) payload.gemini_api_key = gk;
@@ -1758,6 +1765,15 @@
 
   if (brainCloudBtn) brainCloudBtn.addEventListener("click", () => setAiModeUi("cloud"));
   if (brainOllamaBtn) brainOllamaBtn.addEventListener("click", () => setAiModeUi("ollama"));
+  document.querySelectorAll(".ollama-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const model = btn.getAttribute("data-ollama-model");
+      if (model && ollamaModelInput) {
+        ollamaModelInput.value = model;
+        showSettingsBanner(`Selected offline model preset: ${model}. Click Save Settings to apply.`, "success");
+      }
+    });
+  });
   if (wizCloudBtn) wizCloudBtn.addEventListener("click", () => setWizardModeUi("cloud"));
   if (wizOllamaBtn) wizOllamaBtn.addEventListener("click", () => setWizardModeUi("ollama"));
 

@@ -346,6 +346,8 @@ class AppSettingsUpdateRequest(BaseModel):
     clear_sarvam_api_key: bool = False
     regenerate_auth_token: bool = False
     gemini_model: str | None = Field(default=None, max_length=120)
+    store_interactions: bool | None = None
+    sarvam_tts_speaker: str | None = Field(default=None, max_length=80)
     ollama_base_url: str | None = Field(default=None, max_length=200)
     ollama_model: str | None = Field(default=None, max_length=120)
     preferred_languages: list[str] | None = None
@@ -1776,6 +1778,9 @@ def create_app(
             cfg.jarvis_auth_token = updated.jarvis_auth_token
         if updated.gemini_model:
             cfg.gemini_model = updated.gemini_model
+        cfg.gemini_store_interactions = bool(updated.store_interactions)
+        if updated.sarvam_tts_speaker:
+            cfg.sarvam_tts_speaker = updated.sarvam_tts_speaker
         if updated.ollama_base_url:
             cfg.ollama_base_url = updated.ollama_base_url
         if updated.ollama_model:

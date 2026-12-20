@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from brain.field_mode import build_qr_data_uri, detect_local_ip
+from brain.tts_stream import DEFAULT_V4_FLASH_SPEAKER, resolve_v4_flash_speaker
 from shared.app_paths import get_settings_path
 from shared.secrets_store import SecretsStore
 
@@ -83,6 +84,8 @@ class AppSettingsData:
     sarvam_api_key: str = ""
     jarvis_auth_token: str = ""
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    store_interactions: bool = True
+    sarvam_tts_speaker: str = DEFAULT_V4_FLASH_SPEAKER
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
     preferred_languages: list[str] = field(default_factory=lambda: ["en", "mr", "hi"])
@@ -135,6 +138,8 @@ class AppSettingsStore:
                 sarvam_api_key=str(raw.get("sarvam_api_key") or "").strip(),
                 jarvis_auth_token=str(raw.get("jarvis_auth_token") or "").strip(),
                 gemini_model=gemini_model,
+                store_interactions=bool(raw.get("store_interactions", True)),
+                sarvam_tts_speaker=resolve_v4_flash_speaker(raw.get("sarvam_tts_speaker")),
                 ollama_base_url=str(raw.get("ollama_base_url") or "http://localhost:11434").strip(),
                 ollama_model=str(raw.get("ollama_model") or "qwen2.5:7b").strip(),
                 preferred_languages=_normalize_languages(raw.get("preferred_languages")),
@@ -219,6 +224,12 @@ class AppSettingsStore:
                 if model:
                     self.data.gemini_model = model
 
+            if "store_interactions" in patch:
+                self.data.store_interactions = bool(patch["store_interactions"])
+
+            if "sarvam_tts_speaker" in patch:
+                self.data.sarvam_tts_speaker = resolve_v4_flash_speaker(patch["sarvam_tts_speaker"])
+
             if "ollama_base_url" in patch:
                 url = str(patch["ollama_base_url"] or "").strip()
                 if url:
@@ -264,6 +275,9 @@ class AppSettingsStore:
             cfg.ollama_model = data.ollama_model
         if data.gemini_model:
             cfg.gemini_model = data.gemini_model
+        cfg.gemini_store_interactions = bool(data.store_interactions)
+        if data.sarvam_tts_speaker:
+            cfg.sarvam_tts_speaker = resolve_v4_flash_speaker(data.sarvam_tts_speaker)
 
     def to_public_dict(self, *, runtime_cfg: Any | None = None) -> dict[str, Any]:
         """Return a safe, dashboard-ready view of settings with masked secrets."""
@@ -275,6 +289,8 @@ class AppSettingsStore:
             "setup_completed": self.data.setup_completed,
             "ai_brain_mode": self.data.ai_brain_mode,
             "gemini_model": self.data.gemini_model or DEFAULT_GEMINI_MODEL,
+            "store_interactions": bool(self.data.store_interactions),
+            "sarvam_tts_speaker": resolve_v4_flash_speaker(self.data.sarvam_tts_speaker),
             "ollama_base_url": self.data.ollama_base_url,
             "ollama_model": self.data.ollama_model,
             "gemini_api_key_set": bool(eff_gemini),

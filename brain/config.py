@@ -44,8 +44,10 @@ class Settings(BaseSettings):
     jarvis_log_level: str = Field(default="INFO", alias="JARVIS_LOG_LEVEL")
     jarvis_confirm_ttl_seconds: int = Field(default=60, alias="JARVIS_CONFIRM_TTL_SECONDS", ge=10, le=3600)
 
-    # Gemini
+    # Gemini (fast default + deep reasoning model + privacy toggle for server-side history)
     gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
+    gemini_deep_model: str = Field(default="gemini-3.6-flash", alias="GEMINI_DEEP_MODEL")
+    gemini_store_interactions: bool = Field(default=True, alias="GEMINI_STORE_INTERACTIONS")
 
     # Offline Fallback / Zero-Key Local Brain (Ollama)
     ollama_base_url: str = Field(default="http://localhost:11434", alias="OLLAMA_BASE_URL")

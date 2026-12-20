@@ -201,7 +201,12 @@
               <input type="text" id="ollamaUrlInput" placeholder="http://localhost:11434" />
             </div>
           </div>
-          <p class="muted" style="margin:6px 0 0;">Keys are masked and written only to your local <code>settings.json</code>. Never uploaded anywhere else.</p>
+          <div class="lang-chip-group" id="ollamaPresetsGroup" style="margin-top:6px;">
+            <button type="button" class="btn btn-outline btn-sm ollama-preset-btn" data-ollama-model="qwen2.5:3b" title="~3 GB RAM — fastest on CPU / low-RAM laptops">qwen2.5:3b (Fast • 3 GB)</button>
+            <button type="button" class="btn btn-outline btn-sm ollama-preset-btn" data-ollama-model="gemma3:4b" title="~4 GB RAM — balanced speed and quality">gemma3:4b (Balanced • 4 GB)</button>
+            <button type="button" class="btn btn-outline btn-sm ollama-preset-btn" data-ollama-model="qwen2.5:7b" title="~6-8 GB RAM — smartest, GPU recommended">qwen2.5:7b (Smart • GPU)</button>
+          </div>
+          <p class="muted" style="margin:6px 0 0;">Keys are masked and written only to your local <code>settings.json</code> (or Windows Credential Manager when packaged). Never uploaded anywhere else.</p>
         </section>
 
         <!-- Pair Android Phone QR Card -->
@@ -331,6 +336,13 @@
                 <div class="device-sub">User-level Windows Startup entry (no Administrator rights needed)</div>
               </div>
               <input type="checkbox" class="ui-switch" id="launchAtStartupToggle" />
+            </label>
+            <label class="toggle-row">
+              <div>
+                <div class="device-name">Store Chat History (Interactions API)</div>
+                <div class="device-sub">Turn OFF to use stateless calls (<code>store=False</code>) for extra privacy</div>
+              </div>
+              <input type="checkbox" class="ui-switch" id="storeInteractionsToggle" checked />
             </label>
           </div>
         </section>

@@ -6,11 +6,14 @@ import argparse
 import asyncio
 import base64
 import json
+import math
 import os
+import struct
 import sys
 import threading
+from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from dotenv import load_dotenv
 
@@ -152,6 +155,118 @@ def record_hold_space_wav(sample_rate: int = 16000) -> bytes:
 
     pcm = np.concatenate(chunks, axis=0).astype(np.int16).tobytes()
     return pcm16_to_wav_bytes(pcm, sample_rate=sample_rate, channels=1)
+
+
+def pcm16_rms_energy(pcm_bytes: bytes) -> float:
+    """Compute normalized RMS energy [0.0, 1.0] for 16-bit little-endian mono PCM."""
+    if len(pcm_bytes) < 2:
+        return 0.0
+    sample_count = len(pcm_bytes) // 2
+    samples = struct.unpack(f"<{sample_count}h", pcm_bytes[: sample_count * 2])
+    mean_sq = sum(s * s for s in samples) / sample_count
+    return min(1.0, math.sqrt(mean_sq) / 32768.0)
+
+
+class BargeInPlaybackController:
+    """Client-side barge-in controller stopping audio, clearing buffer, and closing TTS WS."""
+
+    def __init__(
+        self,
+        *,
+        speech_threshold: float = 0.04,
+        stop_audio_fn: Callable[[], None] | None = None,
+        close_ws_fn: Callable[[], Any] | None = None,
+    ) -> None:
+        self.speech_threshold = speech_threshold
+        self._stop_audio_fn = stop_audio_fn or self._default_stop_audio
+        self._close_ws_fn = close_ws_fn
+        self._lock = threading.Lock()
+        self.audio_buffer: deque[bytes] = deque()
+        self.cancel_event = threading.Event()
+        self.interrupted = False
+        self.ws_closed = False
+        self.playback_stopped = False
+
+    @staticmethod
+    def _default_stop_audio() -> None:
+        try:
+            import sounddevice as sd
+
+            sd.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def enqueue_audio(self, chunk: bytes) -> bool:
+        """Append incoming TTS audio bytes unless barge-in already interrupted playback."""
+        if not chunk:
+            return False
+        with self._lock:
+            if self.interrupted:
+                return False
+            self.audio_buffer.append(bytes(chunk))
+            return True
+
+    def attach_ws_closer(self, close_ws_fn: Callable[[], Any]) -> None:
+        with self._lock:
+            self._close_ws_fn = close_ws_fn
+
+    def detect_user_speech(self, pcm_bytes: bytes) -> bool:
+        """Return True if microphone PCM exceeds the speech threshold while playing."""
+        return pcm16_rms_energy(pcm_bytes) >= self.speech_threshold
+
+    def on_mic_frame(self, pcm_bytes: bytes) -> bool:
+        """Check a live mic frame during playback; immediately interrupt if user speaks."""
+        if self.detect_user_speech(pcm_bytes):
+            self.interrupt()
+            return True
+        return False
+
+    def interrupt(self) -> None:
+        """Immediately stop local playback, clear audio buffer, and close active TTS WS."""
+        with self._lock:
+            if self.interrupted:
+                return
+            self.interrupted = True
+            self.cancel_event.set()
+            self.audio_buffer.clear()
+            stop_fn = self._stop_audio_fn
+            close_fn = self._close_ws_fn
+
+        try:
+            stop_fn()
+            self.playback_stopped = True
+        except Exception:  # noqa: BLE001
+            pass
+
+        if close_fn is not None:
+            try:
+                close_fn()
+                self.ws_closed = True
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def interrupt_async(self) -> None:
+        """Async-friendly barge-in cancellation closing coroutine WS closers cleanly."""
+        with self._lock:
+            if self.interrupted:
+                return
+            self.interrupted = True
+            self.cancel_event.set()
+            self.audio_buffer.clear()
+            stop_fn = self._stop_audio_fn
+            close_fn = self._close_ws_fn
+
+        try:
+            stop_fn()
+            self.playback_stopped = True
+        except Exception:  # noqa: BLE001
+            pass
+
+        if close_fn is not None:
+            res = close_fn()
+            if asyncio.iscoroutine(res):
+                await res
+            self.ws_closed = True
 
 
 async def send_voice_request(
