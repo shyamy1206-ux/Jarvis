@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
-from fastapi.responses import FileResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -1093,12 +1094,64 @@ def create_app(
         time_travel.close()
         memory.close()
 
+    _prod = bool(getattr(cfg, "is_production", False))
     app = FastAPI(
         title="JARVIS Brain",
         version="1.0.0",
         description="Multilingual Cross-Device AI Agent Brain (Windows + Android)",
         lifespan=lifespan,
+        docs_url=None if _prod else "/docs",
+        redoc_url=None if _prod else "/redoc",
+        openapi_url=None if _prod else "/openapi.json",
     )
+
+    # Strict CORS allowlist (never allow "*" with credentials)
+    _cors_raw = str(getattr(cfg, "jarvis_cors_origins", "") or "")
+    _cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip() and o.strip() != "*"]
+    if _cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=_cors_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
+        )
+
+    # Lightweight per-IP sliding-window rate limiter (respects x-forwarded-for behind Cloudflare/Render)
+    _rate_limit_rpm = int(getattr(cfg, "jarvis_rate_limit_per_min", 120) or 120)
+    _rate_buckets: dict[str, list[float]] = {}
+
+    @app.middleware("http")
+    async def _rate_limit_middleware(request: Request, call_next: Any) -> Any:
+        if request.url.path == "/health":
+            return await call_next(request)
+        xff = request.headers.get("x-forwarded-for", "")
+        client_ip = (xff.split(",", 1)[0].strip() if xff else "") or (
+            request.client.host if request.client else "unknown"
+        )
+        now = time.monotonic()
+        cutoff = now - 60.0
+        hits = [t for t in _rate_buckets.get(client_ip, []) if t > cutoff]
+        if len(hits) >= _rate_limit_rpm:
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"detail": "Rate limit exceeded. Please slow down."},
+            )
+        hits.append(now)
+        if len(_rate_buckets) > 4096:
+            _rate_buckets.clear()
+        _rate_buckets[client_ip] = hits
+        return await call_next(request)
+
+    @app.exception_handler(Exception)
+    async def _generic_exception_handler(_request: Request, exc: Exception) -> JSONResponse:
+        if isinstance(exc, HTTPException):
+            return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+        logger.error("Unhandled server exception: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content={"detail": "Internal server error."},
+        )
 
     # Override dependency so injected Settings work cleanly in tests
     app.dependency_overrides[get_settings] = lambda: cfg
@@ -1195,14 +1248,9 @@ def create_app(
         return {
             "status": "ok",
             "service": "jarvis-brain",
-            "gemini_configured": bool(cfg.gemini_api_key),
-            "sarvam_configured": bool(cfg.sarvam_api_key),
-            "auth_configured": bool(cfg.jarvis_auth_token),
             "connected_devices": len(devices),
             "pc_agent_connected": pc_agents_online > 0,
             "pc_agents_online": pc_agents_online,
-            "database_backend": getattr(memory, "backend", "sqlite"),
-            "registered_tools": len(safety_gate.list_tools()),
         }
 
     @app.get("/api/auth/whoami")

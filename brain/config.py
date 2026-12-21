@@ -33,7 +33,26 @@ class Settings(BaseSettings):
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     sarvam_api_key: str = Field(default="", alias="SARVAM_API_KEY")
     jarvis_auth_token: str = Field(default="", alias="JARVIS_AUTH_TOKEN")
+    jarvis_pc_token: str = Field(default="", alias="JARVIS_PC_TOKEN")
+    jarvis_mobile_token: str = Field(default="", alias="JARVIS_MOBILE_TOKEN")
     jarvis_guest_token: str = Field(default="", alias="JARVIS_GUEST_TOKEN")
+
+    # Environment & Security hardening
+    jarvis_env: str = Field(default="development", alias="JARVIS_ENV")
+    allow_query_token_auth: bool = Field(default=False, alias="ALLOW_QUERY_TOKEN_AUTH")
+    jarvis_rate_limit_per_min: int = Field(default=120, alias="JARVIS_RATE_LIMIT_PER_MIN", ge=1, le=10000)
+    jarvis_cors_origins: str = Field(
+        default="https://jarvis-brain-ze5i.onrender.com",
+        alias="JARVIS_CORS_ORIGINS",
+    )
+
+    @property
+    def is_production(self) -> bool:
+        import os
+
+        if (self.jarvis_env or "").strip().lower() in {"prod", "production"}:
+            return True
+        return os.environ.get("RENDER", "").strip().lower() in {"true", "1", "yes"}
 
     # Server
     server_host: str = Field(default="0.0.0.0", alias="SERVER_HOST")

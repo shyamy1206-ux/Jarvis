@@ -8,6 +8,7 @@ Supports two distinct roles for Roommate Wi-Fi Hub isolation:
 
 from __future__ import annotations
 
+import hmac
 import secrets
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
@@ -34,10 +35,10 @@ class AuthPrincipal:
 
 
 def verify_bearer_token(expected_token: str, candidate_token: str | None) -> bool:
-    """Verify a token using constant-time comparison. Fail closed if unconfigured."""
+    """Verify a token using constant-time hmac.compare_digest. Fail closed if unconfigured."""
     if not expected_token or not candidate_token:
         return False
-    return secrets.compare_digest(expected_token.encode("utf-8"), candidate_token.encode("utf-8"))
+    return hmac.compare_digest(expected_token.encode("utf-8"), candidate_token.encode("utf-8"))
 
 
 def extract_bearer_from_header(authorization: Optional[str]) -> str | None:
@@ -61,9 +62,15 @@ def resolve_auth_principal(
     if not cleaned:
         return None
 
-    # 1. Owner master token
+    # 1. Owner master token or dedicated PC/Mobile tokens
     if settings.jarvis_auth_token and verify_bearer_token(settings.jarvis_auth_token, cleaned):
         return AuthPrincipal(token=cleaned, role=ROLE_OWNER, owner_name="owner")
+    pc_token = getattr(settings, "jarvis_pc_token", "") or ""
+    if pc_token and verify_bearer_token(pc_token, cleaned):
+        return AuthPrincipal(token=cleaned, role=ROLE_OWNER, owner_name="owner", device_name="pc")
+    mobile_token = getattr(settings, "jarvis_mobile_token", "") or ""
+    if mobile_token and verify_bearer_token(mobile_token, cleaned):
+        return AuthPrincipal(token=cleaned, role=ROLE_OWNER, owner_name="owner", device_name="mobile")
 
     # 2. Explicit static roommate guest token (optional)
     guest_token = getattr(settings, "jarvis_guest_token", "") or ""
@@ -85,19 +92,30 @@ def resolve_auth_principal(
     return None
 
 
+def _query_token_allowed(settings: Settings) -> bool:
+    if getattr(settings, "allow_query_token_auth", False):
+        return True
+    return not getattr(settings, "is_production", False)
+
+
 def get_auth_principal(
     request: Request,
     authorization: Optional[str] = Header(default=None),
     settings: Settings = Depends(get_settings),
 ) -> AuthPrincipal:
     """FastAPI dependency authenticating either ``owner`` or ``roommate_guest`` tokens."""
-    if not settings.jarvis_auth_token:
+    has_any_owner = bool(
+        settings.jarvis_auth_token
+        or getattr(settings, "jarvis_pc_token", "")
+        or getattr(settings, "jarvis_mobile_token", "")
+    )
+    if not has_any_owner:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="JARVIS_AUTH_TOKEN is not configured on the server.",
+            detail="Authentication is not configured on the server.",
         )
     header_token = extract_bearer_from_header(authorization)
-    query_token = request.query_params.get("token")
+    query_token = request.query_params.get("token") if _query_token_allowed(settings) else None
     candidate = header_token or query_token
     team_manager = getattr(request.app.state, "team_manager", None) or getattr(request.app.state, "team", None)
     principal = resolve_auth_principal(candidate, settings, team_manager=team_manager)
@@ -195,7 +213,7 @@ async def authenticate_websocket(
         await websocket.close(code=1011, reason="JARVIS_AUTH_TOKEN not configured")
         return None
     header_token = extract_bearer_from_header(websocket.headers.get("authorization"))
-    query_token = websocket.query_params.get("token")
+    query_token = websocket.query_params.get("token") if _query_token_allowed(settings) else None
     candidate = header_token or query_token
     if team_manager is None:
         app_state = getattr(getattr(websocket, "app", None), "state", None)
