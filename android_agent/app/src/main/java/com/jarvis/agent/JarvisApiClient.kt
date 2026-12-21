@@ -4,12 +4,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -33,14 +35,48 @@ data class PendingApprovalItem(
     val targetDevice: String = "pc"
 )
 
+data class ApprovalResolution(
+    val message: String,
+    val clientActions: List<JSONObject> = emptyList()
+)
+
 data class JarvisCommandResult(
     val ok: Boolean,
     val replyText: String,
     val language: String = "en",
     val confirmationRequired: Boolean = false,
     val pendingConfirmation: PendingApprovalItem? = null,
+    val clientActions: List<JSONObject> = emptyList(),
     val offlineMode: Boolean = false,
     val error: String? = null
+)
+
+data class AgentStepDecision(
+    val action: String,
+    val targetApp: String = "",
+    val nodeIndex: Int? = null,
+    val x: Int? = null,
+    val y: Int? = null,
+    val text: String = "",
+    val submit: Boolean = false,
+    val direction: String = "down",
+    val reason: String = "",
+    val requiresConfirmation: Boolean = false,
+    val blocked: Boolean = false,
+    val blockReason: String = "",
+    val chatSessionId: String = "",
+    val usedFallback: Boolean = false
+)
+
+data class SolveDocumentResult(
+    val ok: Boolean,
+    val sessionId: String,
+    val answer: String,
+    val language: String = "en",
+    val questionCount: Int = 0,
+    val marksPerQuestion: Int? = null,
+    val sourceName: String = "",
+    val usedFilesApi: Boolean = false
 )
 
 /**
@@ -197,7 +233,14 @@ class JarvisApiClient(
         authToken: String,
         approvalId: String,
         approved: Boolean
-    ): Result<String> = withContext(Dispatchers.IO) {
+    ): Result<String> = resolveApprovalWithActions(rawServerUrl, authToken, approvalId, approved).map { it.message }
+
+    suspend fun resolveApprovalWithActions(
+        rawServerUrl: String,
+        authToken: String,
+        approvalId: String,
+        approved: Boolean
+    ): Result<ApprovalResolution> = withContext(Dispatchers.IO) {
         val base = JarvisEndpoints.normalizeHttpBase(rawServerUrl)
             ?: return@withContext Result.failure(IllegalArgumentException("Server URL is not configured."))
         try {
@@ -210,7 +253,18 @@ class JarvisApiClient(
             }
             http.newCall(reqBuilder.build()).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    Result.success(if (approved) "Approved action." else "Denied action.")
+                    val raw = resp.body?.string().orEmpty().ifBlank { "{}" }
+                    val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                    val msg = obj.optString("assistant_text", "")
+                        .ifBlank { if (approved) "Approved action." else "Denied action." }
+                    val actions = mutableListOf<JSONObject>()
+                    val arr = obj.optJSONArray("client_actions")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            arr.optJSONObject(i)?.let { actions.add(it) }
+                        }
+                    }
+                    Result.success(ApprovalResolution(message = msg, clientActions = actions))
                 } else {
                     Result.failure(IllegalStateException("Approval failed (HTTP ${resp.code})"))
                 }
@@ -336,6 +390,7 @@ class JarvisApiClient(
             val payload = JSONObject()
                 .put("text", text)
                 .put("session_id", sessionId)
+                .put("source_device", "android")
                 .toString()
                 .toRequestBody(jsonMedia)
             val reqBuilder = Request.Builder()
@@ -376,12 +431,20 @@ class JarvisApiClient(
                         )
                     } else null
                 } else null
+                val actions = mutableListOf<JSONObject>()
+                val actionsArr = obj.optJSONArray("client_actions")
+                if (actionsArr != null) {
+                    for (i in 0 until actionsArr.length()) {
+                        actionsArr.optJSONObject(i)?.let { actions.add(it) }
+                    }
+                }
                 JarvisCommandResult(
                     ok = true,
                     replyText = replyText,
                     language = obj.optString("language", "en"),
                     confirmationRequired = obj.optBoolean("confirmation_required", false),
                     pendingConfirmation = pendingItem,
+                    clientActions = actions,
                     offlineMode = obj.optBoolean("offline_mode", false),
                     error = obj.optString("error", "").takeIf { it.isNotBlank() && it != "null" }
                 )
@@ -489,6 +552,177 @@ class JarvisApiClient(
             cont.invokeOnCancellation {
                 socket.cancel()
             }
+        }
+    }
+
+    /** Calls POST /agent/step to get ONE atomic UI action for the universal screen agent. */
+    suspend fun requestAgentStep(
+        rawServerUrl: String,
+        authToken: String,
+        goal: String,
+        currentPackage: String,
+        nodes: List<UiNodeSnapshot>,
+        screenshotBase64: String,
+        history: List<JSONObject>,
+        stepNumber: Int,
+        maxSteps: Int = 25,
+        sessionId: String = "android-agent",
+        sharedFileReceived: Boolean = false,
+        sharedFileName: String = ""
+    ): Result<AgentStepDecision> = withContext(Dispatchers.IO) {
+        val base = JarvisEndpoints.normalizeHttpBase(rawServerUrl)
+            ?: return@withContext Result.failure(IllegalArgumentException("Server URL is not configured."))
+        try {
+            val nodesArr = JSONArray().apply { nodes.forEach { put(it.toJson()) } }
+            val histArr = JSONArray().apply { history.forEach { put(it) } }
+            val payload = JSONObject()
+                .put("goal", goal)
+                .put("currentPackage", currentPackage)
+                .put("nodes", nodesArr)
+                .put("screenshotBase64", screenshotBase64)
+                .put("history", histArr)
+                .put("stepNumber", stepNumber)
+                .put("maxSteps", maxSteps)
+                .put("sessionId", sessionId)
+                .put("sharedFileReceived", sharedFileReceived)
+                .put("sharedFileName", sharedFileName)
+                .toString()
+                .toRequestBody(jsonMedia)
+            val reqBuilder = Request.Builder()
+                .url("$base/agent/step")
+                .post(payload)
+            if (authToken.isNotBlank()) {
+                reqBuilder.addHeader("Authorization", "Bearer $authToken")
+            }
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("Agent step HTTP ${resp.code}"))
+                }
+                val obj = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                Result.success(
+                    AgentStepDecision(
+                        action = obj.optString("action", "ask_user"),
+                        targetApp = obj.optString("target_app", ""),
+                        nodeIndex = if (obj.isNull("node_index")) null else obj.optInt("node_index"),
+                        x = if (obj.isNull("x")) null else obj.optInt("x"),
+                        y = if (obj.isNull("y")) null else obj.optInt("y"),
+                        text = obj.optString("text", ""),
+                        submit = obj.optBoolean("submit", false),
+                        direction = obj.optString("direction", "down"),
+                        reason = obj.optString("reason", ""),
+                        requiresConfirmation = obj.optBoolean("requires_confirmation", false),
+                        blocked = obj.optBoolean("blocked", false),
+                        blockReason = obj.optString("block_reason", ""),
+                        chatSessionId = obj.optString("chat_session_id", ""),
+                        usedFallback = obj.optBoolean("used_fallback", false)
+                    )
+                )
+            }
+        } catch (exc: Exception) {
+            Result.failure(exc)
+        }
+    }
+
+    /** Calls POST /agent/solve_document with uploaded bytes (PDF/image/Office) and/or plain text. */
+    suspend fun solveDocument(
+        rawServerUrl: String,
+        authToken: String,
+        instruction: String,
+        textContent: String = "",
+        fileBytes: ByteArray? = null,
+        filename: String = "document.pdf",
+        mimeType: String = "application/pdf",
+        sessionId: String = ""
+    ): Result<SolveDocumentResult> = withContext(Dispatchers.IO) {
+        val base = JarvisEndpoints.normalizeHttpBase(rawServerUrl)
+            ?: return@withContext Result.failure(IllegalArgumentException("Server URL is not configured."))
+        try {
+            val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
+                .addFormDataPart("instruction", instruction)
+            if (textContent.isNotBlank()) {
+                multipart.addFormDataPart("text", textContent)
+            }
+            if (sessionId.isNotBlank()) {
+                multipart.addFormDataPart("session_id", sessionId)
+            }
+            if (filename.isNotBlank()) {
+                multipart.addFormDataPart("source_name", filename)
+            }
+            if (fileBytes != null && fileBytes.isNotEmpty()) {
+                val safeMime = mimeType.ifBlank { "application/octet-stream" }.toMediaType()
+                multipart.addFormDataPart(
+                    "file",
+                    filename.ifBlank { "document.bin" },
+                    fileBytes.toRequestBody(safeMime)
+                )
+            }
+            val reqBuilder = Request.Builder()
+                .url("$base/agent/solve_document")
+                .post(multipart.build())
+            if (authToken.isNotBlank()) {
+                reqBuilder.addHeader("Authorization", "Bearer $authToken")
+            }
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("Solve document HTTP ${resp.code}"))
+                }
+                val obj = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                Result.success(
+                    SolveDocumentResult(
+                        ok = obj.optBoolean("ok", true),
+                        sessionId = obj.optString("session_id", ""),
+                        answer = obj.optString("answer", ""),
+                        language = obj.optString("language", "en"),
+                        questionCount = obj.optInt("question_count", 0),
+                        marksPerQuestion = if (obj.isNull("marks_per_question")) null else obj.optInt("marks_per_question"),
+                        sourceName = obj.optString("source_name", ""),
+                        usedFilesApi = obj.optBoolean("used_files_api", false)
+                    )
+                )
+            }
+        } catch (exc: Exception) {
+            Result.failure(exc)
+        }
+    }
+
+    /** Fetches saved messages for a solved chat session from GET /agent/session/{id}/messages. */
+    suspend fun fetchAgentSessionMessages(
+        rawServerUrl: String,
+        authToken: String,
+        sessionId: String,
+        limit: Int = 30
+    ): Result<List<ChatMessage>> = withContext(Dispatchers.IO) {
+        val base = JarvisEndpoints.normalizeHttpBase(rawServerUrl)
+            ?: return@withContext Result.failure(IllegalArgumentException("Server URL is not configured."))
+        try {
+            val reqBuilder = Request.Builder()
+                .url("$base/agent/session/${java.net.URLEncoder.encode(sessionId, "UTF-8")}/messages?limit=$limit")
+                .get()
+            if (authToken.isNotBlank()) {
+                reqBuilder.addHeader("Authorization", "Bearer $authToken")
+            }
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("Session fetch HTTP ${resp.code}"))
+                }
+                val root = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                val arr = root.optJSONArray("messages") ?: JSONArray()
+                val items = mutableListOf<ChatMessage>()
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    val role = m.optString("role", "assistant")
+                    items.add(
+                        ChatMessage(
+                            text = m.optString("content", ""),
+                            isUser = role.equals("user", ignoreCase = true),
+                            language = m.optString("language", "en")
+                        )
+                    )
+                }
+                Result.success(items)
+            }
+        } catch (exc: Exception) {
+            Result.failure(exc)
         }
     }
 }

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">JARVIS</string>
-    <string name="accessibility_service_description">Allows JARVIS to read screen text and perform approved navigation actions on your device.</string>
+    <string name="accessibility_service_description">Allows JARVIS to read non-sensitive app screens and perform your approved multi-step tasks across apps. UPI, banking, password managers, and security installer screens are strictly blocked.</string>
     <string name="notification_channel_name">JARVIS Connection</string>
     <string name="notification_channel_desc">Keeps JARVIS linked reliably to your Windows PC with quick Pause/Resume controls.</string>
 </resources>

@@ -481,6 +481,7 @@ class JarvisDesktopApp:
         window_title: str = APP_WINDOW_TITLE,
         enable_orb: bool | None = None,
         enable_hotkey: bool | None = None,
+        enable_wake_word: bool | None = None,
         enable_pc_agent: bool = True,
         pc_agent_only: bool = False,
         cloud_brain_url: str = "",
@@ -539,6 +540,7 @@ class JarvisDesktopApp:
         features = self.settings_store.data.features
         self.orb_enabled = bool(features.get("floating_voice_orb", True)) if enable_orb is None else enable_orb
         self.hotkey_enabled = bool(features.get("silent_hotkey_alt_j", True)) if enable_hotkey is None else enable_hotkey
+        self.wake_word_enabled = bool(features.get("wake_word", True)) if enable_wake_word is None else bool(enable_wake_word)
         self.pc_agent_enabled = bool(enable_pc_agent)
 
         self.pause = PauseController(initial_paused=False)
@@ -570,6 +572,8 @@ class JarvisDesktopApp:
         self._tray_thread: threading.Thread | None = None
         self._orb_stop_event = threading.Event()
         self._orb_thread: threading.Thread | None = None
+        self._wake_client: Any | None = None
+        self._wake_thread: threading.Thread | None = None
         self._hotkey_registered = False
         self._stop_event = threading.Event()
         self._shutdown_lock = threading.Lock()
@@ -611,6 +615,8 @@ class JarvisDesktopApp:
                 self.start_quick_bar_hotkey()
             if self.orb_enabled:
                 self.start_voice_orb()
+            if self.wake_word_enabled:
+                self.start_wake_word_listener()
             return True
 
         self._server = self._server_factory(self.host, self.port, self.logger)
@@ -634,6 +640,8 @@ class JarvisDesktopApp:
             self.start_quick_bar_hotkey()
         if self.orb_enabled:
             self.start_voice_orb()
+        if self.wake_word_enabled:
+            self.start_wake_word_listener()
         self.start_server_watchdog()
         return True
 
@@ -692,6 +700,66 @@ class JarvisDesktopApp:
         if hasattr(self._server, "on_app_ready"):
             self._server.on_app_ready = self._attach_brain_callbacks
         self._server.start()
+
+    def start_wake_word_listener(self) -> None:
+        if self._wake_thread is not None and self._wake_thread.is_alive():
+            return
+        try:
+            from pc_agent.wakeword import HandsFreeWakeWordClient, WakeWordConfig
+        except ImportError as exc:
+            self.logger.warning("Hands-free wake-word module unavailable: %s", exc)
+            return
+
+        token = resolve_active_auth_token(self.settings_store.data.jarvis_auth_token)
+        ws_voice_url = (
+            self._cloud_ws_url.replace("/ws/agent", "/ws/voice")
+            if self._cloud_ws_url
+            else f"ws://{self.connect_host}:{self.port}/ws/voice"
+        )
+        cfg = WakeWordConfig(
+            wake_word="jarvis",
+            sensitivity=float(getattr(self.settings_store.data, "wake_word_sensitivity", 0.5)),
+            silence_seconds=1.3,
+            echo_cooldown_seconds=0.5,
+            ws_url=ws_voice_url,
+            auth_token=token,
+        )
+        client = HandsFreeWakeWordClient(
+            config=cfg,
+            enabled=not self.pause.is_paused,
+            on_state_change=lambda st, label: self.logger.debug("Hands-free state -> %s (%s)", st.value, label),
+        )
+        self._wake_client = client
+
+        def _run_wake() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(client.run_forever())
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("Hands-free 'Jarvis' wake-word listener stopped: %s", exc)
+            finally:
+                try:
+                    loop.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        self._wake_thread = threading.Thread(target=_run_wake, name="jarvis-wakeword", daemon=True)
+        self._wake_thread.start()
+        self.logger.info("Started offline hands-free 'Jarvis' wake-word listener (silence=1.3s, echo=0.5s).")
+
+    def stop_wake_word_listener(self, timeout: float = 2.0) -> None:
+        client = self._wake_client
+        self._wake_client = None
+        if client is not None:
+            try:
+                client.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        thread = self._wake_thread
+        self._wake_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
 
     def start_voice_orb(self) -> None:
         if self._orb_thread is not None and self._orb_thread.is_alive():
@@ -783,6 +851,11 @@ class JarvisDesktopApp:
 
     def toggle_pause(self) -> bool:
         paused = self.pause.toggle()
+        if self._wake_client is not None:
+            try:
+                self._wake_client.set_enabled(not paused)
+            except Exception:  # noqa: BLE001
+                pass
         self.logger.info("Status toggled to %s", "Paused" if paused else "Listening")
         if self._icon is not None:
             try:
@@ -857,6 +930,9 @@ class JarvisDesktopApp:
 
         # 2. Stop Floating Voice Orb + WS thread
         self.stop_voice_orb(timeout=2.0)
+
+        # 2a. Stop hands-free wake-word listener cleanly
+        self.stop_wake_word_listener(timeout=2.0)
 
         # 2b. Stop local PC Agent worker cleanly (no orphan Python process)
         self.stop_pc_agent(timeout=3.0)

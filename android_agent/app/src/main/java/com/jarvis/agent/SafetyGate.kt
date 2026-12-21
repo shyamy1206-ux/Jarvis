@@ -10,7 +10,10 @@ object SafetyGate {
         "android_send_sms",
         "android_send_whatsapp",
         "android_place_call",
-        "android_upi_payment"
+        "android_upi_payment",
+        "send_sms_message",
+        "send_whatsapp_message",
+        "call_contact"
     )
 
     fun isAllowed(request: ToolRequest): Pair<Boolean, String?> {

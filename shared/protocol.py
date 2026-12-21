@@ -130,6 +130,7 @@ class CommandResponse(BaseModel):
     status: Literal["completed", "confirmation_required", "error"]
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
     pending_confirmation: ConfirmationRecord | None = None
+    client_actions: list[dict[str, Any]] = Field(default_factory=list)
     audio_base64: str | None = None
     audio_codec: str | None = None
     error: str | None = None

@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -80,6 +80,13 @@ from brain.router import MultiDeviceRouter
 from brain.sandbox import CodeSandbox
 from brain.sarvam_stt import SarvamSTTClient, SarvamSTTError
 from brain.sarvam_tts import SarvamTTSClient, SarvamTTSError
+from brain.screen_agent import (
+    AgentStepRequest,
+    AgentStepResponse,
+    DocumentSolver,
+    ScreenAgentPlanner,
+    SolveDocumentResponse,
+)
 from brain.scheduler import ReminderScheduler
 from brain.speaker_id import SpeakerIDEngine, SpeakerIdentity
 from brain.study_coach import StudyCoach
@@ -90,7 +97,13 @@ from brain.time_travel import TimeTravelWorkflowEngine
 from brain.vision_camera import CameraVisionProcessor
 from brain.workers import BackgroundJobManager
 from brain.tools_registry import create_default_safety_gate
-from brain.voice import ensure_wav_bytes, synthesize_speech, transcribe_audio
+from brain.voice import (
+    ensure_wav_bytes,
+    get_wav_duration_seconds,
+    synthesize_speech,
+    transcribe_audio,
+    transcribe_audio_with_meta,
+)
 from pc_agent.autostart import (
     is_autostart_enabled,
     is_autostart_supported,
@@ -1284,15 +1297,109 @@ def create_app(
         pending = memory.get_latest_pending_confirmation(session_id)
         return {"pending": pending.model_dump(mode="json") if pending else None}
 
+    screen_agent_planner = ScreenAgentPlanner(settings=cfg, genai_client=genai_client)
+    document_solver = DocumentSolver(settings=cfg, memory=memory, genai_client=genai_client)
+    app.state.screen_agent_planner = screen_agent_planner
+    app.state.document_solver = document_solver
+
+    @app.post("/agent/step", response_model=AgentStepResponse, dependencies=[Depends(require_http_auth)])
+    async def agent_step(req: AgentStepRequest) -> AgentStepResponse:
+        return await asyncio.to_thread(screen_agent_planner.decide_step, req)
+
+    @app.post("/agent/solve_document", response_model=SolveDocumentResponse, dependencies=[Depends(require_http_auth)])
+    async def agent_solve_document(request: Request) -> SolveDocumentResponse:
+        content_type = (request.headers.get("content-type") or "").lower()
+        instruction = ""
+        text_content = ""
+        file_bytes: bytes | None = None
+        filename = ""
+        mime_type = ""
+        session_id = ""
+        marks_per_question: int | None = None
+
+        if "multipart/form-data" in content_type or "application/x-www-form-urlencoded" in content_type:
+            form = await request.form()
+            instruction = str(form.get("instruction") or form.get("prompt") or "").strip()
+            text_content = str(form.get("text") or "").strip()
+            session_id = str(form.get("session_id") or "").strip()
+            filename = str(form.get("source_name") or form.get("filename") or "").strip()
+            raw_marks = str(form.get("marks_per_question") or "").strip()
+            if raw_marks.isdigit():
+                marks_per_question = int(raw_marks)
+            upload = form.get("file")
+            if upload is not None and hasattr(upload, "read"):
+                file_bytes = await upload.read()  # type: ignore[union-attr]
+                filename = filename or str(getattr(upload, "filename", "") or "")
+                mime_type = str(getattr(upload, "content_type", "") or "")
+        else:
+            try:
+                body = await request.json()
+            except Exception as exc:  # noqa: BLE001
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid request body: {exc}",
+                ) from exc
+            instruction = str(body.get("instruction") or body.get("prompt") or "").strip()
+            text_content = str(body.get("text") or "").strip()
+            session_id = str(body.get("session_id") or "").strip()
+            filename = str(body.get("source_name") or body.get("filename") or "").strip()
+            mime_type = str(body.get("content_type") or body.get("mime_type") or "").strip()
+            raw_marks_val = body.get("marks_per_question")
+            if isinstance(raw_marks_val, int) and 1 <= raw_marks_val <= 100:
+                marks_per_question = raw_marks_val
+            raw_b64 = str(body.get("content_base64") or body.get("file_base64") or "").strip()
+            if raw_b64:
+                if "," in raw_b64 and raw_b64.startswith("data:"):
+                    raw_b64 = raw_b64.split(",", 1)[1]
+                file_bytes = base64.b64decode(raw_b64)
+
+        if not instruction:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Missing required 'instruction' field.",
+            )
+        if not file_bytes and not text_content:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Provide either an uploaded 'file' or 'text' content.",
+            )
+        try:
+            return await asyncio.to_thread(
+                document_solver.solve,
+                instruction=instruction,
+                text_content=text_content,
+                file_bytes=file_bytes,
+                filename=filename,
+                mime_type=mime_type,
+                session_id=session_id,
+                marks_per_question=marks_per_question,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Document solver failed: {exc}",
+            ) from exc
+
+    @app.get("/agent/session/{session_id}/messages", dependencies=[Depends(require_http_auth)])
+    async def agent_session_messages(session_id: str, limit: int = 30) -> dict[str, Any]:
+        bounded = max(1, min(limit, 100))
+        return {
+            "session_id": session_id,
+            "messages": memory.get_recent_messages(session_id, limit=bounded),
+        }
+
     @app.post("/voice/stt", dependencies=[Depends(require_http_auth)])
     async def voice_stt(
         file: UploadFile = File(...),
         language_code: str | None = Form(default=None),
     ) -> dict[str, Any]:
         audio_bytes = await file.read()
+        wav_bytes = ensure_wav_bytes(audio_bytes, sample_rate=16000, channels=1)
         try:
-            result = await stt.transcribe(
-                audio_bytes,
+            result, engine_used, fallback_reason = await transcribe_audio_with_meta(
+                wav_bytes,
+                settings=cfg,
+                stt_client=stt if cfg.sarvam_api_key else None,
                 filename=file.filename or "audio.wav",
                 content_type=file.content_type or "audio/wav",
                 language_code=language_code,
@@ -1300,8 +1407,69 @@ def create_app(
             return {
                 "transcript": result.transcript,
                 "language_code": result.language_code,
+                "engine_used": engine_used,
+                "duration_seconds": get_wav_duration_seconds(wav_bytes),
+                "fallback_reason": fallback_reason,
             }
         except SarvamSTTError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    @app.post("/voice/transcribe", dependencies=[Depends(require_http_auth)])
+    async def voice_transcribe(request: Request) -> dict[str, Any]:
+        """Accept either multipart WAV upload (file) or JSON {audio_base64, language_code}."""
+        content_type = (request.headers.get("content-type") or "").lower()
+        language_code: str | None = None
+        filename = "audio.wav"
+        mime_type = "audio/wav"
+
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            upload = form.get("file")
+            if upload is None or not hasattr(upload, "read"):
+                raise HTTPException(status_code=400, detail="Missing 'file' upload field.")
+            raw_bytes = await upload.read()
+            filename = getattr(upload, "filename", None) or "audio.wav"
+            mime_type = getattr(upload, "content_type", None) or "audio/wav"
+            lang_val = form.get("language_code")
+            language_code = str(lang_val).strip() if lang_val else None
+        else:
+            try:
+                body = await request.json()
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON body: {exc}") from exc
+            raw_b64 = str(body.get("audio_base64") or "").strip()
+            if not raw_b64:
+                raise HTTPException(status_code=400, detail="Missing 'audio_base64' field.")
+            try:
+                raw_bytes = base64.b64decode(raw_b64)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid base64 audio: {exc}") from exc
+            mime_type = str(body.get("content_type") or "audio/wav")
+            filename = str(body.get("filename") or "audio.wav")
+            lang_val = body.get("language_code")
+            language_code = str(lang_val).strip() if lang_val else None
+
+        if not raw_bytes:
+            raise HTTPException(status_code=400, detail="Audio payload is empty.")
+
+        wav_bytes = ensure_wav_bytes(raw_bytes, sample_rate=16000, channels=1)
+        try:
+            result, engine_used, fallback_reason = await transcribe_audio_with_meta(
+                wav_bytes,
+                settings=cfg,
+                stt_client=stt if cfg.sarvam_api_key else None,
+                filename=filename,
+                content_type=mime_type,
+                language_code=language_code,
+            )
+            return {
+                "transcript": result.transcript,
+                "language_code": result.language_code,
+                "engine_used": engine_used,
+                "duration_seconds": get_wav_duration_seconds(wav_bytes),
+                "fallback_reason": fallback_reason,
+            }
+        except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
     @app.post("/voice/tts", dependencies=[Depends(require_http_auth)])
@@ -1322,9 +1490,10 @@ def create_app(
                 "fallback_used": False,
             }
         except SarvamTTSError as exc:
+            reason = "missing SARVAM_API_KEY" if not (cfg.sarvam_api_key or "").strip() else str(exc)
             logger.warning(
                 "[TTS] /voice/tts Sarvam failed (%s); falling back to offline TTS.",
-                exc,
+                reason,
             )
             try:
                 from brain.voice_nokey import synthesize_speech_nokey
@@ -1337,7 +1506,7 @@ def create_app(
                     "sample_rate": 22050,
                     "engine_used": engine,
                     "fallback_used": True,
-                    "fallback_reason": str(exc),
+                    "fallback_reason": reason,
                 }
             except Exception as fb_exc:  # noqa: BLE001
                 logger.error("[TTS] /voice/tts offline fallback failed: %s", fb_exc)
@@ -2971,7 +3140,11 @@ def create_app(
         pending_before = v_agent.confirmations.get_pending(session_id)
         pending_id_before = pending_before.confirmation_id if pending_before is not None else None
         await dashboard.set_state("Thinking", req.text)
-        llm_res = await v_agent.generate_reply(req.text, session_id=session_id)
+        llm_res = await v_agent.generate_reply(
+            req.text,
+            session_id=session_id,
+            source_device=req.source_device.value if req.source_device else "pc",
+        )
         tool_names = [t.get("name", "") for t in llm_res.tool_calls if t.get("name")]
 
         # If the user answered "yes"/"no" and consumed a pending confirmation, close its dashboard approval card immediately.
@@ -3041,6 +3214,7 @@ def create_app(
             "assistant_text": llm_res.assistant_text,
             "language": llm_res.detected_language.value,
             "tool_calls": llm_res.tool_calls,
+            "client_actions": llm_res.client_actions,
             "confirmation_required": llm_res.confirmation_required,
             "pending_confirmation": llm_res.pending_confirmation,
             "offline_mode": llm_res.offline_mode,
@@ -3174,6 +3348,7 @@ def create_app(
                 "approved": req.approved,
                 "assistant_text": llm_res.assistant_text,
                 "tool_calls": llm_res.tool_calls,
+                "client_actions": llm_res.client_actions,
             }
         return {"approval_id": approval_id, "approved": req.approved, "status": "resolved"}
 

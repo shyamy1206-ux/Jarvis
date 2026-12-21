@@ -49,7 +49,7 @@ VALID_LANGUAGES = frozenset({"en", "mr", "hi"})
 VALID_PERSONALITY_MODES = frozenset({"default", "study_buddy", "demo_mode"})
 
 DEFAULT_FEATURE_TOGGLES: dict[str, bool] = {
-    "wake_word": False,
+    "wake_word": True,
     "floating_voice_orb": False,
     "silent_hotkey_alt_j": True,
     "project_library_auto_search": True,
@@ -133,6 +133,7 @@ class AppSettingsData:
     always_speak_replies: bool = True
     quiet_mode: bool = False
     ask_before_lock_sleep: bool = False
+    wake_word_sensitivity: float = 0.5
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
     preferred_languages: list[str] = field(default_factory=lambda: ["en", "mr", "hi"])
@@ -247,6 +248,7 @@ class AppSettingsStore:
                 always_speak_replies=bool(raw.get("always_speak_replies", True)),
                 quiet_mode=bool(raw.get("quiet_mode", False)),
                 ask_before_lock_sleep=bool(raw.get("ask_before_lock_sleep", False)),
+                wake_word_sensitivity=max(0.1, min(1.0, float(raw.get("wake_word_sensitivity", 0.5)))),
                 ollama_base_url=str(raw.get("ollama_base_url") or "http://localhost:11434").strip(),
                 ollama_model=str(raw.get("ollama_model") or "qwen2.5:7b").strip(),
                 preferred_languages=_normalize_languages(raw.get("preferred_languages")),
@@ -393,6 +395,13 @@ class AppSettingsStore:
             if "ask_before_lock_sleep" in patch:
                 self.data.ask_before_lock_sleep = bool(patch["ask_before_lock_sleep"])
 
+            if "wake_word_sensitivity" in patch:
+                try:
+                    val = float(patch["wake_word_sensitivity"])
+                    self.data.wake_word_sensitivity = max(0.1, min(1.0, round(val, 2)))
+                except (TypeError, ValueError):
+                    pass
+
             if "ollama_base_url" in patch:
                 url = str(patch["ollama_base_url"] or "").strip()
                 if url:
@@ -523,6 +532,7 @@ class AppSettingsStore:
             "always_speak_replies": bool(self.data.always_speak_replies),
             "quiet_mode": bool(self.data.quiet_mode),
             "ask_before_lock_sleep": bool(self.data.ask_before_lock_sleep),
+            "wake_word_sensitivity": float(self.data.wake_word_sensitivity),
             "ollama_base_url": self.data.ollama_base_url,
             "ollama_model": self.data.ollama_model,
             "gemini_api_key_set": bool(eff_gemini),

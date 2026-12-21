@@ -92,7 +92,7 @@
         <div class="waveform-wrap" aria-hidden="true">
           <canvas id="jarvisWaveformCanvas" width="260" height="30"></canvas>
         </div>
-        <p class="orb-status-label" id="orbStatusLabel" aria-live="polite">STANDBY / AWAITING INPUT</p>
+        <p class="orb-status-label" id="orbStatusLabel" aria-live="polite">LISTENING FOR "JARVIS"</p>
       </section>
 
       <!-- Clean Conversation Overlay (scrollable dark-glass chat bubbles) -->
@@ -386,11 +386,18 @@
           <div class="toggle-list">
             <label class="toggle-row">
               <div>
-                <div class="device-name">Wake Word</div>
-                <div class="device-sub">Hands-free "Hey Jarvis" listening</div>
+                <div class="device-name">Hands-Free ("Jarvis")</div>
+                <div class="device-sub">Offline single-word "Jarvis" listening — audio stays local until triggered</div>
               </div>
-              <input type="checkbox" class="ui-switch" data-feature="wake_word" />
+              <input type="checkbox" class="ui-switch" data-feature="wake_word" checked />
             </label>
+            <div class="toggle-row">
+              <div>
+                <div class="device-name">Wake-Word Sensitivity</div>
+                <div class="device-sub">Higher values trigger more easily in quiet rooms (0.1–1.0)</div>
+              </div>
+              <input type="range" id="wakeWordSensitivityInput" min="0.1" max="1.0" step="0.05" value="0.5" aria-label="Wake-Word Sensitivity" />
+            </div>
             <label class="toggle-row">
               <div>
                 <div class="device-name">Floating Voice Orb</div>

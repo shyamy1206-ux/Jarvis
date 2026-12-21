@@ -10,6 +10,7 @@ import android.graphics.Color as AndroidColor
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkRequest
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -55,6 +56,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var pendingTaskQueue: PendingTaskQueueManager
     private lateinit var liveCoachClient: LiveCoachClient
     private lateinit var speechManager: JarvisSpeechManager
+    private val audioRecorder = JarvisAudioRecorder()
+    private lateinit var phoneActionExecutor: AndroidActionExecutor
+    private lateinit var screenAgentRunner: ScreenAgentRunner
+    private val pendingAgentConfirmCallbacks = mutableMapOf<String, (Boolean) -> Unit>()
+    private var isActivityForeground: Boolean = false
+    private var pendingContactAction: PendingPhoneAction? = null
+    private var pendingContactChoice: Pair<PendingPhoneAction, List<ContactMatch>>? = null
     private var lastServiceConnected: Boolean = false
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -90,6 +98,25 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ ->
         // Service notification degrades gracefully if declined on Android 13+.
+    }
+
+    private val contactsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingContactAction
+        pendingContactAction = null
+        if (granted && pending != null) {
+            val payload = org.json.JSONObject()
+                .put("device", "android")
+                .put("action", pending.action)
+                .put("recipient", pending.recipient)
+                .put("message", pending.message)
+            val outcome = phoneActionExecutor.executeClientAction(payload, isAppInForeground = isActivityForeground)
+            handlePhoneActionOutcome(outcome, uiState.lastLanguage.ifBlank { "en" })
+        } else if (!granted && pending != null) {
+            val msg = "Contacts permission is needed to look up ${pending.recipient}. You can also give me their phone number directly."
+            postAssistantPhoneReply(msg, uiState.lastLanguage.ifBlank { "en" })
+        }
     }
 
     private val speechLauncher = registerForActivityResult(
@@ -148,6 +175,72 @@ class MainActivity : ComponentActivity() {
         val initialToken = prefs.getString("auth_token", "").orEmpty()
         val initialDeviceId = prefs.getString("device_id", "android-phone-main").orEmpty()
             .ifBlank { "android-phone-main" }
+        phoneActionExecutor = AndroidActionExecutor(applicationContext, initialDeviceId)
+        screenAgentRunner = ScreenAgentRunner(
+            context = applicationContext,
+            apiClient = apiClient,
+            actionExecutor = phoneActionExecutor,
+            scope = lifecycleScope,
+            onProgress = { status, speak ->
+                runOnUiThread {
+                    uiState = uiState.copy(actionFeedback = status, orbMode = VoiceOrbMode.THINKING)
+                    if (speak) {
+                        speechManager.enqueueReply(
+                            text = status,
+                            language = uiState.lastLanguage.ifBlank { "en" },
+                            serverUrl = uiState.serverUrl,
+                            authToken = uiState.authToken,
+                            offlinePreferred = uiState.offlineBrainPreferred
+                        )
+                    }
+                }
+            },
+            onConfirmRequired = { title, description, callback ->
+                runOnUiThread {
+                    val confirmId = "agent-confirm-${System.currentTimeMillis()}"
+                    pendingAgentConfirmCallbacks[confirmId] = callback
+                    val item = PendingApprovalItem(
+                        approvalId = confirmId,
+                        kind = "screen_agent",
+                        title = title,
+                        description = description,
+                        requester = "JARVIS",
+                        targetDevice = "android"
+                    )
+                    uiState = uiState.copy(
+                        pendingApprovals = (listOf(item) + uiState.pendingApprovals).take(5),
+                        actionFeedback = "$title — Tap Allow or Deny"
+                    )
+                    // Bring JARVIS forward so the user sees the Allow / Deny card.
+                    try {
+                        startActivity(
+                            Intent(applicationContext, MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            }
+                        )
+                    } catch (_: Exception) {
+                    }
+                }
+            },
+            onOpenSolvedChat = { sessionId, summary, answer, language ->
+                runOnUiThread {
+                    openSolvedChatSession(sessionId, summary, answer, language)
+                }
+            },
+            onFinished = { summary, ok ->
+                runOnUiThread {
+                    uiState = uiState.copy(
+                        orbMode = VoiceOrbMode.IDLE,
+                        isSendingPrompt = false,
+                        actionFeedback = summary,
+                        lastAssistantReply = summary
+                    )
+                    if (!ok) {
+                        postAssistantPhoneReply(summary, uiState.lastLanguage.ifBlank { "en" }, speak = true)
+                    }
+                }
+            }
+        )
         val initialMac = prefs.getString("pc_mac", "").orEmpty()
         val hasLocalModel = LocalModelStorage.resolveModelFile(applicationContext) != null
         val initialOfflinePref = if (hasLocalModel) {
@@ -161,6 +254,9 @@ class MainActivity : ComponentActivity() {
         val initialAlwaysSpeak = prefs.getBoolean("always_speak_replies", true)
         val initialQuietMode = prefs.getBoolean("quiet_mode", false)
         val initialAskBeforeLockSleep = prefs.getBoolean("ask_before_lock_sleep", false)
+        val initialHandsFree = prefs.getBoolean("hands_free_enabled", true)
+        val initialBackgroundListen = prefs.getBoolean("background_listen_enabled", true)
+        val initialPauseBeforeSendMs = prefs.getLong("pause_before_send_ms", JarvisAudioRecorder.PAUSE_NORMAL_MS)
         speechManager.alwaysSpeakReplies = initialAlwaysSpeak
         speechManager.quietMode = initialQuietMode
 
@@ -173,8 +269,30 @@ class MainActivity : ComponentActivity() {
             geminiLiveModel = initialLiveModel,
             alwaysSpeakReplies = initialAlwaysSpeak,
             quietMode = initialQuietMode,
-            askBeforeLockSleep = initialAskBeforeLockSleep
+            askBeforeLockSleep = initialAskBeforeLockSleep,
+            handsFreeEnabled = initialHandsFree,
+            backgroundListenEnabled = initialBackgroundListen,
+            pauseBeforeSendMs = initialPauseBeforeSendMs
         )
+
+        JarvisWakeWordService.onCommandRecognized = { spoken ->
+            runOnUiThread {
+                if (spoken.isNotBlank()) {
+                    sendPrompt(spoken)
+                }
+            }
+        }
+        lifecycleScope.launch {
+            var wasSpeaking = false
+            speechManager.isSpeaking.collect { speaking ->
+                if (speaking && !wasSpeaking) {
+                    JarvisWakeWordService.notifySpeakingStarted()
+                } else if (!speaking && wasSpeaking) {
+                    JarvisWakeWordService.notifySpeakingFinished()
+                }
+                wasSpeaking = speaking
+            }
+        }
 
         initHybridRouter()
         observeConnectionForTaskReplay()
@@ -190,9 +308,14 @@ class MainActivity : ComponentActivity() {
             val liveCoachState by liveCoachClient.state.collectAsState()
             val pendingTasks by pendingTaskQueue.tasks.collectAsState()
             val isSpeaking by speechManager.isSpeaking.collectAsState()
+            val wakeState by JarvisWakeWordService.wakeState.collectAsState()
+            val isRecordingAudio by audioRecorder.isRecording.collectAsState()
+            val micLevel by audioRecorder.micLevel.collectAsState()
+            val voiceEngineStatus by speechManager.voiceEngineStatus.collectAsState()
 
             val effectiveOrb = when {
                 connState.isPaused -> VoiceOrbMode.PAUSED
+                isRecordingAudio -> VoiceOrbMode.LISTENING
                 uiState.isSendingPrompt -> VoiceOrbMode.THINKING
                 isSpeaking -> VoiceOrbMode.SPEAKING
                 else -> uiState.orbMode
@@ -208,7 +331,11 @@ class MainActivity : ComponentActivity() {
                     localUiError = uiState.localUiError ?: engineError,
                     liveCoachState = liveCoachState,
                     pendingLaptopTasks = pendingTasks,
-                    orbMode = effectiveOrb
+                    orbMode = effectiveOrb,
+                    wakeState = if (uiState.handsFreeEnabled) wakeState else JarvisWakeState.PAUSED,
+                    micLevel = micLevel,
+                    isRecordingAudio = isRecordingAudio,
+                    voiceEngineStatus = voiceEngineStatus
                 ),
                 onSelectTab = { tab ->
                     uiState = uiState.copy(selectedTab = tab)
@@ -278,6 +405,19 @@ class MainActivity : ComponentActivity() {
                 onOpenAccessibilitySettings = {
                     startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 },
+                onPauseAccessibilityForUpi = {
+                    screenAgentRunner.cancel(quiet = true)
+                    val svc = JarvisAccessibilityService.instance
+                    if (svc != null) {
+                        svc.pauseForUpiSafety()
+                        uiState = uiState.copy(
+                            accessibilityEnabled = false,
+                            actionFeedback = "Cross-App Control paused for UPI / Banking safety."
+                        )
+                    } else {
+                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }
+                },
                 onOpenNotificationSettings = {
                     startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
                 },
@@ -306,6 +446,47 @@ class MainActivity : ComponentActivity() {
                 onToggleAskBeforeLockSleep = { enabled ->
                     encryptedPrefs().edit().putBoolean("ask_before_lock_sleep", enabled).apply()
                     uiState = uiState.copy(askBeforeLockSleep = enabled)
+                },
+                onToggleHandsFree = { enabled ->
+                    encryptedPrefs().edit().putBoolean("hands_free_enabled", enabled).apply()
+                    uiState = uiState.copy(handsFreeEnabled = enabled)
+                    if (enabled) {
+                        ensureMicAndStartWakeWord()
+                    } else {
+                        JarvisWakeWordService.stop(this)
+                    }
+                },
+                onToggleBackgroundListen = { enabled ->
+                    encryptedPrefs().edit().putBoolean("background_listen_enabled", enabled).apply()
+                    uiState = uiState.copy(backgroundListenEnabled = enabled)
+                    if (enabled && uiState.handsFreeEnabled) {
+                        ensureMicAndStartWakeWord()
+                    } else if (!enabled) {
+                        JarvisWakeWordService.stop(this)
+                    }
+                },
+                onSelectPauseBeforeSend = { ms ->
+                    encryptedPrefs().edit().putLong("pause_before_send_ms", ms).apply()
+                    uiState = uiState.copy(pauseBeforeSendMs = ms)
+                },
+                onOpenBatteryOptimization = {
+                    try {
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: Exception) {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
+                },
+                onOpenOverlaySettings = {
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    } catch (_: Exception) {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
                 },
                 onLoadLocalModel = { loadLocalModelFromAppStorage() },
                 onRefreshHybridMode = {
@@ -339,7 +520,25 @@ class MainActivity : ComponentActivity() {
         if (initialServer.isNotBlank() && initialToken.isNotBlank()) {
             startConnectionService()
         }
+        if (initialHandsFree && initialBackgroundListen) {
+            ensureMicAndStartWakeWord()
+        }
         handleLaunchIntent(intent)
+    }
+
+    private fun ensureMicAndStartWakeWord() {
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (hasMic) {
+            JarvisWakeWordService.start(this)
+        } else {
+            pendingAudioAction = {
+                if (uiState.handsFreeEnabled && uiState.backgroundListenEnabled) {
+                    JarvisWakeWordService.start(this)
+                }
+            }
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -365,6 +564,10 @@ class MainActivity : ComponentActivity() {
             }
             return
         }
+        if (launchIntent.action == Intent.ACTION_SEND) {
+            handleIncomingShareIntent(launchIntent)
+            return
+        }
         if (launchIntent.getBooleanExtra(EXTRA_WAKE_SERVICE, false)) {
             launchIntent.removeExtra(EXTRA_WAKE_SERVICE)
             JarvisConnectionService.wakeServiceNow(this)
@@ -378,6 +581,96 @@ class MainActivity : ComponentActivity() {
             launchIntent.removeExtra(EXTRA_WAKE_LAPTOP)
             uiState = uiState.copy(selectedTab = JarvisTab.APPROVALS)
             wakeLaptop()
+        }
+    }
+
+    private fun handleIncomingShareIntent(shareIntent: Intent) {
+        val sharedText = shareIntent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            shareIntent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            shareIntent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        val mimeType = shareIntent.type.orEmpty().ifBlank {
+            streamUri?.let { contentResolver.getType(it) }.orEmpty()
+        }
+        val filename = streamUri?.let { resolveDisplayName(it) }.orEmpty()
+            .ifBlank { if (mimeType.contains("pdf")) "shared.pdf" else if (mimeType.startsWith("image/")) "shared.jpg" else "shared.txt" }
+        var fileBytes: ByteArray? = null
+        if (streamUri != null) {
+            fileBytes = try {
+                contentResolver.openInputStream(streamUri)?.use { it.readBytes() }
+            } catch (_: Exception) {
+                null
+            }
+        }
+        if (fileBytes == null && sharedText.isBlank()) {
+            postAssistantPhoneReply("I couldn't read the shared file or text.", "en")
+            return
+        }
+        val pendingGoal = screenAgentRunner.activeGoal
+        val instruction = if (pendingGoal.isNotBlank()) {
+            pendingGoal
+        } else {
+            "Extract every question from this document and write clear exam-ready answers."
+        }
+        uiState = uiState.copy(
+            selectedTab = JarvisTab.HOME,
+            chatMessages = (uiState.chatMessages + ChatMessage(text = "📎 Shared: $filename", isUser = true, language = "en")).takeLast(40)
+        )
+        screenAgentRunner.handleSharedDocument(
+            serverUrl = uiState.serverUrl,
+            authToken = uiState.authToken,
+            instructionOverride = instruction,
+            textContent = sharedText,
+            fileBytes = fileBytes,
+            filename = filename,
+            mimeType = mimeType
+        )
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        return try {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0).orEmpty() else ""
+                }.orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun openSolvedChatSession(sessionId: String, summary: String, inlineAnswer: String, language: String) {
+        uiState = uiState.copy(selectedTab = JarvisTab.HOME)
+        if (inlineAnswer.isNotBlank()) {
+            val msgs = (uiState.chatMessages + ChatMessage(text = inlineAnswer, isUser = false, language = language)).takeLast(40)
+            uiState = uiState.copy(
+                lastAssistantReply = summary.ifBlank { inlineAnswer.take(180) },
+                lastLanguage = language,
+                chatMessages = msgs
+            )
+            speechManager.enqueueReply(
+                text = summary.ifBlank { "Your solved answers are ready." },
+                language = language,
+                serverUrl = uiState.serverUrl,
+                authToken = uiState.authToken,
+                offlinePreferred = uiState.offlineBrainPreferred
+            )
+            return
+        }
+        if (sessionId.isNotBlank() && uiState.serverUrl.isNotBlank()) {
+            lifecycleScope.launch {
+                val res = apiClient.fetchAgentSessionMessages(uiState.serverUrl, uiState.authToken, sessionId)
+                res.onSuccess { fetched ->
+                    if (fetched.isNotEmpty()) {
+                        uiState = uiState.copy(
+                            chatMessages = fetched.takeLast(40),
+                            lastAssistantReply = summary.ifBlank { fetched.last().text.take(180) }
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -439,7 +732,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isActivityForeground = true
         refreshSystemPermissionFlags()
+    }
+
+    override fun onPause() {
+        isActivityForeground = false
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -543,18 +842,50 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startVoiceInput() {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Jarvis (English / मराठी / हिंदी)")
+        // Tap face or mic button while recording finishes and sends immediately!
+        if (audioRecorder.isRecording.value) {
+            audioRecorder.stopAndSendNow()
+            return
         }
-        try {
-            uiState = uiState.copy(orbMode = VoiceOrbMode.LISTENING)
-            speechLauncher.launch(intent)
-        } catch (_: Exception) {
-            uiState = uiState.copy(
-                orbMode = VoiceOrbMode.IDLE,
-                localUiError = "Voice recognizer unavailable on this device. Use the text box below."
-            )
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasMic) {
+            pendingAudioAction = { startVoiceInput() }
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+
+        // Echo guard: pause background wake-word while capturing the user's long command
+        JarvisWakeWordService.notifySpeakingStarted()
+        uiState = uiState.copy(orbMode = VoiceOrbMode.LISTENING, actionFeedback = null, localUiError = null)
+        audioRecorder.startRecording(silenceTimeoutMs = uiState.pauseBeforeSendMs) { wavBytes ->
+            runOnUiThread {
+                if (wavBytes == null || wavBytes.isEmpty()) {
+                    uiState = uiState.copy(orbMode = VoiceOrbMode.IDLE)
+                    JarvisWakeWordService.notifyTurnComplete()
+                    return@runOnUiThread
+                }
+                uiState = uiState.copy(orbMode = VoiceOrbMode.THINKING)
+                lifecycleScope.launch {
+                    val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        audioRecorder.transcribeWav(
+                            serverUrl = uiState.serverUrl,
+                            authToken = uiState.authToken,
+                            wavBytes = wavBytes
+                        )
+                    }
+                    runOnUiThread {
+                        if (result.transcript.isNotBlank()) {
+                            // sendPrompt displays the full transcribed sentence in the chat bubble immediately
+                            sendPrompt(result.transcript)
+                        } else {
+                            val errMsg = result.error.ifBlank { "No speech detected — please try again." }
+                            uiState = uiState.copy(orbMode = VoiceOrbMode.IDLE, localUiError = errMsg)
+                        }
+                        JarvisWakeWordService.notifyTurnComplete()
+                    }
+                }
+            }
         }
     }
 
@@ -604,6 +935,60 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    private fun postAssistantPhoneReply(message: String, language: String, speak: Boolean = true) {
+        uiState = uiState.copy(
+            lastAssistantReply = message,
+            lastLanguage = language,
+            actionFeedback = message,
+            chatMessages = (uiState.chatMessages + ChatMessage(text = message, isUser = false, language = language)).takeLast(40),
+            localUiError = null,
+            isSendingPrompt = false,
+            orbMode = VoiceOrbMode.IDLE
+        )
+        if (speak) {
+            speechManager.enqueueReply(
+                text = message,
+                language = language,
+                serverUrl = uiState.serverUrl,
+                authToken = uiState.authToken,
+                offlinePreferred = uiState.offlineBrainPreferred
+            )
+        }
+    }
+
+    private fun handlePhoneActionOutcome(outcome: PhoneActionOutcome, language: String) {
+        when (outcome) {
+            is PhoneActionOutcome.Executed -> {
+                postAssistantPhoneReply(outcome.spokenMessage, language, speak = true)
+            }
+            is PhoneActionOutcome.NeedsContactsPermission -> {
+                pendingContactAction = outcome.pendingAction
+                postAssistantPhoneReply(outcome.spokenMessage, language, speak = true)
+                contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+            }
+            is PhoneActionOutcome.NeedsContactChoice -> {
+                pendingContactChoice = outcome.pendingAction to outcome.matches
+                postAssistantPhoneReply(outcome.spokenMessage, language, speak = true)
+            }
+            is PhoneActionOutcome.Failed -> {
+                postAssistantPhoneReply(outcome.spokenMessage, language, speak = true)
+            }
+        }
+    }
+
+    private fun executeClientActions(actions: List<org.json.JSONObject>, language: String): Boolean {
+        if (actions.isEmpty()) return false
+        var handledAny = false
+        for (action in actions) {
+            if (action.optString("device", "android").equals("android", ignoreCase = true)) {
+                val outcome = phoneActionExecutor.executeClientAction(action, isAppInForeground = isActivityForeground)
+                handlePhoneActionOutcome(outcome, language)
+                handledAny = true
+            }
+        }
+        return handledAny
     }
 
     private fun parseConfirmationReply(text: String): Boolean? {
@@ -674,6 +1059,79 @@ class MainActivity : ComponentActivity() {
         val isCloudTarget = uiState.serverUrl.trim().startsWith("https://", ignoreCase = true)
         val detectedLang = detectPromptLanguage(effectivePrompt)
         val userBubble = ChatMessage(text = effectivePrompt, isUser = true, language = detectedLang)
+
+        // Check if we are waiting for the user to disambiguate multiple matching contacts.
+        val choicePair = pendingContactChoice
+        if (choicePair != null) {
+            val (pendingAction, matches) = choicePair
+            val replyLower = effectivePrompt.lowercase().trim().trimEnd('.', '!', '?')
+            if (replyLower in setOf("cancel", "nevermind", "never mind", "stop", "no", "nope")) {
+                pendingContactChoice = null
+                uiState = uiState.copy(chatMessages = (uiState.chatMessages + userBubble).takeLast(40))
+                postAssistantPhoneReply("Cancelled.", detectedLang)
+                return
+            }
+            val numericIdx = replyLower.toIntOrNull()?.minus(1)
+            val chosen = when {
+                numericIdx != null && numericIdx in matches.indices -> matches[numericIdx]
+                else -> matches.firstOrNull {
+                    it.displayName.lowercase().contains(replyLower) ||
+                        it.phoneNumber.replace(Regex("[^0-9]"), "").endsWith(replyLower.replace(Regex("[^0-9]"), "").takeIf { d -> d.length >= 4 } ?: "___")
+                }
+            }
+            if (chosen != null) {
+                pendingContactChoice = null
+                uiState = uiState.copy(chatMessages = (uiState.chatMessages + userBubble).takeLast(40))
+                val outcome = phoneActionExecutor.executeResolvedContactAction(
+                    pendingAction,
+                    chosen,
+                    isAppInForeground = isActivityForeground
+                )
+                handlePhoneActionOutcome(outcome, detectedLang)
+                return
+            }
+        }
+
+        // Multi-step cross-app task routing ("See -> Think -> Act") when Accessibility is enabled.
+        if (!uiState.offlineBrainPreferred &&
+            uiState.serverUrl.isNotBlank() &&
+            JarvisAccessibilityService.isServiceEnabled(this) &&
+            ScreenAgentSafety.looksLikeMultiStepTask(effectivePrompt)
+        ) {
+            uiState = uiState.copy(
+                lastUserTranscript = effectivePrompt,
+                lastLanguage = detectedLang,
+                chatMessages = (uiState.chatMessages + userBubble).takeLast(40),
+                localUiError = null,
+                isSendingPrompt = true,
+                orbMode = VoiceOrbMode.THINKING
+            )
+            screenAgentRunner.start(
+                goal = effectivePrompt,
+                serverUrl = uiState.serverUrl,
+                authToken = uiState.authToken,
+                sessionId = "android-agent"
+            )
+            return
+        }
+
+        // Fast local phone-command check for obvious instant commands ("open yt", "open whatsapp", "open chrome", etc.)
+        // Works immediately even if the Cloud Brain is waking up or temporarily offline.
+        val instantPhoneAction = LocalPhoneCommandParser.parseInstantAction(effectivePrompt)
+        if (instantPhoneAction != null) {
+            uiState = uiState.copy(
+                lastUserTranscript = effectivePrompt,
+                chatMessages = (uiState.chatMessages + userBubble).takeLast(40),
+                localUiError = null
+            )
+            val outcome = phoneActionExecutor.executeClientAction(
+                instantPhoneAction,
+                isAppInForeground = isActivityForeground
+            )
+            handlePhoneActionOutcome(outcome, detectedLang)
+            return
+        }
+
         uiState = uiState.copy(
             lastUserTranscript = effectivePrompt,
             lastAssistantReply = "",
@@ -705,17 +1163,16 @@ class MainActivity : ComponentActivity() {
                     val activePending = uiState.pendingApprovals.firstOrNull()
                     val yesNoDecision = parseConfirmationReply(effectivePrompt)
                     if (activePending != null && yesNoDecision != null && !activePending.approvalId.startsWith("local-confirm-")) {
-                        val resolveRes = apiClient.resolveApproval(
+                        val resolveRes = apiClient.resolveApprovalWithActions(
                             rawServerUrl = uiState.serverUrl,
                             authToken = uiState.authToken,
                             approvalId = activePending.approvalId,
                             approved = yesNoDecision
                         )
                         if (resolveRes.isSuccess) {
-                            val replyText = if (yesNoDecision) {
-                                "Approved: ${activePending.title}"
-                            } else {
-                                "Cancelled: ${activePending.title}"
+                            val resolution = resolveRes.getOrThrow()
+                            val replyText = resolution.message.ifBlank {
+                                if (yesNoDecision) "Approved: ${activePending.title}" else "Cancelled: ${activePending.title}"
                             }
                             uiState = uiState.copy(
                                 pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == activePending.approvalId },
@@ -724,6 +1181,18 @@ class MainActivity : ComponentActivity() {
                                 chatMessages = (uiState.chatMessages + ChatMessage(text = replyText, isUser = false, language = detectedLang)).takeLast(30),
                                 localUiError = null
                             )
+                            val executedPhone = if (yesNoDecision) {
+                                executeClientActions(resolution.clientActions, detectedLang)
+                            } else false
+                            if (!executedPhone) {
+                                speechManager.enqueueReply(
+                                    text = replyText,
+                                    language = detectedLang,
+                                    serverUrl = uiState.serverUrl,
+                                    authToken = uiState.authToken,
+                                    offlinePreferred = uiState.offlineBrainPreferred
+                                )
+                            }
                             return@launch
                         }
                         // If approval expired or wasn't registered on dashboard, fall through to sendCommand("yes"/"no")
@@ -793,13 +1262,16 @@ class MainActivity : ComponentActivity() {
                             isSendingPrompt = false,
                             orbMode = VoiceOrbMode.IDLE
                         )
-                        speechManager.enqueueReply(
-                            text = rawReply,
-                            language = replyLang,
-                            serverUrl = uiState.serverUrl,
-                            authToken = uiState.authToken,
-                            offlinePreferred = uiState.offlineBrainPreferred
-                        )
+                        val executedPhone = executeClientActions(remote.clientActions, replyLang)
+                        if (!executedPhone) {
+                            speechManager.enqueueReply(
+                                text = rawReply,
+                                language = replyLang,
+                                serverUrl = uiState.serverUrl,
+                                authToken = uiState.authToken,
+                                offlinePreferred = uiState.offlineBrainPreferred
+                            )
+                        }
                         if (needsConfirm) {
                             refreshApprovals()
                         }
@@ -867,6 +1339,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun resolveApproval(approvalId: String, approved: Boolean) {
+        val agentCb = pendingAgentConfirmCallbacks.remove(approvalId)
+        if (agentCb != null) {
+            uiState = uiState.copy(
+                pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == approvalId }
+            )
+            agentCb(approved)
+            return
+        }
         val targetItem = uiState.pendingApprovals.firstOrNull { it.approvalId == approvalId }
         if (approvalId.startsWith("local-confirm-")) {
             uiState = uiState.copy(
@@ -876,15 +1356,29 @@ class MainActivity : ComponentActivity() {
             return
         }
         lifecycleScope.launch {
-            val res = apiClient.resolveApproval(uiState.serverUrl, uiState.authToken, approvalId, approved)
-            res.onSuccess { msg ->
-                val label = targetItem?.title?.let { if (approved) "Approved: $it" else "Denied: $it" } ?: msg
+            val res = apiClient.resolveApprovalWithActions(uiState.serverUrl, uiState.authToken, approvalId, approved)
+            res.onSuccess { resolution ->
+                val label = resolution.message.ifBlank {
+                    targetItem?.title?.let { if (approved) "Approved: $it" else "Denied: $it" } ?: "Done."
+                }
                 uiState = uiState.copy(
                     actionFeedback = label,
                     lastAssistantReply = label,
                     pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == approvalId },
                     chatMessages = (uiState.chatMessages + ChatMessage(text = label, isUser = false, language = uiState.lastLanguage)).takeLast(30)
                 )
+                val executedPhone = if (approved) {
+                    executeClientActions(resolution.clientActions, uiState.lastLanguage.ifBlank { "en" })
+                } else false
+                if (!executedPhone) {
+                    speechManager.enqueueReply(
+                        text = label,
+                        language = uiState.lastLanguage.ifBlank { "en" },
+                        serverUrl = uiState.serverUrl,
+                        authToken = uiState.authToken,
+                        offlinePreferred = uiState.offlineBrainPreferred
+                    )
+                }
             }.onFailure { exc ->
                 val errMsg = exc.message ?: "Approval update failed."
                 uiState = uiState.copy(
@@ -1077,11 +1571,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refreshSystemPermissionFlags() {
-        val enabledServices = Settings.Secure.getString(
-            contentResolver,
-            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-        ).orEmpty()
-        val accEnabled = enabledServices.contains(packageName, ignoreCase = true)
+        val accEnabled = JarvisAccessibilityService.isServiceEnabled(this)
         val notifEnabled = NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
         uiState = uiState.copy(
             accessibilityEnabled = accEnabled,

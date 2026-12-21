@@ -194,6 +194,13 @@ data class JarvisMainUiState(
     val alwaysSpeakReplies: Boolean = true,
     val quietMode: Boolean = false,
     val askBeforeLockSleep: Boolean = false,
+    val handsFreeEnabled: Boolean = true,
+    val backgroundListenEnabled: Boolean = true,
+    val wakeState: JarvisWakeState = JarvisWakeState.WAITING,
+    val pauseBeforeSendMs: Long = JarvisAudioRecorder.PAUSE_NORMAL_MS,
+    val micLevel: Float = 0f,
+    val isRecordingAudio: Boolean = false,
+    val voiceEngineStatus: String = "Voice engine: Checking…",
     val isTestingConnection: Boolean = false,
     val connectionTestStatus: String? = null,
     val connectionTestOk: Boolean? = null,
@@ -359,11 +366,17 @@ fun JarvisCompanionApp(
     onTestConnection: (serverUrl: String, authToken: String) -> Unit = { _, _ -> },
     onTogglePauseService: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
+    onPauseAccessibilityForUpi: () -> Unit = {},
     onOpenNotificationSettings: () -> Unit,
     onToggleOfflineBrain: (Boolean) -> Unit,
     onToggleAlwaysSpeak: (Boolean) -> Unit = {},
     onToggleQuietMode: (Boolean) -> Unit = {},
     onToggleAskBeforeLockSleep: (Boolean) -> Unit = {},
+    onToggleHandsFree: (Boolean) -> Unit = {},
+    onToggleBackgroundListen: (Boolean) -> Unit = {},
+    onSelectPauseBeforeSend: (Long) -> Unit = {},
+    onOpenBatteryOptimization: () -> Unit = {},
+    onOpenOverlaySettings: () -> Unit = {},
     onLoadLocalModel: () -> Unit,
     onRefreshHybridMode: () -> Unit,
     onSyncNotes: () -> Unit,
@@ -545,6 +558,13 @@ fun JarvisCompanionApp(
                         onToggleAlwaysSpeak = onToggleAlwaysSpeak,
                         onToggleQuietMode = onToggleQuietMode,
                         onToggleAskBeforeLockSleep = onToggleAskBeforeLockSleep,
+                        onToggleHandsFree = onToggleHandsFree,
+                        onToggleBackgroundListen = onToggleBackgroundListen,
+                        onSelectPauseBeforeSend = onSelectPauseBeforeSend,
+                        onOpenBatteryOptimization = onOpenBatteryOptimization,
+                        onOpenOverlaySettings = onOpenOverlaySettings,
+                        onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+                        onPauseAccessibilityForUpi = onPauseAccessibilityForUpi,
                         onLoadLocalModel = onLoadLocalModel,
                         onRefreshHybridMode = onRefreshHybridMode,
                         onSyncNotes = onSyncNotes,
@@ -672,7 +692,7 @@ private fun JarvisCoreMainTab(
                 onClick = onPushToTalk
             )
             Spacer(modifier = Modifier.height(2.dp))
-            CyanEqualizerWaveform(mode = effectiveMode)
+            CyanEqualizerWaveform(mode = effectiveMode, liveMicLevel = state.micLevel)
             Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = when {
@@ -680,9 +700,18 @@ private fun JarvisCoreMainTab(
                     effectiveMode == VoiceOrbMode.THINKING -> "THINKING..."
                     state.pendingApprovals.isNotEmpty() -> "APPROVAL REQUIRED"
                     effectiveMode == VoiceOrbMode.SPEAKING -> "SPEAKING..."
-                    else -> "STANDBY / AWAITING INPUT"
+                    effectiveMode == VoiceOrbMode.PAUSED || !state.handsFreeEnabled -> "MIC PAUSED"
+                    state.wakeState == JarvisWakeState.LISTENING -> "LISTENING..."
+                    state.wakeState == JarvisWakeState.THINKING -> "THINKING..."
+                    state.wakeState == JarvisWakeState.SPEAKING -> "SPEAKING..."
+                    state.wakeState == JarvisWakeState.PAUSED -> "MIC PAUSED"
+                    else -> "LISTENING FOR \"JARVIS\""
                 },
-                color = if (state.pendingApprovals.isNotEmpty()) HudAmber else HudCyan,
+                color = when {
+                    state.pendingApprovals.isNotEmpty() -> HudAmber
+                    effectiveMode == VoiceOrbMode.PAUSED || !state.handsFreeEnabled || state.wakeState == JarvisWakeState.PAUSED -> HudMuted
+                    else -> HudCyan
+                },
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold,
                 letterSpacing = 2.sp
@@ -1084,7 +1113,7 @@ private fun HolographicWireframeFaceCore(
 }
 
 @Composable
-private fun CyanEqualizerWaveform(mode: VoiceOrbMode) {
+private fun CyanEqualizerWaveform(mode: VoiceOrbMode, liveMicLevel: Float = 0f) {
     val inf = rememberInfiniteTransition(label = "eq")
     val phase by inf.animateFloat(
         initialValue = 0f, targetValue = (2 * PI).toFloat(),
@@ -1095,7 +1124,7 @@ private fun CyanEqualizerWaveform(mode: VoiceOrbMode) {
         val step = size.width / bars
         val ampScale = when (mode) {
             VoiceOrbMode.SPEAKING -> 0.95f
-            VoiceOrbMode.LISTENING -> 0.85f
+            VoiceOrbMode.LISTENING -> if (liveMicLevel > 0.02f) (0.30f + liveMicLevel * 0.70f).coerceIn(0.30f, 1.0f) else 0.75f
             VoiceOrbMode.THINKING -> 0.55f
             else -> 0.22f
         }
@@ -1150,6 +1179,13 @@ private fun JarvisIosSettingsTab(
     onToggleAlwaysSpeak: (Boolean) -> Unit,
     onToggleQuietMode: (Boolean) -> Unit,
     onToggleAskBeforeLockSleep: (Boolean) -> Unit = {},
+    onToggleHandsFree: (Boolean) -> Unit = {},
+    onToggleBackgroundListen: (Boolean) -> Unit = {},
+    onSelectPauseBeforeSend: (Long) -> Unit = {},
+    onOpenBatteryOptimization: () -> Unit = {},
+    onOpenOverlaySettings: () -> Unit = {},
+    onOpenAccessibilitySettings: () -> Unit = {},
+    onPauseAccessibilityForUpi: () -> Unit = {},
     onLoadLocalModel: () -> Unit,
     onRefreshHybridMode: () -> Unit,
     onSyncNotes: () -> Unit,
@@ -1278,11 +1314,183 @@ private fun JarvisIosSettingsTab(
             }
         }
 
+        // Grouped iOS Card 1.5: Phone Control (Cross-App Accessibility + UPI-Safe Pause)
+        Surface(shape = RoundedCornerShape(20.dp), color = HudGlass, border = BorderStroke(1.dp, HudHairline)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Phone Control", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    val enabled = state.accessibilityEnabled
+                    val pillColor = if (enabled) HudGreen else HudAmber
+                    val pillBg = if (enabled) Color(0x2622C55E) else Color(0x26F59E0B)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = pillBg,
+                        border = BorderStroke(1.dp, pillColor),
+                        modifier = Modifier.clickable { onOpenAccessibilitySettings() }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(pillColor))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (enabled) "Cross-App Control: Enabled" else "Cross-App Control: Off",
+                                color = pillColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+
+                if (!state.accessibilityEnabled) {
+                    Text(
+                        text = "One-time setup: Tap the status pill above → Installed apps → JARVIS → Turn On. If Android greys it out, open App Info → ⋮ menu → \"Allow restricted settings\" first.",
+                        color = HudMuted,
+                        fontSize = 11.sp
+                    )
+                } else {
+                    Text(
+                        text = "UPI, banking, password managers & security installer screens are always hard-blocked.",
+                        color = HudMuted,
+                        fontSize = 11.sp
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = onOpenAccessibilitySettings,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, HudCyanBorder),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = if (state.accessibilityEnabled) "Accessibility" else "Enable Control",
+                            color = HudCyan,
+                            fontSize = 12.sp,
+                            maxLines = 1
+                        )
+                    }
+                    Button(
+                        onClick = onPauseAccessibilityForUpi,
+                        enabled = state.accessibilityEnabled,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color(0xFFDC2626),
+                            contentColor = Color.White,
+                            disabledContainerColor = Color(0x22FFFFFF),
+                            disabledContentColor = HudMuted
+                        ),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.weight(1.1f)
+                    ) {
+                        Text("Pause for UPI / Banking", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                }
+            }
+        }
+
         // Grouped iOS Card 2: Voice & Language
         Surface(shape = RoundedCornerShape(20.dp), color = HudGlass, border = BorderStroke(1.dp, HudHairline)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Voice & Language", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                 Text("Auto-detects English, मराठी (Marathi), and हिंदी (Hindi) when you speak or type.", color = HudMuted, fontSize = 12.sp)
+                Text(
+                    text = state.voiceEngineStatus,
+                    color = if (state.voiceEngineStatus.contains("Sarvam AI")) HudGreen else HudAmber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                HorizontalDivider(color = HudHairline)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Pause Before Sending", color = HudText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Text("How long JARVIS waits quietly before finishing your sentence", color = HudMuted, fontSize = 11.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        val options = listOf(
+                            "Short: 1.5s" to JarvisAudioRecorder.PAUSE_SHORT_MS,
+                            "Normal: 2.5s" to JarvisAudioRecorder.PAUSE_NORMAL_MS,
+                            "Long: 4.0s" to JarvisAudioRecorder.PAUSE_LONG_MS
+                        )
+                        options.forEach { (label, ms) ->
+                            val selected = state.pauseBeforeSendMs == ms
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) Color(0x3800D9FF) else Color(0x14FFFFFF),
+                                border = BorderStroke(1.dp, if (selected) HudCyan else HudHairline),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { onSelectPauseBeforeSend(ms) }
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (selected) Color.White else HudMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 7.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                HorizontalDivider(color = HudHairline)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Hands-Free (\"Jarvis\")", color = HudText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Say \"Jarvis\" with no button — supports pause or one-breath commands", color = HudMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = state.handsFreeEnabled,
+                        onCheckedChange = onToggleHandsFree,
+                        colors = SwitchDefaults.colors(checkedTrackColor = HudCyan, checkedThumbColor = Color.White)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Listen in Background", color = HudText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Keep listening with compact notification & Pause button", color = HudMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = state.backgroundListenEnabled,
+                        onCheckedChange = onToggleBackgroundListen,
+                        colors = SwitchDefaults.colors(checkedTrackColor = HudCyan, checkedThumbColor = Color.White)
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenBatteryOptimization,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, HudCyanBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Battery Optimization (Set Unrestricted)", color = HudCyan, fontSize = 12.sp, maxLines = 1)
+                }
+                Text(
+                    "Allow \"Display over other apps\" if you want background voice commands to open apps automatically instead of posting a tap notification.",
+                    color = HudMuted,
+                    fontSize = 11.sp
+                )
+                OutlinedButton(
+                    onClick = onOpenOverlaySettings,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, HudCyanBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Display over other apps (Auto-launch)", color = HudCyan, fontSize = 12.sp, maxLines = 1)
+                }
                 HorizontalDivider(color = HudHairline)
                 Row(
                     modifier = Modifier.fillMaxWidth(),

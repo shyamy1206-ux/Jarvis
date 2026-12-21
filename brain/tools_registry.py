@@ -304,6 +304,73 @@ def build_default_tool_specs() -> dict[str, ToolSpec]:
         ),
         # ---------------- Android Tools ----------------
         ToolSpec(
+            name="open_phone_app",
+            description="Open an installed app on the Android phone by name or alias (e.g., yt/youtube, whatsapp, insta/instagram, chrome, camera, maps, calculator, clock, settings, spotify).",
+            target="android",
+            safety_level=SafetyLevel.SAFE,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "app": {"type": "string", "description": "App name, alias, or package name."},
+                },
+                "required": ["app"],
+            },
+        ),
+        ToolSpec(
+            name="youtube_search",
+            description="Open YouTube on the Android phone directly to search results for a topic.",
+            target="android",
+            safety_level=SafetyLevel.SAFE,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search topic for YouTube."},
+                },
+                "required": ["query"],
+            },
+        ),
+        ToolSpec(
+            name="send_whatsapp_message",
+            description="Open WhatsApp chat on the Android phone with recipient and message pre-filled. ALWAYS requires confirmation.",
+            target="android",
+            safety_level=SafetyLevel.CONFIRM_REQUIRED,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "recipient": {"type": "string", "description": "Contact name or phone number."},
+                    "message": {"type": "string", "description": "Message text."},
+                },
+                "required": ["recipient", "message"],
+            },
+        ),
+        ToolSpec(
+            name="send_sms_message",
+            description="Open the Android Messages app pre-filled with recipient and SMS body. ALWAYS requires confirmation.",
+            target="android",
+            safety_level=SafetyLevel.CONFIRM_REQUIRED,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "recipient": {"type": "string", "description": "Contact name or phone number."},
+                    "message": {"type": "string", "description": "SMS body text."},
+                },
+                "required": ["recipient", "message"],
+            },
+        ),
+        ToolSpec(
+            name="call_contact",
+            description="Open the Android dialer pre-filled with the contact's number (ACTION_DIAL). ALWAYS requires confirmation.",
+            target="android",
+            safety_level=SafetyLevel.CONFIRM_REQUIRED,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "recipient": {"type": "string", "description": "Contact name or phone number."},
+                },
+                "required": ["recipient"],
+            },
+        ),
+        ToolSpec(
             name="android_get_device_status",
             description="Read Android battery percentage, charging state, and foreground app.",
             target="android",

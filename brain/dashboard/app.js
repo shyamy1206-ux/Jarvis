@@ -1952,6 +1952,13 @@
     if (askBeforeLockSleepEl) {
       askBeforeLockSleepEl.checked = s.ask_before_lock_sleep === true;
     }
+    const wakeSensEl = document.getElementById("wakeWordSensitivityInput");
+    if (wakeSensEl && typeof s.wake_word_sensitivity === "number") {
+      wakeSensEl.value = String(s.wake_word_sensitivity);
+    }
+    if (typeof window.__jarvisSyncHandsFree === "function") {
+      window.__jarvisSyncHandsFree(features.wake_word !== false, s.wake_word_sensitivity);
+    }
     if (experimentalBrowserControlToggle) {
       experimentalBrowserControlToggle.checked = s.experimental_browser_control === true;
     }
@@ -2036,6 +2043,11 @@
     const askBeforeLockSleepEl = document.getElementById("askBeforeLockSleepToggle");
     if (askBeforeLockSleepEl) {
       payload.ask_before_lock_sleep = Boolean(askBeforeLockSleepEl.checked);
+    }
+    const wakeSensEl = document.getElementById("wakeWordSensitivityInput");
+    if (wakeSensEl) {
+      const parsed = parseFloat(wakeSensEl.value);
+      if (!Number.isNaN(parsed)) payload.wake_word_sensitivity = parsed;
     }
     if (experimentalBrowserControlToggle) {
       payload.experimental_browser_control = Boolean(experimentalBrowserControlToggle.checked);
@@ -3069,6 +3081,9 @@
     return "idle";
   }
 
+  let handsFreeEnabled = true;
+  let handsFreeSpeaking = false;
+
   function updateOrbStatusText(mode, custom) {
     if (!orbStatusLabel) return;
     if (custom) { orbStatusLabel.textContent = custom; return; }
@@ -3078,8 +3093,16 @@
       mode === "speaking" ? "SPEAKING..." :
       mode === "approval" ? "APPROVAL REQUIRED" :
       mode === "offline" ? "NOT CONNECTED" :
-      "STANDBY / AWAITING INPUT";
+      mode === "paused" ? "MIC PAUSED" :
+      (handsFreeEnabled ? 'LISTENING FOR "JARVIS"' : "MIC PAUSED");
   }
+
+  window.__jarvisSyncHandsFree = (enabled, _sensitivity) => {
+    handsFreeEnabled = Boolean(enabled);
+    if (!orbOverride && !handsFreeSpeaking) {
+      updateOrbStatusText(computeEffectiveOrbState(), null);
+    }
+  };
 
   window.__jarvisSetOrbOverride = (mode, label) => {
     orbOverride = mode || null;
@@ -3366,9 +3389,18 @@
         const utter = new SpeechSynthesisUtterance(clean);
         const l = String(lang || "").toLowerCase();
         utter.lang = l === "mr" ? "mr-IN" : (l === "hi" ? "hi-IN" : "en-IN");
-        utter.onstart = () => { if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride("speaking", "SPEAKING..."); };
-        utter.onend = () => { if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride(null); };
-        utter.onerror = () => { if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride(null); };
+        utter.onstart = () => {
+          handsFreeSpeaking = true;
+          if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride("speaking", "SPEAKING...");
+        };
+        const _afterSpeak = () => {
+          setTimeout(() => {
+            handsFreeSpeaking = false;
+            if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride(null);
+          }, 500);
+        };
+        utter.onend = _afterSpeak;
+        utter.onerror = _afterSpeak;
         window.speechSynthesis.speak(utter);
       } catch (_) {}
     }

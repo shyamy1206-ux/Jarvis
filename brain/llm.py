@@ -80,18 +80,27 @@ from shared.safety import (
     ToolTier,
     check_permanent_denylist,
 )
+from brain.phone_actions import (
+    PHONE_ACTION_TOOL_NAMES,
+    PHONE_ACTION_TOOL_SPECS,
+    build_phone_action_payload,
+    format_phone_action_reply,
+    format_phone_confirmation_prompt,
+    parse_phone_action_intent,
+)
 
 logger = logging.getLogger(__name__)
 
-VOICE_SYSTEM_INSTRUCTION = """You are JARVIS, a sharp, concise multilingual voice assistant controlling a Windows PC.
+VOICE_SYSTEM_INSTRUCTION = """You are JARVIS, a sharp, concise multilingual voice assistant controlling an Android phone and a Windows PC.
 
 Rules:
 1. Detect and match the user's spoken language/code-mix exactly: English, Marathi, Hindi, Hinglish, or Minglish. When replying in Hindi/Hinglish or Marathi/Minglish, keep Hindi/Marathi words in Devanagari script and English words in English letters so TTS pronounces mixed sentences naturally.
 2. Keep spoken answers crisp and under 2 to 3 short sentences unless the user explicitly asks for detail.
 3. Never use markdown symbols (*, _, #, `, bullets, links, or code blocks) in spoken responses.
-4. Use structured tool calls whenever a time check, web search, or Windows PC action is requested.
-5. High-risk CONFIRM_REQUIRED tools are gated by the server ConfirmationManager. Never pretend they ran before confirmation.
-6. Never invent tool outputs; if a tool returns an error or the PC agent is offline, report it briefly and honestly in the user's language.
+4. Use structured tool calls whenever a time check, web search, Android phone action, or Windows PC action is requested.
+5. Android phone routing: Never route obvious mobile apps (WhatsApp, Instagram, Maps, Camera, Clock, Messages, or "open yt" / "open youtube" from the phone) to Windows PC unless the user explicitly says "on my laptop" or "on my PC". Use open_phone_app, youtube_search, send_whatsapp_message, send_sms_message, and call_contact for phone actions.
+6. High-risk CONFIRM_REQUIRED tools are gated by the server ConfirmationManager. Never pretend they ran before confirmation.
+7. Never invent tool outputs; if a tool returns an error or the PC agent is offline, report it briefly and honestly in the user's language.
 """
 
 
@@ -1242,6 +1251,7 @@ ALL_VOICE_TOOL_SPECS: dict[str, ToolSpec] = {
     **MULTI_DEVICE_AND_HOME_TOOL_SPECS,
     **AUTOMATION_TOOL_SPECS,
     **PC_TOOL_SPECS,
+    **PHONE_ACTION_TOOL_SPECS,
 }
 
 # Harmless Q&A tools allowed for unrecognized 'guest' voices (ZERO device/file/memory access)
@@ -1363,6 +1373,7 @@ class VoiceLLMResult:
     detected_language: LanguageCode
     language_code: str
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    client_actions: list[dict[str, Any]] = field(default_factory=list)
     confirmation_required: bool = False
     pending_confirmation: dict[str, Any] | None = None
     offline_mode: bool = False
@@ -1991,6 +2002,19 @@ class VoiceLLMAgent:
                     "error": str(exc),
                 }
 
+        # Android phone-action tools execute directly on the paired phone via structured client_actions.
+        if spec.target == "android" or tool_name in PHONE_ACTION_TOOL_NAMES:
+            payload = build_phone_action_payload(tool_name, arguments)
+            return {
+                "name": tool_name,
+                "args": arguments,
+                "device": "android",
+                "safety_level": tier.value,
+                "ok": True,
+                "output": payload,
+                "error": None,
+            }
+
         # Dispatch PC tool to connected WebSocket agent (device_id="pc")
         if self.device_hub is None:
             return {
@@ -2424,6 +2448,7 @@ class VoiceLLMAgent:
         speaker_name: str | None = None,
         voice_mode: bool = True,
         store_interactions: bool | None = None,
+        source_device: str = "pc",
     ) -> VoiceLLMResult:
         """Process a user turn: check pending confirmation first, then route via Gemini 3.5 Flash Lite."""
         detected = detect_language(user_text, sarvam_language_code=sarvam_language_code)
@@ -2497,17 +2522,82 @@ class VoiceLLMAgent:
                 confirmed=True,
             )
             tool_ms = round((time.perf_counter() - tool_t0) * 1000.0, 2)
-            summary = self._format_fallback_tool_summary(lang, [res])
+            client_actions: list[dict[str, Any]] = []
+            if pending_action.target == "android" or pending_action.tool_name in PHONE_ACTION_TOOL_NAMES:
+                payload = res.get("output") if isinstance(res.get("output"), dict) else build_phone_action_payload(
+                    pending_action.tool_name, pending_action.arguments
+                )
+                client_actions.append(payload)
+                summary = format_phone_action_reply(pending_action.tool_name, pending_action.arguments)
+            else:
+                summary = self._format_fallback_tool_summary(lang, [res])
             self._record_session_turn(session_id, user_text, summary)
             return VoiceLLMResult(
                 assistant_text=summary,
                 detected_language=lang,
                 language_code=to_sarvam_tts_language(lang),
                 tool_calls=[res],
+                client_actions=client_actions,
                 error=res["error"] if not res["ok"] else None,
                 tool_ms=tool_ms,
                 provider="confirmation",
                 estimated_tokens=estimate_tokens(user_text, summary),
+            )
+
+        # 1b. Direct phone-action routing (targets device="android" unless user explicitly says "on my laptop").
+        # Runs fast & deterministically even when Gemini is cold/offline or not configured.
+        phone_intent = parse_phone_action_intent(user_text, source_device=source_device)
+        if phone_intent is not None:
+            p_tool = phone_intent["tool_name"]
+            p_args = phone_intent["arguments"]
+            p_needs_confirm = bool(phone_intent["requires_confirmation"])
+            if p_needs_confirm:
+                prompt = sanitize_spoken_reply(format_phone_confirmation_prompt(p_tool, p_args))
+                pending: PendingAction = self.confirmations.create_pending(
+                    session_id=session_id,
+                    tool_name=p_tool,
+                    arguments=p_args,
+                    target="android",
+                    reason=prompt,
+                    risk_tags=["phone_communication"],
+                    spoken_prompt=prompt,
+                    language=detected.value,
+                )
+                self._record_session_turn(session_id, user_text, prompt)
+                return VoiceLLMResult(
+                    assistant_text=prompt,
+                    detected_language=detected,
+                    language_code=tts_lang,
+                    tool_calls=[
+                        {
+                            "name": p_tool,
+                            "args": p_args,
+                            "device": "android",
+                            "safety_level": ToolTier.CONFIRM_REQUIRED.value,
+                            "ok": True,
+                            "output": phone_intent["payload"],
+                            "error": None,
+                        }
+                    ],
+                    confirmation_required=True,
+                    pending_confirmation=pending.to_dict(),
+                    provider="phone_action",
+                    estimated_tokens=estimate_tokens(user_text, prompt),
+                )
+            tool_t0 = time.perf_counter()
+            res = await self.execute_tool(p_tool, p_args, confirmed=False)
+            tool_ms = round((time.perf_counter() - tool_t0) * 1000.0, 2)
+            reply = sanitize_spoken_reply(format_phone_action_reply(p_tool, p_args))
+            self._record_session_turn(session_id, user_text, reply)
+            return VoiceLLMResult(
+                assistant_text=reply,
+                detected_language=detected,
+                language_code=tts_lang,
+                tool_calls=[res],
+                client_actions=[res["output"]] if isinstance(res.get("output"), dict) else [],
+                tool_ms=tool_ms,
+                provider="phone_action",
+                estimated_tokens=estimate_tokens(user_text, reply),
             )
 
         # Answer simple clock questions locally. This avoids a network/LLM round trip
@@ -2934,11 +3024,19 @@ class VoiceLLMAgent:
 
         self._record_session_turn(session_id, user_text, final_text)
         first_err = next((item["error"] for item in tool_results if not item["ok"]), None)
+        extracted_client_actions = [
+            item["output"]
+            for item in tool_results
+            if item.get("ok")
+            and isinstance(item.get("output"), dict)
+            and item["output"].get("device") == "android"
+        ]
         return VoiceLLMResult(
             assistant_text=final_text,
             detected_language=detected,
             language_code=tts_lang,
             tool_calls=tool_results,
+            client_actions=extracted_client_actions,
             error=first_err,
             llm_ms=round(llm_elapsed_ms, 2),
             tool_ms=round(tool_elapsed_ms, 2),

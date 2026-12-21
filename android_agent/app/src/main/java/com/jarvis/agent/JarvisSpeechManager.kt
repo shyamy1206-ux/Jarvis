@@ -1,7 +1,11 @@
 package com.jarvis.agent
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.media.MediaPlayer
+import android.os.Build
 import android.speech.tts.TextToSpeech
 import android.util.Base64
 import android.util.Log
@@ -47,6 +51,7 @@ class JarvisSpeechManager(
     }
 
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -75,6 +80,9 @@ class JarvisSpeechManager(
 
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+
+    private val _voiceEngineStatus = MutableStateFlow("Voice engine: Checking…")
+    val voiceEngineStatus: StateFlow<String> = _voiceEngineStatus.asStateFlow()
 
     private var tts: TextToSpeech? = TextToSpeech(appContext, this)
 
@@ -138,8 +146,10 @@ class JarvisSpeechManager(
             val remoteOk = trySarvamViaServer(base, item.authToken, item.text, item.language)
             if (remoteOk) return
         } else if (item.offlinePreferred) {
+            _voiceEngineStatus.value = "Voice engine: Phone fallback (offline mode)"
             Log.i(TAG, "Offline mode preferred — using Android offline TextToSpeech.")
         } else {
+            _voiceEngineStatus.value = "Voice engine: Phone fallback (server URL not set)"
             Log.w(TAG, "Server URL not configured for Sarvam TTS — falling back to offline Android TextToSpeech.")
         }
 
@@ -167,6 +177,7 @@ class JarvisSpeechManager(
             response.use { resp ->
                 if (!resp.isSuccessful) {
                     val errSnippet = resp.body?.string()?.take(200).orEmpty()
+                    _voiceEngineStatus.value = "Voice engine: Phone fallback (HTTP ${resp.code})"
                     Log.w(
                         TAG,
                         "Sarvam/server TTS failed (HTTP ${resp.code}): $errSnippet — falling back to offline Android TextToSpeech."
@@ -177,21 +188,28 @@ class JarvisSpeechManager(
                 val json = JSONObject(raw)
                 val b64 = json.optString("audio_base64", "")
                 val codec = json.optString("codec", "wav").ifBlank { "wav" }
+                val engineUsed = json.optString("engine_used", "sarvam")
                 val fallbackUsed = json.optBoolean("fallback_used", false)
                 val fallbackReason = json.optString("fallback_reason", "")
-                if (fallbackUsed && fallbackReason.isNotBlank()) {
-                    Log.w(TAG, "Server TTS used fallback (${json.optString("engine_used")}): $fallbackReason")
+                if (fallbackUsed) {
+                    val detail = fallbackReason.ifBlank { engineUsed }
+                    _voiceEngineStatus.value = "Voice engine: Phone fallback ($detail)"
+                    Log.w(TAG, "Server TTS used fallback ($engineUsed): $detail")
+                } else {
+                    _voiceEngineStatus.value = "Voice engine: Sarvam AI"
                 }
                 if (b64.isBlank()) {
+                    _voiceEngineStatus.value = "Voice engine: Phone fallback (empty audio)"
                     Log.w(TAG, "Server TTS returned empty audio_base64 — falling back to offline Android TextToSpeech.")
                     return false
                 }
                 val bytes = Base64.decode(b64, Base64.DEFAULT)
                 playAudioBytesAndWait(bytes, codec)
-                Log.i(TAG, "Spoken via server TTS (${json.optString("engine_used", "sarvam")}): ${text.take(60)}")
+                Log.i(TAG, "Spoken via server TTS ($engineUsed): ${text.take(60)}")
                 true
             }
         } catch (exc: Exception) {
+            _voiceEngineStatus.value = "Voice engine: Phone fallback (${exc.javaClass.simpleName})"
             Log.w(
                 TAG,
                 "Sarvam/server TTS error (${exc.javaClass.simpleName}: ${exc.message}) — falling back to offline Android TextToSpeech."
@@ -203,11 +221,24 @@ class JarvisSpeechManager(
     private suspend fun playAudioBytesAndWait(bytes: ByteArray, codec: String) {
         val ext = if (codec.equals("mp3", ignoreCase = true)) "mp3" else "wav"
         val tmpFile = File.createTempFile("jarvis_tts_", ".$ext", appContext.cacheDir)
+        val focusAttrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        var focusRequest: AudioFocusRequest? = null
         try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(focusAttrs)
+                    .build()
+                audioManager?.requestAudioFocus(focusRequest)
+            }
             tmpFile.writeBytes(bytes)
             suspendCancellableCoroutine { cont ->
                 val player = MediaPlayer()
                 try {
+                    player.setAudioAttributes(focusAttrs)
+                    player.setVolume(1.0f, 1.0f)
                     player.setDataSource(tmpFile.absolutePath)
                     player.setOnCompletionListener { mp ->
                         mp.release()
@@ -238,6 +269,12 @@ class JarvisSpeechManager(
                 }
             }
         } finally {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusRequest != null) {
+                try {
+                    audioManager?.abandonAudioFocusRequest(focusRequest)
+                } catch (_: Exception) {
+                }
+            }
             tmpFile.delete()
         }
     }
