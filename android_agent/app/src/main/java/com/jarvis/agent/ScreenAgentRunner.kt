@@ -283,6 +283,62 @@ class ScreenAgentRunner(
                         }
                     }
 
+                    service.waitForUiChange()
+
+                    // Verify the window package or screen tree actually changed before claiming success.
+                    val needsVerify = decision.action in setOf("open_app", "tap_node", "tap_xy", "type_text")
+                    var verified = ok
+                    var retried = false
+                    if (needsVerify && ok && isRunning) {
+                        val (afterPkg, afterNodes) = service.captureCompactNodes()
+                        val afterSig = "$afterPkg|" + afterNodes.take(40).joinToString("|") {
+                            "${it.text}:${it.desc}:${it.bounds}"
+                        }
+                        if (afterPkg == pkg && afterSig == sig) {
+                            // Retry once with an alternate strategy when the screen did not change.
+                            retried = true
+                            val retryOk = when (decision.action) {
+                                "tap_node" -> {
+                                    val rect = decision.nodeIndex?.let { idx ->
+                                        nodes.firstOrNull { it.index == idx }?.rect
+                                    }
+                                    if (rect != null && !rect.isEmpty) {
+                                        service.tapXY(rect.centerX(), rect.centerY())
+                                    } else {
+                                        decision.nodeIndex?.let { service.tapNodeByIndex(it) } ?: false
+                                    }
+                                }
+                                "open_app" -> {
+                                    val outcome = actionExecutor.executeClientAction(
+                                        JSONObject().put("action", "open_phone_app").put("app", decision.targetApp),
+                                        isAppInForeground = true
+                                    )
+                                    outcome is PhoneActionOutcome.Executed
+                                }
+                                "type_text" -> service.typeText(decision.nodeIndex, decision.text, decision.submit)
+                                else -> false
+                            }
+                            if (retryOk) {
+                                service.waitForUiChange()
+                                val (retryPkg, retryNodes) = service.captureCompactNodes()
+                                val retrySig = "$retryPkg|" + retryNodes.take(40).joinToString("|") {
+                                    "${it.text}:${it.desc}:${it.bounds}"
+                                }
+                                verified = (retryPkg != pkg || retrySig != sig)
+                            } else {
+                                verified = false
+                            }
+                            if (!verified) {
+                                ok = false
+                                resultNote = "$resultNote (screen unchanged after retry)"
+                            } else {
+                                resultNote = "$resultNote (verified after retry)"
+                            }
+                        } else {
+                            verified = true
+                        }
+                    }
+
                     history.add(
                         JSONObject()
                             .put("step", step)
@@ -290,13 +346,13 @@ class ScreenAgentRunner(
                             .put("action", decision.action)
                             .put("reason", decision.reason)
                             .put("ok", ok)
+                            .put("verified", verified)
+                            .put("retried", retried)
                             .put("result", resultNote)
                     )
                     if (history.size > 10) {
                         history.removeAt(0)
                     }
-
-                    service.waitForUiChange()
                 }
 
                 onFinished("Stopped after reaching the $MAX_STEPS-step safety limit.", false)

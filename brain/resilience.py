@@ -78,17 +78,17 @@ def is_fallback_worthy_error(exc: Exception) -> bool:
 
 
 def summarize_cloud_error(exc: Exception) -> str:
-    """Convert an exception into a concise 1-line human-readable reason (no stack traces)."""
+    """Convert an exception into a concise 1-line plain-English reason (no stack traces)."""
     msg = str(exc).lower()
     if "429" in msg or "rate" in msg or "quota" in msg or "resource_exhausted" in msg:
-        return "Cloud rate limit (429)"
+        return "AI service is busy right now (rate limit 429). Please try again in a moment."
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or "timeout" in msg or "timed out" in msg:
-        return "Cloud request timed out"
-    if "503" in msg or "unavailable" in msg or "overloaded" in msg:
-        return "Cloud service temporarily unavailable"
+        return "AI service timed out (took too long to respond). Please try again."
+    if "503" in msg or "502" in msg or "504" in msg or "unavailable" in msg or "overloaded" in msg:
+        return "AI service is temporarily unavailable (503). Please try again shortly."
     if is_connectivity_error(exc):
-        return "Network offline / Cloud unreachable"
-    return "Cloud call failed"
+        return "Network is offline or the AI service could not be reached."
+    return "Could not reach the AI service right now. Please try again."
 
 
 async def call_with_timeout_and_retry(

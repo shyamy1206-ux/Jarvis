@@ -893,7 +893,7 @@ def create_app(
 
     approval_tokens = approval_token_store or OneTimeApprovalTokenStore()
     ntfy = ntfy_bridge or NtfyBridge(
-        enabled=bool(settings_store.data.ntfy_enabled or cfg.ntfy_enabled),
+        enabled=bool(settings_store.data.ntfy_enabled or cfg.ntfy_enabled or (cfg.ntfy_topic or "").strip()),
         server_url=settings_store.data.ntfy_server_url or cfg.ntfy_server_url,
         topic=settings_store.data.ntfy_topic or cfg.ntfy_topic,
         token=settings_store.data.ntfy_token or cfg.ntfy_token,
@@ -902,6 +902,22 @@ def create_app(
     )
     v_agent.ntfy_bridge = ntfy
     router.ntfy_bridge = ntfy
+
+    def _ntfy_on_reminder_due(reminder_row: dict[str, Any]) -> None:
+        if not ntfy.is_ready:
+            return
+        msg = str(reminder_row.get("message") or "Reminder due").strip()
+        _schedule_coro(
+            ntfy.publish(
+                title="JARVIS Reminder",
+                message=msg,
+                priority=4,
+                tags=["alarm_clock"],
+                markdown=False,
+            )
+        )
+
+    scheduler._on_fire_notify = _ntfy_on_reminder_due  # noqa: SLF001
 
     async def _ntfy_on_approval_added(approval: DashboardApproval) -> None:
         if not ntfy.is_ready:
@@ -1364,7 +1380,7 @@ def create_app(
                 detail="Provide either an uploaded 'file' or 'text' content.",
             )
         try:
-            return await asyncio.to_thread(
+            solved = await asyncio.to_thread(
                 document_solver.solve,
                 instruction=instruction,
                 text_content=text_content,
@@ -1374,6 +1390,23 @@ def create_app(
                 session_id=session_id,
                 marks_per_question=marks_per_question,
             )
+            if ntfy.is_ready:
+                summary = (
+                    f"Solved {solved.question_count} questions from {solved.source_name}"
+                    + (f" ({solved.marks_per_question} marks each)." if solved.marks_per_question else ".")
+                    if solved.question_count > 0
+                    else f"Finished solving {solved.source_name}."
+                )
+                asyncio.create_task(
+                    ntfy.publish(
+                        title="JARVIS Document Ready",
+                        message=summary,
+                        priority=3,
+                        tags=["white_check_mark", "page_facing_up"],
+                        markdown=False,
+                    )
+                )
+            return solved
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -1659,6 +1692,20 @@ def create_app(
         if not res["ok"]:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=res["error"])
         return res["output"]
+
+    # ---------------- Localhost-only Wallpaper Liquid Glass Theme ----------------
+
+    @app.get("/local/wallpaper-theme")
+    async def get_local_wallpaper_theme(request: Request) -> dict[str, Any]:
+        """Return dynamic wallpaper-matched multi-color Liquid Glass stack (localhost only)."""
+        import sys as _sys
+        from brain.wallpaper_theme import PEARL_OPAL_STACK, get_wallpaper_theme
+
+        client_host = (request.client.host if request.client else "").strip().lower()
+        is_local = client_host in ("127.0.0.1", "::1", "localhost", "testclient")
+        if not is_local or _sys.platform != "win32":
+            return dict(PEARL_OPAL_STACK)
+        return get_wallpaper_theme(include_preview=True)
 
     # ---------------- Milestone 8: Roommate Project Mode (Auto-Discovery + Tap-to-Approve) ----------------
 
@@ -2909,13 +2956,52 @@ def create_app(
     async def get_dashboard_briefing() -> dict[str, Any]:
         return proactive.get_state()
 
+    @app.get("/api/dashboard/briefing/config", dependencies=[Depends(require_http_auth)])
+    async def get_briefing_config() -> dict[str, Any]:
+        return {
+            "enabled": bool(settings_store.data.proactive_briefing_enabled),
+            "time": str(settings_store.data.briefing_time or "08:00"),
+            "ntfy_ready": bool(ntfy.is_ready),
+            "ntfy_server_url": ntfy.server_url,
+        }
+
+    @app.post("/api/dashboard/briefing/config", dependencies=[Depends(require_http_auth)])
+    async def update_briefing_config(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        updates: dict[str, Any] = {}
+        if "enabled" in body:
+            updates["proactive_briefing_enabled"] = bool(body["enabled"])
+        if "time" in body and isinstance(body["time"], str) and body["time"].strip():
+            updates["briefing_time"] = body["time"].strip()[:5]
+        if updates:
+            settings_store.update(updates)
+        return {
+            "ok": True,
+            "enabled": bool(settings_store.data.proactive_briefing_enabled),
+            "time": str(settings_store.data.briefing_time or "08:00"),
+            "ntfy_ready": bool(ntfy.is_ready),
+        }
+
     @app.post("/api/dashboard/briefing/run", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def run_dashboard_briefing() -> dict[str, Any]:
         briefing = proactive.run_briefing(manual=True, speak=False)
+        ntfy_result: dict[str, Any] | None = None
+        if ntfy.is_ready:
+            summary_text = str(
+                briefing.get("summary") or briefing.get("spoken_summary") or "Good morning! Your JARVIS briefing is ready."
+            )
+            ntfy_result = await ntfy.publish(
+                title="JARVIS Morning Briefing",
+                message=summary_text,
+                priority=3,
+                tags=["sunny"],
+                markdown=False,
+            )
         return {
             "ok": True,
             "briefing": briefing,
             "state": proactive.get_state(),
+            "ntfy": ntfy_result,
         }
 
     @app.post("/api/dashboard/briefing/dismiss", dependencies=[Depends(require_owner_or_local_dashboard)])

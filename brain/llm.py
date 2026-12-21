@@ -24,12 +24,19 @@ from brain.meeting_scribe import MeetingScribe
 from brain.language import (
     build_confirmation_prompt,
     detect_language,
+    is_barge_in_stop_utterance,
     is_current_time_query,
     sanitize_spoken_reply,
     to_sarvam_tts_language,
 )
 from brain.memory import MemoryStore
 from brain.notifications import NotificationTriageEngine
+from brain.model_router import (
+    ACTION_PLAN_JSON_SCHEMA,
+    apply_structured_output_config,
+    select_gemini_route,
+    strip_explicit_cache_kwargs,
+)
 from brain.offline import OfflineOllamaFallback, is_connectivity_error
 from brain.resilience import (
     CLOUD_MAX_RETRIES,
@@ -1326,12 +1333,20 @@ def select_gemini_model(
     fast_model: str = "gemini-3.5-flash-lite",
     deep_model: str = "gemini-3.6-flash",
 ) -> str:
-    """Route simple voice/tool commands to fast Flash-Lite and complex work to Deep model."""
+    """Route simple voice/tool commands to fast model and complex work to smart/deep model."""
+    route = select_gemini_route(
+        user_text,
+        fast_model=fast_model,
+        smart_model=deep_model or fast_model,
+        fallback_model=None,
+    )
+    if route.tier == "smart":
+        return route.model
+    # Also honor legacy deep keywords list for full backwards compatibility
     text = (user_text or "").strip()
-    low = text.lower()
-    if len(text) >= 420 or any(kw in low for kw in _DEEP_MODEL_KEYWORDS):
+    if len(text) >= 420 or any(kw in text.lower() for kw in _DEEP_MODEL_KEYWORDS):
         return deep_model or fast_model
-    return fast_model
+    return route.model
 
 
 def split_voice_and_detail_text(
@@ -2226,6 +2241,7 @@ class VoiceLLMAgent:
                     raise
                 logger.warning("Interactions API failed (%s); falling back to stateless generate_content.", exc)
 
+        safe_config = strip_explicit_cache_kwargs(config)
         contents: list[dict[str, Any]] = [
             {"role": item["role"], "parts": [{"text": item["text"]}]}
             for item in history
@@ -2235,7 +2251,7 @@ class VoiceLLMAgent:
         resp = client.models.generate_content(
             model=model,
             contents=contents,
-            config=config,
+            config=safe_config,
         )
         return resp, None
 
@@ -2280,13 +2296,17 @@ class VoiceLLMAgent:
                     list(ALL_VOICE_TOOL_SPECS.keys()),
                     max_steps=self.max_tool_steps,
                 )
+                planner_config = apply_structured_output_config(
+                    {"system_instruction": VOICE_SYSTEM_INSTRUCTION},
+                    ACTION_PLAN_JSON_SCHEMA,
+                )
                 resp, _ = await call_with_timeout_and_retry(
                     lambda: self._invoke_gemini_turn(
                         client=client,
                         model=selected_model,
                         user_text=prompt,
                         system_instruction=VOICE_SYSTEM_INSTRUCTION,
-                        config={"system_instruction": VOICE_SYSTEM_INSTRUCTION},
+                        config=planner_config,
                         session_id=f"{session_id}:planner",
                         store=False,
                     ),
@@ -2602,6 +2622,33 @@ class VoiceLLMAgent:
 
         # Answer simple clock questions locally. This avoids a network/LLM round trip
         # and keeps the most common voice command fast and dependable.
+        # Immediate voice barge-in stop phrase ("jarvis stop", "रुक जाओ", "थांबा")
+        if is_barge_in_stop_utterance(user_text):
+            try:
+                from brain.tts_queue import get_speech_queue
+
+                get_speech_queue().interrupt()
+            except Exception:  # noqa: BLE001
+                pass
+            if getattr(self, "planner", None) is not None:
+                try:
+                    self.planner.cancel_session(session_id)
+                except Exception:  # noqa: BLE001
+                    pass
+            stop_reply = {
+                LanguageCode.HI: "ठीक है, रुक गया।",
+                LanguageCode.MR: "ठीक आहे, थांबलो.",
+                LanguageCode.HINGLISH: "Theek hai, ruk gaya.",
+                LanguageCode.MINGLISH: "Bara, thamblo.",
+            }.get(detected, "Stopped.")
+            return VoiceLLMResult(
+                assistant_text=stop_reply,
+                detected_language=detected,
+                language_code=tts_lang,
+                client_actions=[{"action": "stop_all"}],
+                provider="barge_in_stop",
+            )
+
         if self._client is None and is_current_time_query(user_text):
             tool_t0 = time.perf_counter()
             result = await self.execute_tool("get_current_time", {}, confirmed=False)

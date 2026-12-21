@@ -16,9 +16,9 @@ class JarvisQuickSettingsTile : TileService() {
         qsTile?.let { tile ->
             val connected = JarvisConnectionService.state.value.isConnected
             tile.state = if (connected) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-            tile.label = "Jarvis"
+            tile.label = "Ask JARVIS"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                tile.subtitle = if (connected) "Connected" else "Tap to talk"
+                tile.subtitle = if (connected) "Connected" else "Tap to ask"
             }
             tile.updateTile()
         }

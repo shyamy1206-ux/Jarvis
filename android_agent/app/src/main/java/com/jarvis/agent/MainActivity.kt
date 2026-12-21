@@ -257,6 +257,8 @@ class MainActivity : ComponentActivity() {
         val initialHandsFree = prefs.getBoolean("hands_free_enabled", true)
         val initialBackgroundListen = prefs.getBoolean("background_listen_enabled", true)
         val initialPauseBeforeSendMs = prefs.getLong("pause_before_send_ms", JarvisAudioRecorder.PAUSE_NORMAL_MS)
+        val initialBriefingEnabled = prefs.getBoolean("morning_briefing_enabled", false)
+        val initialBriefingTime = prefs.getString("morning_briefing_time", "08:00").orEmpty().ifBlank { "08:00" }
         speechManager.alwaysSpeakReplies = initialAlwaysSpeak
         speechManager.quietMode = initialQuietMode
 
@@ -272,7 +274,9 @@ class MainActivity : ComponentActivity() {
             askBeforeLockSleep = initialAskBeforeLockSleep,
             handsFreeEnabled = initialHandsFree,
             backgroundListenEnabled = initialBackgroundListen,
-            pauseBeforeSendMs = initialPauseBeforeSendMs
+            pauseBeforeSendMs = initialPauseBeforeSendMs,
+            morningBriefingEnabled = initialBriefingEnabled,
+            morningBriefingTime = initialBriefingTime
         )
 
         JarvisWakeWordService.onCommandRecognized = { spoken ->
@@ -345,7 +349,11 @@ class MainActivity : ComponentActivity() {
                 },
                 onPushToTalk = { startVoiceInput() },
                 onSendPrompt = { text -> sendPrompt(text) },
-                onCancelReply = { hybridRouter.cancelActiveReply() },
+                onCancelReply = {
+                    speechManager.stopAll()
+                    screenAgentRunner.cancel(quiet = false)
+                    hybridRouter.cancelActiveReply()
+                },
                 onRefreshApprovals = { refreshApprovals() },
                 onResolveApproval = { id, approved -> resolveApproval(id, approved) },
                 onWakeLaptop = { wakeLaptop() },
@@ -416,6 +424,38 @@ class MainActivity : ComponentActivity() {
                         )
                     } else {
                         startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    }
+                },
+                onOpenDefaultAssistantSettings = {
+                    try {
+                        startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+                    } catch (_: Exception) {
+                        startActivity(Intent(Settings.ACTION_SETTINGS))
+                    }
+                },
+                onToggleMorningBriefing = { enabled ->
+                    encryptedPrefs().edit().putBoolean("morning_briefing_enabled", enabled).apply()
+                    uiState = uiState.copy(morningBriefingEnabled = enabled)
+                    lifecycleScope.launch {
+                        apiClient.updateBriefingConfig(uiState.serverUrl, uiState.authToken, enabled, uiState.morningBriefingTime)
+                    }
+                },
+                onSelectBriefingTime = { t ->
+                    encryptedPrefs().edit().putString("morning_briefing_time", t).apply()
+                    uiState = uiState.copy(morningBriefingTime = t)
+                    lifecycleScope.launch {
+                        apiClient.updateBriefingConfig(uiState.serverUrl, uiState.authToken, uiState.morningBriefingEnabled, t)
+                    }
+                },
+                onTestNotification = {
+                    uiState = uiState.copy(notificationTestStatus = "Sending test notification...")
+                    lifecycleScope.launch {
+                        val res = apiClient.sendTestNotification(uiState.serverUrl, uiState.authToken)
+                        uiState = uiState.copy(
+                            notificationTestStatus = res.getOrElse { exc ->
+                                "Failed: ${exc.message ?: "Set NTFY_TOPIC on Brain server."}"
+                            }
+                        )
                     }
                 },
                 onOpenNotificationSettings = {
@@ -566,6 +606,13 @@ class MainActivity : ComponentActivity() {
         }
         if (launchIntent.action == Intent.ACTION_SEND) {
             handleIncomingShareIntent(launchIntent)
+            return
+        }
+        if (launchIntent.action == Intent.ACTION_ASSIST ||
+            launchIntent.action == Intent.ACTION_VOICE_COMMAND
+        ) {
+            uiState = uiState.copy(selectedTab = JarvisTab.HOME)
+            startVoiceInput()
             return
         }
         if (launchIntent.getBooleanExtra(EXTRA_WAKE_SERVICE, false)) {

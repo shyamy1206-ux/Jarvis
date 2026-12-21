@@ -28,6 +28,39 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+
+class _NullStream:
+    """Safe no-op stream when sys.stdout / sys.stderr is None (--windowed / pythonw.exe)."""
+
+    encoding = "utf-8"
+    errors = "replace"
+
+    def write(self, _data: Any) -> int:
+        return 0
+
+    def writelines(self, _lines: Any) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def isatty(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        raise OSError("Stream has no underlying file descriptor")
+
+
+def ensure_safe_stdio() -> None:
+    """Guard against sys.stdout / sys.stderr being None in windowed GUI builds."""
+    if sys.stdout is None:
+        sys.stdout = _NullStream()  # type: ignore[assignment]
+    if sys.stderr is None:
+        sys.stderr = _NullStream()  # type: ignore[assignment]
+
+
+ensure_safe_stdio()
+
 import httpx
 
 from brain.app_settings import AppSettingsStore
@@ -179,6 +212,30 @@ def bring_existing_window_to_front(window_title: str = APP_WINDOW_TITLE) -> bool
         user32.ShowWindow(hwnd, _SW_RESTORE)
         user32.SetForegroundWindow(hwnd)
         return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def apply_window_backdrop_win32(window_title: str = APP_WINDOW_TITLE) -> bool:
+    """Enable Windows 11 DWM Mica/Acrylic translucency on the native desktop window (safe fallback)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        dwmapi = ctypes.windll.dwmapi
+        hwnd = user32.FindWindowW(None, window_title)
+        if not hwnd:
+            return False
+        # Enable dark immersive caption frame (DWMWA_USE_IMMERSIVE_DARK_MODE = 20)
+        dark = ctypes.c_int(1)
+        dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        # DWMWA_SYSTEMBACKDROP_TYPE = 38 -> 3 = Acrylic, 2 = Mica
+        backdrop = ctypes.c_int(3)
+        res = dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(backdrop), ctypes.sizeof(backdrop))
+        if res != 0:
+            backdrop = ctypes.c_int(2)
+            res = dwmapi.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(backdrop), ctypes.sizeof(backdrop))
+        return res == 0
     except Exception:  # noqa: BLE001
         return False
 
@@ -1011,7 +1068,7 @@ class JarvisDesktopApp:
             width=1260,
             height=820,
             min_size=(900, 620),
-            background_color="#040812",
+            background_color="#17151A",
             text_select=True,
         )
         self._window = window
@@ -1020,6 +1077,7 @@ class JarvisDesktopApp:
         def _after_start() -> None:
             time.sleep(0.35)
             apply_window_icon_win32(self.window_title, icon_path)
+            apply_window_backdrop_win32(self.window_title)
 
         try:
             webview.start(

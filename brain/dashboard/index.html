@@ -7,9 +7,27 @@
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/dashboard/static/styles.css" />
 </head>
-<body class="jarvis-hud-body">
-  <!-- Deep obsidian space backdrop + faint cyan glow + floating particle canvas -->
+<body class="jarvis-hud-body" data-color-mode="wallpaper" data-glass-style="balanced" data-effects-3d="on">
+  <!-- Lightweight inline SVG Liquid Glass edge refraction filter (sRGB for accurate edge centering) -->
+  <svg class="liquid-svg-defs" width="0" height="0" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="liquid-glass-refract" x="-4%" y="-4%" width="108%" height="108%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.012 0.018" numOctaves="2" seed="7" result="noise" />
+        <feGaussianBlur in="noise" stdDeviation="2.5" result="softNoise" />
+        <feDisplacementMap in="SourceGraphic" in2="softNoise" scale="3.5" xChannelSelector="R" yChannelSelector="G" />
+      </filter>
+    </defs>
+  </svg>
+
+  <!-- Real blurred wallpaper transparency layer + 4 stacked harmonic radial light pools -->
+  <div class="wallpaper-backdrop" id="wallpaperBackdrop" aria-hidden="true"></div>
   <div class="hud-bg-glow" aria-hidden="true"></div>
+  <div class="ambient-orbs-layer" aria-hidden="true">
+    <div class="ambient-orb ambient-orb-1" data-parallax-depth="24"></div>
+    <div class="ambient-orb ambient-orb-2" data-parallax-depth="16"></div>
+    <div class="ambient-orb ambient-orb-3" data-parallax-depth="30"></div>
+    <div class="ambient-orb ambient-orb-4" data-parallax-depth="12"></div>
+  </div>
   <canvas id="hudParticlesCanvas" class="hud-particles" aria-hidden="true"></canvas>
 
   <div class="jarvis-shell">
@@ -23,12 +41,12 @@
       <div class="jarvis-topbar-actions">
         <button
           type="button"
-          class="icon-btn ios-pill"
+          class="icon-btn ios-pill liquid-glass liquid-btn"
           id="muteToggleBtn"
           aria-label="Mute or unmute voice replies"
           aria-pressed="false"
           title="Voice replies ON — click to Mute"
-          style="width:34px;height:34px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;"
+          style="width:36px;height:36px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;"
         >
           <svg id="speakerOnSvg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
@@ -43,7 +61,7 @@
         </button>
         <button
           type="button"
-          class="status-pill ios-pill"
+          class="status-pill ios-pill liquid-glass liquid-refract tilt-3d liquid-btn"
           id="stateBadge"
           title="Connection status — click to open Settings"
           aria-live="polite"
@@ -54,8 +72,9 @@
       </div>
     </header>
 
-    <!-- Floating iOS Tab Switcher: ONLY 2 pill tabs (JARVIS and Settings) -->
-    <nav class="ios-tab-switcher" role="tablist" aria-label="Main navigation">
+    <!-- Floating iOS Tab Switcher: ONLY 2 pill tabs (JARVIS and Settings) with gliding highlight -->
+    <nav class="ios-tab-switcher liquid-glass liquid-refract tilt-3d" id="iosTabSwitcher" role="tablist" aria-label="Main navigation">
+      <span class="tab-glider" id="tabGlider" aria-hidden="true"></span>
       <button type="button" class="ios-tab active" id="tabJarvisMain" role="tab" aria-selected="true" data-hud-tab="jarvis">JARVIS</button>
       <button type="button" class="ios-tab" id="tabSettings" role="tab" aria-selected="false" data-hud-tab="settings">Settings</button>
     </nav>
@@ -108,7 +127,7 @@
       <!-- Inline iOS Approval Sheet (slides up over main screen on CONFIRM_REQUIRED) -->
       <div class="approval-sheet-slot" id="approvalSheetSlot">
         <!-- Clickable Approval Queue (shown prominently at top) -->
-    <section class="card approval-section" id="approvalSection" hidden>
+    <section class="card approval-section liquid-glass liquid-refract tilt-3d" id="approvalSection" hidden>
       <div class="card-header">
         <h2>Pending Approvals</h2>
         <span class="count-badge" id="approvalCount">0</span>
@@ -124,11 +143,11 @@
           <span id="attachmentName">Photo attached</span>
           <button type="button" class="attachment-remove" id="attachmentRemoveBtn" aria-label="Remove attached photo">&times;</button>
         </div>
-        <form id="commandForm" class="command-bar jarvis-composer ios-glass-pill">
+        <form id="commandForm" class="command-bar jarvis-composer ios-glass-pill liquid-glass liquid-refract">
           <input type="file" id="cameraFileInput" accept="image/*" capture="environment" hidden />
           <button
             type="button"
-            class="icon-btn composer-camera-btn"
+            class="icon-btn composer-camera-btn liquid-btn"
             id="cameraAttachBtn"
             aria-label="Attach or capture photo"
             title="Take or pick a photo"
@@ -146,7 +165,7 @@
           />
           <button
             type="button"
-            class="icon-btn composer-send-btn"
+            class="icon-btn composer-send-btn liquid-refract liquid-btn"
             id="micOrSendBtn"
             aria-label="Voice input or send"
             title="Speak or Send"
@@ -173,7 +192,7 @@
     <section id="settingsTabPanel" class="settings-tab-panel" hidden role="tabpanel" aria-label="Settings">
       <div class="settings-scroll-inner">
         <section id="settingsView" class="settings-view" aria-label="Settings">
-      <div class="card settings-hero-card">
+      <div class="card settings-hero-card liquid-glass tilt-3d">
         <div class="card-header">
           <div>
             <h2>Settings &amp; Setup</h2>
@@ -182,13 +201,41 @@
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <span class="scope-tag" id="pcAgentStatusBadge" title="Local Windows PC Agent connection status">PC Agent: Disconnected</span>
             <span class="scope-tag" id="settingsSavedBadge">Saved Locally</span>
-            <button type="button" class="btn btn-outline" id="runSelfTestBtn">Run Self-Test</button>
-            <button type="button" class="btn btn-outline" id="openWizardBtn">Setup Wizard</button>
-            <button type="button" class="btn btn-primary" id="saveSettingsBtn">Save Settings</button>
+            <button type="button" class="btn btn-outline liquid-btn" id="runSelfTestBtn">Run Self-Test</button>
+            <button type="button" class="btn btn-outline liquid-btn" id="openWizardBtn">Setup Wizard</button>
+            <button type="button" class="btn btn-primary liquid-btn" id="saveSettingsBtn">Save Settings</button>
           </div>
         </div>
         <div id="settingsStatusBanner" class="settings-status-banner" hidden role="status"></div>
       </div>
+
+      <!-- Compact Color Mode, Glass Style & 3D Effects Card inside Settings -->
+      <section class="card appearance-glass-card liquid-glass tilt-3d" id="appearanceCard" aria-label="Appearance">
+        <div class="appearance-row">
+          <div class="appearance-group">
+            <span class="settings-label">Color Mode</span>
+            <div class="glass-style-selector" id="colorModeSelector" role="group" aria-label="Color Mode">
+              <button type="button" class="color-mode-pill liquid-btn active" data-color-option="wallpaper" aria-pressed="true">Wallpaper</button>
+              <button type="button" class="color-mode-pill liquid-btn" data-color-option="pure_glass" aria-pressed="false">Pure Glass</button>
+            </div>
+          </div>
+          <div class="appearance-group">
+            <span class="settings-label">Glass Style</span>
+            <div class="glass-style-selector" id="glassStyleSelector" role="group" aria-label="Glass Style">
+              <button type="button" class="glass-style-pill liquid-btn" data-glass-option="clear" aria-pressed="false">Clear</button>
+              <button type="button" class="glass-style-pill liquid-btn active" data-glass-option="balanced" aria-pressed="true">Balanced</button>
+              <button type="button" class="glass-style-pill liquid-btn" data-glass-option="frosted" aria-pressed="false">Frosted</button>
+            </div>
+          </div>
+          <label class="effects-3d-row" for="effects3dToggle">
+            <span>
+              <strong>3D Effects</strong>
+              <span class="muted">Sculpted face tilt &amp; parallax</span>
+            </span>
+            <input type="checkbox" id="effects3dToggle" checked />
+          </label>
+        </div>
+      </section>
 
       <div class="grid settings-grid">
         <!-- AI Brain & API Keys Card -->

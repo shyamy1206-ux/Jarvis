@@ -222,28 +222,139 @@ def resolve_windows_app(
     return candidates[0], [candidates[0]]
 
 
+def is_process_running(app_name: str, launched_target: str = "") -> bool:
+    """Return True if a Windows process matching ``app_name`` or ``launched_target`` is running."""
+    if sys.platform != "win32":
+        return True
+    exe_names: set[str] = set()
+    if launched_target:
+        base = os.path.basename(launched_target).lower()
+        if base.endswith((".exe", ".cmd", ".bat")):
+            exe_names.add(base)
+            exe_names.add(base.rsplit(".", 1)[0])
+    lowered = (app_name or "").strip().lower()
+    for cand in APP_CONFIG_MAP.get(lowered, []):
+        c = cand.lower()
+        exe_names.add(c)
+        exe_names.add(c.rsplit(".", 1)[0])
+    if lowered:
+        exe_names.add(lowered)
+        exe_names.add(lowered.replace(" ", ""))
+    if not exe_names:
+        return False
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False
+        out_low = (proc.stdout or "").lower()
+        for name in exe_names:
+            stem = name.rsplit(".", 1)[0]
+            if f'"{name}"' in out_low or (len(stem) >= 3 and f'"{stem}.exe"' in out_low):
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _launch_target(target: str, cmd: list[str] | None) -> None:
+    if cmd is None and hasattr(os, "startfile"):
+        os.startfile(target)  # type: ignore[attr-defined]
+    else:
+        launch_cmd = cmd if cmd is not None else [target]
+        subprocess.Popen(launch_cmd, shell=False)
+
+
+def _alternate_windows_lookup(app_name: str, primary_target: str) -> tuple[str, list[str] | None] | None:
+    """Find an alternate launch path (App Paths registry or Start Menu shortcut)."""
+    reg = _lookup_windows_app_path(app_name)
+    if reg and os.path.normcase(reg) != os.path.normcase(primary_target):
+        return reg, [reg]
+    shortcut = _lookup_start_menu_shortcut(app_name)
+    if shortcut and os.path.normcase(shortcut) != os.path.normcase(primary_target):
+        return shortcut, None
+    return None
+
+
 def open_application(
     app_name: str,
     *,
     custom_map: dict[str, list[str]] | None = None,
+    verify: bool = False,
+    verify_timeout_s: float = 2.0,
+    verify_fn: Any | None = None,
+    retry_launch_fn: Any | None = None,
 ) -> dict[str, Any]:
-    """Launch a Windows desktop application by friendly alias, registry, Start Menu, or path."""
+    """Launch a Windows desktop application by friendly alias, registry, Start Menu, or path.
+
+    When ``verify=True`` (or ``verify_fn`` is provided), verifies the target process appeared
+    and retries once via an alternate lookup if it did not.
+    """
+    import time
+
     cleaned = (app_name or "").strip()
     if not cleaned:
         raise ValueError("Missing required 'app_name' argument.")
 
     target, cmd = resolve_windows_app(cleaned, custom_map=custom_map)
     try:
-        if cmd is None and hasattr(os, "startfile"):
-            os.startfile(target)  # type: ignore[attr-defined]
-        else:
-            launch_cmd = cmd if cmd is not None else [target]
-            subprocess.Popen(launch_cmd, shell=False)
+        _launch_target(target, cmd)
     except FileNotFoundError as exc:
         raise FileNotFoundError(
             f"'{cleaned}' does not appear to be installed on this PC (tried '{target}')."
         ) from exc
-    return {"app_name": cleaned, "launched": target}
+
+    should_verify = verify or verify_fn is not None
+    if not should_verify:
+        return {"app_name": cleaned, "launched": target}
+
+    checker = verify_fn or (lambda name, tgt: is_process_running(name, tgt))
+
+    def _wait_verified(tgt: str, timeout_s: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            if checker(cleaned, tgt):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(min(0.25, max(0.01, deadline - time.monotonic())))
+
+    verified = _wait_verified(target, verify_timeout_s)
+    retried = False
+    verification_note = "process_verified" if verified else "process_not_detected_after_launch"
+
+    if not verified:
+        retried = True
+        if retry_launch_fn is not None:
+            alt_target = retry_launch_fn(cleaned, target)
+            if alt_target:
+                target = str(alt_target)
+        else:
+            alt = _alternate_windows_lookup(cleaned, target)
+            if alt is not None:
+                alt_target, alt_cmd = alt
+                try:
+                    _launch_target(alt_target, alt_cmd)
+                    target = alt_target
+                except OSError:
+                    pass
+        verified = _wait_verified(target, verify_timeout_s)
+        verification_note = (
+            "verified_after_retry" if verified else "process_not_detected_after_retry"
+        )
+
+    return {
+        "app_name": cleaned,
+        "launched": target,
+        "verified": verified,
+        "retried": retried,
+        "verification_note": verification_note,
+    }
 
 
 def list_running_apps(timeout: int = 15) -> dict[str, Any]:

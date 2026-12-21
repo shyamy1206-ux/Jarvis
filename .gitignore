@@ -40,6 +40,8 @@ __pycache__/
 build/
 dist/
 release/
+release_assets/
+*.spec
 *.exe
 *.apk
 *.zip

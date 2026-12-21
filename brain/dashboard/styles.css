@@ -1,14 +1,14 @@
-/* JARVIS CORE — Obsidian (#040812) Holographic Face + iOS Frosted-Glass Controls */
+/* JARVIS CORE — Stacked Wallpaper Liquid Glass + iOS Frosted-Glass Controls */
 
 :root {
-  --bg: #040812;
+  --bg: #17151A;
   --glass: rgba(11, 20, 38, 0.58);
   --glass-strong: rgba(12, 22, 44, 0.78);
   --glass-card: rgba(10, 19, 36, 0.68);
   --text: #EAF4FF;
   --text-strong: #FFFFFF;
   --muted: #8AA3C4;
-  --cyan: #00D9FF;
+  --cyan: #E6DDD4;
   --cyan-soft: rgba(0, 217, 255, 0.14);
   --cyan-border: rgba(0, 217, 255, 0.28);
   --white-hairline: rgba(255, 255, 255, 0.11);
@@ -58,7 +58,7 @@ html, body {
     radial-gradient(circle at 50% 34%, rgba(0, 217, 255, 0.16) 0%, rgba(0, 162, 255, 0.05) 30%, transparent 62%),
     radial-gradient(circle at 15% 85%, rgba(0, 120, 255, 0.07) 0%, transparent 45%),
     radial-gradient(circle at 85% 18%, rgba(0, 217, 255, 0.06) 0%, transparent 42%),
-    #040812;
+    #17151A;
 }
 
 .hud-particles {
@@ -616,7 +616,7 @@ html, body {
 
 .composer-send-btn {
   border-color: transparent;
-  background: linear-gradient(135deg, #00D9FF, #0088FF);
+  background: linear-gradient(135deg, var(--wp-primary), var(--wp-secondary));
   color: #03101F;
   box-shadow: 0 0 18px rgba(0, 217, 255, 0.42);
 }
@@ -708,7 +708,7 @@ html, body {
 }
 
 .btn-primary {
-  background: linear-gradient(135deg, #00D9FF, #0088FF);
+  background: linear-gradient(135deg, var(--wp-primary), var(--wp-secondary));
   color: #031122;
   border-color: transparent;
 }
@@ -1076,7 +1076,7 @@ textarea:focus {
 
 .hs-progress-fill {
   height: 100%;
-  background: linear-gradient(90deg, var(--cyan), #0088FF);
+  background: linear-gradient(90deg, var(--wp-primary), var(--wp-secondary));
 }
 
 .hs-pipeline {
@@ -1180,4 +1180,845 @@ textarea:focus {
   .jarvis-shell { padding: 8px 10px 10px; }
   .orb-button, #jarvisOrbCanvas { width: 204px; height: 204px; }
   .activity-user, .activity-reply { max-width: 92%; }
+}
+
+
+/* ==========================================================================
+   iOS 26 Liquid Glass + 3D Holographic Parallax + Fluid Spring Motion Layer
+   ========================================================================== */
+
+:root {
+  --glass-bg: rgba(15, 25, 40, 0.28);
+  --glass-bg-strong: rgba(12, 22, 38, 0.42);
+  --glass-blur: 18px;
+  --glass-saturate: 165%;
+  --glass-rim-top: rgba(255, 255, 255, 0.42);
+  --glass-rim-bottom: rgba(120, 220, 255, 0.14);
+  --glass-border: rgba(255, 255, 255, 0.18);
+  --spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --spring-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Glass Style modes (persisted in localStorage) */
+body[data-glass-style="clear"] {
+  --glass-bg: rgba(15, 25, 40, 0.18);
+  --glass-bg-strong: rgba(12, 22, 38, 0.28);
+  --glass-blur: 14px;
+  --glass-saturate: 190%;
+  --glass-rim-top: rgba(255, 255, 255, 0.56);
+  --glass-rim-bottom: rgba(120, 220, 255, 0.22);
+  --glass-border: rgba(255, 255, 255, 0.24);
+}
+
+body[data-glass-style="balanced"] {
+  --glass-bg: rgba(15, 25, 40, 0.28);
+  --glass-bg-strong: rgba(12, 22, 38, 0.42);
+  --glass-blur: 18px;
+  --glass-saturate: 165%;
+  --glass-rim-top: rgba(255, 255, 255, 0.42);
+  --glass-rim-bottom: rgba(120, 220, 255, 0.14);
+  --glass-border: rgba(255, 255, 255, 0.18);
+}
+
+body[data-glass-style="frosted"] {
+  --glass-bg: rgba(10, 18, 32, 0.64);
+  --glass-bg-strong: rgba(8, 15, 28, 0.78);
+  --glass-blur: 28px;
+  --glass-saturate: 140%;
+  --glass-rim-top: rgba(255, 255, 255, 0.30);
+  --glass-rim-bottom: rgba(120, 220, 255, 0.18);
+  --glass-border: rgba(255, 255, 255, 0.22);
+}
+
+.liquid-svg-defs {
+  position: fixed;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+/* Calm drifting deep-cyan/blue radial glow orbs behind Liquid Glass */
+.ambient-orbs-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.ambient-orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(72px);
+  opacity: 0.52;
+  will-change: transform;
+  transition: transform 0.6s var(--spring-soft);
+}
+
+.ambient-orb-1 {
+  width: 440px;
+  height: 440px;
+  top: -80px;
+  left: 10%;
+  background: radial-gradient(circle, rgba(0, 217, 255, 0.38) 0%, rgba(0, 110, 220, 0.12) 55%, transparent 75%);
+  animation: orbDriftA 22s ease-in-out infinite alternate;
+}
+
+.ambient-orb-2 {
+  width: 520px;
+  height: 520px;
+  bottom: -140px;
+  right: 8%;
+  background: radial-gradient(circle, rgba(0, 145, 255, 0.34) 0%, rgba(0, 80, 180, 0.10) 58%, transparent 78%);
+  animation: orbDriftB 28s ease-in-out infinite alternate;
+}
+
+.ambient-orb-3 {
+  width: 340px;
+  height: 340px;
+  top: 42%;
+  left: 44%;
+  background: radial-gradient(circle, rgba(34, 229, 255, 0.22) 0%, rgba(255, 176, 32, 0.06) 56%, transparent 78%);
+  animation: orbDriftC 19s ease-in-out infinite alternate;
+}
+
+@keyframes orbDriftA {
+  from { margin-left: 0; margin-top: 0; }
+  to { margin-left: 60px; margin-top: 50px; }
+}
+@keyframes orbDriftB {
+  from { margin-right: 0; margin-bottom: 0; }
+  to { margin-right: 70px; margin-bottom: 45px; }
+}
+@keyframes orbDriftC {
+  from { margin-left: -30px; margin-top: 10px; }
+  to { margin-left: 45px; margin-top: -40px; }
+}
+
+/* Reusable Liquid Glass Surface */
+.liquid-glass {
+  background: var(--glass-bg) !important;
+  border: 1px solid var(--glass-border) !important;
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim-top),
+    inset 0 -1px 0 var(--glass-rim-bottom),
+    0 12px 34px rgba(0, 0, 0, 0.34);
+  transition:
+    background 0.35s ease,
+    border-color 0.3s ease,
+    box-shadow 0.3s ease,
+    backdrop-filter 0.35s ease,
+    transform 0.28s var(--spring-soft);
+}
+
+/* Lightweight SVG refraction edge hint ONLY on main floating controls */
+.liquid-refract {
+  position: relative;
+}
+.liquid-refract::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  filter: url(#liquid-glass-refract);
+  opacity: 0.45;
+  z-index: 0;
+}
+
+/* 3D Tilt + Specular Moving Glare Sheen */
+.tilt-3d {
+  position: relative;
+  transform-style: preserve-3d;
+  will-change: transform;
+  --glare-x: 50%;
+  --glare-y: 50%;
+  --glare-opacity: 0;
+}
+
+.tilt-3d::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 2;
+  opacity: var(--glare-opacity);
+  background: radial-gradient(
+    240px circle at var(--glare-x) var(--glare-y),
+    rgba(255, 255, 255, 0.20),
+    rgba(0, 217, 255, 0.08) 38%,
+    transparent 70%
+  );
+  transition: opacity 0.28s ease;
+}
+
+/* Keep chat feed/bubbles completely flat and steady for effortless reading */
+.chat-stage {
+  background: rgba(8, 14, 28, 0.28) !important;
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  border: 1px solid rgba(255, 255, 255, 0.09) !important;
+}
+
+.activity-item.is-new {
+  animation: chatSlideIn 0.34s var(--spring-soft) both;
+}
+
+@keyframes chatSlideIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* Sleek 3-dot cyan thinking indicator */
+.thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  vertical-align: middle;
+}
+.thinking-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cyan);
+  box-shadow: 0 0 8px var(--cyan);
+  animation: dotBounce 1.15s ease-in-out infinite;
+}
+.thinking-dots span:nth-child(2) { animation-delay: 0.16s; }
+.thinking-dots span:nth-child(3) { animation-delay: 0.32s; }
+
+@keyframes dotBounce {
+  0%, 80%, 100% { transform: scale(0.65); opacity: 0.45; }
+  40% { transform: scale(1.1); opacity: 1; }
+}
+
+/* Gliding pill highlight inside 2-tab switcher */
+.ios-tab-switcher {
+  position: relative;
+  overflow: hidden;
+}
+
+.tab-glider {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc(50% - 4px);
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(0, 217, 255, 0.30), rgba(0, 140, 255, 0.24));
+  border: 1px solid rgba(0, 217, 255, 0.50);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    0 0 18px rgba(0, 217, 255, 0.26);
+  transition: transform 0.38s var(--spring), width 0.3s var(--spring-soft);
+  pointer-events: none;
+  z-index: 0;
+}
+
+.ios-tab-switcher .ios-tab {
+  position: relative;
+  z-index: 1;
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+.ios-tab-switcher .ios-tab.active {
+  color: #FFFFFF;
+}
+
+/* Smooth tab panel view transition */
+.jarvis-stage,
+.settings-tab-panel {
+  animation: viewFadeSlide 0.28s var(--spring-soft) both;
+}
+
+@keyframes viewFadeSlide {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Tactile Spring Buttons + Diagonal Glossy Shine + Clipped Liquid Ripple */
+.btn,
+.liquid-btn,
+.glass-style-pill,
+.icon-btn {
+  position: relative;
+  overflow: hidden;
+  transition:
+    transform 0.28s var(--spring),
+    box-shadow 0.24s ease,
+    border-color 0.24s ease,
+    background 0.24s ease;
+}
+
+.btn:hover,
+.liquid-btn:hover,
+.glass-style-pill:hover {
+  transform: translateY(-1px);
+}
+
+.btn:active,
+.liquid-btn:active,
+.glass-style-pill:active,
+.icon-btn:active {
+  transform: scale(0.95);
+}
+
+.liquid-btn::after,
+.btn-primary::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -120%;
+  width: 60%;
+  height: 100%;
+  background: linear-gradient(105deg, transparent 20%, rgba(255, 255, 255, 0.28) 50%, transparent 80%);
+  transform: skewX(-18deg);
+  pointer-events: none;
+  transition: left 0.52s ease;
+}
+
+.liquid-btn:hover::after,
+.btn-primary:hover::after {
+  left: 140%;
+}
+
+.liquid-ripple {
+  position: absolute;
+  border-radius: 50%;
+  pointer-events: none;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.42) 0%, rgba(0, 217, 255, 0.18) 55%, transparent 75%);
+  transform: translate(-50%, -50%) scale(0);
+  animation: rippleExpand 0.55s var(--spring-soft) forwards;
+  z-index: 3;
+}
+
+@keyframes rippleExpand {
+  to { transform: translate(-50%, -50%) scale(3.2); opacity: 0; }
+}
+
+/* Status dot soft breathing pulse */
+.status-pill:not(.offline) .status-pill-dot {
+  animation: statusBreath 2.4s ease-in-out infinite;
+}
+
+@keyframes statusBreath {
+  0%, 100% { box-shadow: 0 0 6px var(--green); opacity: 1; }
+  50% { box-shadow: 0 0 14px var(--green), 0 0 22px rgba(34, 229, 139, 0.45); opacity: 0.78; }
+}
+
+/* Camera shutter pop */
+.composer-camera-btn.shutter-pop {
+  animation: shutterPop 0.34s var(--spring);
+}
+@keyframes shutterPop {
+  0% { transform: scale(1); }
+  45% { transform: scale(0.84) rotate(-8deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+
+/* Mic <-> Send 3D flip morph */
+.composer-send-btn.morph-flip {
+  animation: iconFlip3d 0.34s var(--spring);
+}
+@keyframes iconFlip3d {
+  0% { transform: perspective(400px) rotateY(0deg) scale(1); }
+  50% { transform: perspective(400px) rotateY(90deg) scale(0.82); }
+  100% { transform: perspective(400px) rotateY(0deg) scale(1); }
+}
+
+/* Focused input pill glow pulse */
+.command-bar.ios-glass-pill:focus-within {
+  border-color: rgba(0, 217, 255, 0.62) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    0 12px 34px rgba(0, 0, 0, 0.42),
+    0 0 26px rgba(0, 217, 255, 0.24) !important;
+}
+
+/* Elastic toggle switch bounce */
+input[type="checkbox"] {
+  transition: background 0.26s ease, border-color 0.26s ease;
+}
+input[type="checkbox"]::after {
+  transition: transform 0.32s var(--spring);
+}
+
+/* Compact Glass Style & 3D Effects Card in Settings */
+.appearance-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.appearance-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.glass-style-selector {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(4, 10, 22, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.glass-style-pill {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font);
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 6px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.glass-style-pill.active {
+  background: linear-gradient(135deg, rgba(0, 217, 255, 0.28), rgba(0, 140, 255, 0.22));
+  border-color: rgba(0, 217, 255, 0.48);
+  color: #FFFFFF;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36);
+}
+
+.effects-3d-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  cursor: pointer;
+}
+
+.effects-3d-row span {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+
+.effects-3d-row strong {
+  font-size: 0.84rem;
+  color: #FFFFFF;
+}
+
+/* Inline Allow/Deny popup card entrance */
+.approval-section:not([hidden]) {
+  animation: approvalLift 0.38s var(--spring) both;
+}
+@keyframes approvalLift {
+  from { opacity: 0; transform: translateY(16px) scale(0.95); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+/* Disabled 3D Effects state */
+body[data-effects-3d="off"] .ambient-orb {
+  animation: none !important;
+  transform: none !important;
+}
+body[data-effects-3d="off"] .tilt-3d {
+  transform: none !important;
+}
+body[data-effects-3d="off"] .tilt-3d::before {
+  opacity: 0 !important;
+}
+
+/* Accessibility Fallbacks */
+@media (prefers-reduced-transparency: reduce) {
+  .liquid-glass,
+  .chat-stage,
+  .card,
+  .ios-grouped-card,
+  .command-bar.ios-glass-pill {
+    background: #0B1528 !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .liquid-refract::after {
+    display: none !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .liquid-glass,
+  .card,
+  .ios-grouped-card,
+  .command-bar.ios-glass-pill {
+    border-color: rgba(0, 217, 255, 0.72) !important;
+    background: rgba(5, 10, 22, 0.94) !important;
+  }
+  .muted {
+    color: #C2D6EE !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-orb,
+  .status-pill-dot,
+  .thinking-dots span,
+  .activity-item.is-new,
+  .jarvis-stage,
+  .settings-tab-panel,
+  .approval-section:not([hidden]) {
+    animation: none !important;
+  }
+  .btn,
+  .liquid-btn,
+  .tab-glider,
+  .tilt-3d,
+  input[type="checkbox"]::after {
+    transition: none !important;
+  }
+  .liquid-btn::after,
+  .btn-primary::after {
+    display: none !important;
+  }
+}
+
+
+/* ==========================================================================
+   Dynamic Wallpaper Multi-Color Stack (Zero Hardcoded Blue/Cyan/Navy Theme)
+   Defaults to Pearl-Opal iridescent stack until /local/wallpaper-theme loads.
+   ========================================================================== */
+
+:root {
+  --wp-primary: #E6DDD4;
+  --wp-secondary: #D9C4C8;
+  --wp-tertiary: #F5EFE6;
+  --wp-rim-warm: #FFF9F0;
+  --wp-rim-cool: #CFC8D8;
+  --wp-deep-base: #17151A;
+  --wp-glass-tint: rgba(24, 21, 28, 0.22);
+  --wp-text-primary: #FAF7F4;
+  --wp-text-muted: #C4BCC4;
+  --state-online: #9BE2B6;
+  --state-thinking: #E8CFA4;
+  --state-warn: #E5989B;
+
+  /* Re-bind legacy variable names to harmonized wallpaper stack */
+  --bg: var(--wp-deep-base);
+  --text: var(--wp-text-primary);
+  --text-strong: var(--wp-text-primary);
+  --muted: var(--wp-text-muted);
+  --cyan: var(--wp-primary);
+  --cyan-soft: color-mix(in srgb, var(--wp-primary) 16%, transparent);
+  --cyan-border: color-mix(in srgb, var(--wp-primary) 34%, transparent);
+  --green: var(--state-online);
+  --amber: var(--state-thinking);
+  --danger: var(--state-warn);
+  --glass-bg: color-mix(in srgb, var(--wp-deep-base) 56%, transparent);
+  --glass-bg-strong: color-mix(in srgb, var(--wp-deep-base) 74%, transparent);
+  --glass-rim-top: color-mix(in srgb, var(--wp-rim-warm) 52%, transparent);
+  --glass-rim-bottom: color-mix(in srgb, var(--wp-tertiary) 28%, transparent);
+  --glass-border: color-mix(in srgb, var(--wp-rim-warm) 22%, transparent);
+}
+
+html, body {
+  background: var(--wp-deep-base) !important;
+  color: var(--wp-text-primary) !important;
+}
+
+/* Soft blurred wallpaper preview layer behind everything */
+.wallpaper-backdrop {
+  position: fixed;
+  inset: -24px;
+  z-index: 0;
+  pointer-events: none;
+  background-size: cover;
+  background-position: center;
+  filter: blur(28px) saturate(130%) brightness(0.48);
+  opacity: 0;
+  transition: opacity 0.6s ease, transform 0.6s var(--spring-soft);
+  will-change: transform, opacity;
+}
+
+body[data-color-mode="wallpaper"] .wallpaper-backdrop.has-wallpaper {
+  opacity: 0.92;
+}
+
+body[data-color-mode="pure_glass"] .wallpaper-backdrop {
+  opacity: 0.22 !important;
+  filter: blur(42px) saturate(40%) brightness(0.55);
+}
+
+.hud-bg-glow {
+  background:
+    radial-gradient(circle at 24% 20%, color-mix(in srgb, var(--wp-primary) 22%, transparent) 0%, transparent 56%),
+    radial-gradient(circle at 78% 76%, color-mix(in srgb, var(--wp-secondary) 20%, transparent) 0%, transparent 58%),
+    radial-gradient(circle at 52% 42%, color-mix(in srgb, var(--wp-tertiary) 12%, transparent) 0%, transparent 52%),
+    var(--wp-deep-base) !important;
+  opacity: 0.86;
+}
+
+/* 4 stacked harmonic radial ambient orbs (each a different color role) */
+.ambient-orb-1 {
+  background: radial-gradient(circle, color-mix(in srgb, var(--wp-primary) 42%, transparent) 0%, transparent 72%) !important;
+}
+.ambient-orb-2 {
+  background: radial-gradient(circle, color-mix(in srgb, var(--wp-secondary) 38%, transparent) 0%, transparent 72%) !important;
+}
+.ambient-orb-3 {
+  background: radial-gradient(circle, color-mix(in srgb, var(--wp-tertiary) 30%, transparent) 0%, transparent 74%) !important;
+}
+.ambient-orb-4 {
+  width: 380px;
+  height: 380px;
+  bottom: 12%;
+  left: 20%;
+  background: radial-gradient(circle, color-mix(in srgb, var(--wp-rim-cool) 24%, transparent) 0%, transparent 74%);
+  animation: orbDriftB 26s ease-in-out infinite alternate-reverse;
+}
+
+/* Tune Glass Style opacity cleanly across dynamic wallpaper base */
+body[data-glass-style="clear"] {
+  --glass-bg: rgba(20, 20, 26, 0.16);
+  --glass-bg-strong: rgba(20, 20, 26, 0.24);
+  --glass-blur: 18px;
+  --glass-saturate: 175%;
+}
+body[data-glass-style="balanced"] {
+  --glass-bg: rgba(20, 20, 26, 0.26);
+  --glass-bg-strong: rgba(20, 20, 26, 0.38);
+  --glass-blur: 22px;
+  --glass-saturate: 155%;
+}
+body[data-glass-style="frosted"] {
+  --glass-bg: rgba(16, 16, 22, 0.62);
+  --glass-bg-strong: rgba(14, 14, 20, 0.76);
+  --glass-blur: 30px;
+  --glass-saturate: 135%;
+}
+
+/* Multi-stop iridescent Liquid Glass border + specular inner rims */
+.liquid-glass {
+  background: var(--glass-bg) !important;
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  border: 1px solid transparent !important;
+  background-image:
+    linear-gradient(var(--glass-bg), var(--glass-bg)),
+    linear-gradient(135deg,
+      color-mix(in srgb, var(--wp-rim-warm) 52%, transparent),
+      color-mix(in srgb, var(--wp-primary) 34%, transparent),
+      color-mix(in srgb, var(--wp-secondary) 32%, transparent),
+      color-mix(in srgb, var(--wp-tertiary) 30%, transparent),
+      color-mix(in srgb, var(--wp-rim-cool) 42%, transparent)
+    ) !important;
+  background-origin: border-box !important;
+  background-clip: padding-box, border-box !important;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--wp-rim-warm) 55%, transparent),
+    inset 0 -1px 0 color-mix(in srgb, var(--wp-tertiary) 32%, transparent),
+    0 12px 34px rgba(0, 0, 0, 0.32) !important;
+}
+
+.tilt-3d::before {
+  background: radial-gradient(
+    240px circle at var(--glare-x) var(--glare-y),
+    color-mix(in srgb, var(--wp-rim-warm) 22%, transparent),
+    color-mix(in srgb, var(--wp-tertiary) 12%, transparent) 38%,
+    transparent 70%
+  ) !important;
+}
+
+/* Multi-tone diamond mark, wordmark, tab glider & primary buttons */
+.diamond-mark {
+  background: linear-gradient(135deg, var(--wp-rim-warm), var(--wp-primary), var(--wp-secondary)) !important;
+  box-shadow: 0 0 14px color-mix(in srgb, var(--wp-primary) 55%, transparent) !important;
+}
+
+.tab-glider {
+  background: linear-gradient(135deg,
+    color-mix(in srgb, var(--wp-primary) 38%, transparent),
+    color-mix(in srgb, var(--wp-secondary) 34%, transparent)
+  ) !important;
+  border: 1px solid color-mix(in srgb, var(--wp-tertiary) 58%, transparent) !important;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--wp-rim-warm) 60%, transparent),
+    0 0 18px color-mix(in srgb, var(--wp-primary) 26%, transparent) !important;
+}
+
+.btn-primary,
+.composer-send-btn {
+  background: linear-gradient(135deg, var(--wp-primary), var(--wp-secondary)) !important;
+  color: #16141A !important;
+  border: 1px solid color-mix(in srgb, var(--wp-tertiary) 62%, transparent) !important;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--wp-rim-warm) 65%, transparent),
+    0 6px 20px color-mix(in srgb, var(--wp-primary) 28%, transparent) !important;
+}
+
+.btn-deny {
+  background: color-mix(in srgb, var(--state-warn) 22%, transparent) !important;
+  border-color: color-mix(in srgb, var(--state-warn) 56%, transparent) !important;
+  color: color-mix(in srgb, var(--state-warn) 82%, #FFFFFF) !important;
+}
+
+.status-pill.ios-pill {
+  color: var(--state-online) !important;
+  border-color: color-mix(in srgb, var(--state-online) 42%, transparent) !important;
+  background: color-mix(in srgb, var(--state-online) 12%, transparent) !important;
+}
+.status-pill-dot {
+  background: var(--state-online) !important;
+  box-shadow: 0 0 8px var(--state-online) !important;
+}
+
+.orb-status-label {
+  color: var(--wp-tertiary) !important;
+  text-shadow: 0 0 14px color-mix(in srgb, var(--wp-primary) 35%, transparent) !important;
+}
+
+/* Calm, readable chat bubbles with dual-tone hairline rim */
+.activity-reply {
+  background: rgba(18, 17, 22, 0.56) !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--wp-rim-warm) 28%, transparent);
+  color: var(--wp-text-primary) !important;
+}
+
+.activity-user {
+  background: linear-gradient(135deg,
+    color-mix(in srgb, var(--wp-primary) 22%, rgba(20, 18, 26, 0.42)),
+    color-mix(in srgb, var(--wp-secondary) 20%, rgba(20, 18, 26, 0.42))
+  ) !important;
+  border: 1px solid color-mix(in srgb, var(--wp-primary) 38%, transparent) !important;
+  color: #FFFFFF !important;
+}
+
+/* Color-stacked 3-dot thinking indicator (Primary, Secondary, Tertiary) */
+.thinking-dots span:nth-child(1) { background: var(--wp-primary) !important; box-shadow: 0 0 8px var(--wp-primary) !important; }
+.thinking-dots span:nth-child(2) { background: var(--wp-secondary) !important; box-shadow: 0 0 8px var(--wp-secondary) !important; }
+.thinking-dots span:nth-child(3) { background: var(--wp-tertiary) !important; box-shadow: 0 0 8px var(--wp-tertiary) !important; }
+
+/* Elastic toggle switch blending to Primary -> Secondary gradient when checked */
+input[type="checkbox"]:checked {
+  background: linear-gradient(135deg, var(--wp-primary), var(--wp-secondary)) !important;
+  border-color: color-mix(in srgb, var(--wp-tertiary) 58%, transparent) !important;
+}
+
+.color-mode-pill {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--wp-text-muted);
+  font-family: var(--font);
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 6px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.color-mode-pill.active,
+.glass-style-pill.active {
+  background: linear-gradient(135deg,
+    color-mix(in srgb, var(--wp-primary) 32%, transparent),
+    color-mix(in srgb, var(--wp-secondary) 28%, transparent)
+  ) !important;
+  border-color: color-mix(in srgb, var(--wp-tertiary) 52%, transparent) !important;
+  color: #FFFFFF !important;
+}
+
+.liquid-ripple {
+  background: radial-gradient(circle,
+    color-mix(in srgb, var(--wp-rim-warm) 48%, transparent) 0%,
+    color-mix(in srgb, var(--wp-tertiary) 24%, transparent) 55%,
+    transparent 75%
+  ) !important;
+}
+
+.command-bar.ios-glass-pill:focus-within {
+  border-color: color-mix(in srgb, var(--wp-primary) 58%, transparent) !important;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--wp-rim-warm) 55%, transparent),
+    0 12px 34px rgba(0, 0, 0, 0.36),
+    0 0 24px color-mix(in srgb, var(--wp-primary) 24%, transparent) !important;
+}
+
+.liquid-btn::after,
+.btn-primary::after {
+  background: linear-gradient(105deg,
+    transparent 20%,
+    color-mix(in srgb, var(--wp-rim-warm) 36%, transparent) 46%,
+    color-mix(in srgb, var(--wp-tertiary) 24%, transparent) 58%,
+    transparent 82%
+  ) !important;
+}
+
+
+/* ==========================================================================
+   Quick-Tap Liquid Squish & Bounce + Rubber-Band Gliding Pill Stretch
+   ========================================================================== */
+
+:root {
+  --spring-elastic: cubic-bezier(0.22, 1.45, 0.36, 1);
+  --spring-glide: cubic-bezier(0.2, 0.9, 0.25, 1);
+}
+
+@keyframes tapLiquidBounce {
+  0% { transform: scale(1) translate3d(0, 0, 0); }
+  26% { transform: scale(0.91) translate3d(0, 2px, 0); }
+  62% { transform: scale(1.045) translate3d(0, -1px, 0); }
+  100% { transform: scale(1) translate3d(0, 0, 0); }
+}
+
+.tap-bounce {
+  animation: tapLiquidBounce 0.38s var(--spring-glide) !important;
+  will-change: transform;
+}
+
+@keyframes gliderStretch {
+  0% { scale: 1 1; }
+  45% { scale: 1.14 0.94; }
+  100% { scale: 1 1; }
+}
+
+.tab-glider.glider-stretching {
+  animation: gliderStretch 0.36s var(--spring-elastic);
+}
+
+.tab-glider {
+  transition: transform 0.36s var(--spring-elastic), width 0.3s var(--spring-glide) !important;
+  will-change: transform;
+}
+
+/* Smooth GPU-only transitions across all interactive controls */
+.btn,
+.liquid-btn,
+.glass-style-pill,
+.color-mode-pill,
+.icon-btn,
+.ios-tab {
+  will-change: transform;
+  transition:
+    transform 0.32s var(--spring-elastic),
+    box-shadow 0.24s ease,
+    border-color 0.24s ease,
+    background 0.24s ease !important;
+}
+
+/* Rotating chevron on Advanced summary */
+.adv-settings-summary::after {
+  transition: transform 0.34s var(--spring-elastic) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tap-bounce,
+  .tab-glider.glider-stretching {
+    animation: none !important;
+  }
 }

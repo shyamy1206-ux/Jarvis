@@ -47,9 +47,10 @@ class Settings(BaseSettings):
     jarvis_confirm_ttl_seconds: int = Field(default=60, alias="JARVIS_CONFIRM_TTL_SECONDS", ge=10, le=3600)
     ask_before_lock_sleep: bool = Field(default=False, alias="ASK_BEFORE_LOCK_SLEEP")
 
-    # Gemini (fast default + deep reasoning model + live model + privacy toggle for server-side history)
+    # Gemini (fast default + deep reasoning model + fallback + live model + privacy toggle for server-side history)
     gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
     gemini_deep_model: str = Field(default="gemini-3.6-flash", alias="GEMINI_DEEP_MODEL")
+    gemini_fallback_model: str = Field(default="gemini-4-carbon", alias="GEMINI_FALLBACK_MODEL")
     gemini_live_model: str = Field(default="gemini-live-1", alias="GEMINI_LIVE_MODEL")
     gemini_store_interactions: bool = Field(default=True, alias="GEMINI_STORE_INTERACTIONS")
     cloud_timeout_seconds: float = Field(

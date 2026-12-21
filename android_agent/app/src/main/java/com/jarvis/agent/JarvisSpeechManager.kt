@@ -84,6 +84,9 @@ class JarvisSpeechManager(
     private val _voiceEngineStatus = MutableStateFlow("Voice engine: Checking…")
     val voiceEngineStatus: StateFlow<String> = _voiceEngineStatus.asStateFlow()
 
+    @Volatile
+    private var activePlayer: MediaPlayer? = null
+
     private var tts: TextToSpeech? = TextToSpeech(appContext, this)
 
     init {
@@ -236,16 +239,19 @@ class JarvisSpeechManager(
             tmpFile.writeBytes(bytes)
             suspendCancellableCoroutine { cont ->
                 val player = MediaPlayer()
+                activePlayer = player
                 try {
                     player.setAudioAttributes(focusAttrs)
                     player.setVolume(1.0f, 1.0f)
                     player.setDataSource(tmpFile.absolutePath)
                     player.setOnCompletionListener { mp ->
+                        if (activePlayer === mp) activePlayer = null
                         mp.release()
                         if (cont.isActive) cont.resume(Unit)
                     }
                     player.setOnErrorListener { mp, what, extra ->
                         Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
+                        if (activePlayer === mp) activePlayer = null
                         mp.release()
                         if (cont.isActive) cont.resume(Unit)
                         true
@@ -253,6 +259,7 @@ class JarvisSpeechManager(
                     player.prepare()
                     player.start()
                     cont.invokeOnCancellation {
+                        if (activePlayer === player) activePlayer = null
                         try {
                             player.stop()
                             player.release()
@@ -261,6 +268,7 @@ class JarvisSpeechManager(
                     }
                 } catch (exc: Exception) {
                     Log.w(TAG, "MediaPlayer playback failed: ${exc.message}")
+                    if (activePlayer === player) activePlayer = null
                     try {
                         player.release()
                     } catch (_: Exception) {
@@ -315,6 +323,27 @@ class JarvisSpeechManager(
             "hi", "hi-in", "hinglish" -> Locale("hi", "IN")
             else -> Locale("en", "IN")
         }
+    }
+
+    /** Immediately stop active TTS / MediaPlayer playback and drain queued replies (barge-in). */
+    fun stopAll() {
+        while (speechChannel.tryReceive().isSuccess) {
+            // Drain pending queued replies
+        }
+        pendingBeforeInit.clear()
+        try {
+            activePlayer?.let { mp ->
+                activePlayer = null
+                mp.stop()
+                mp.release()
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            tts?.stop()
+        } catch (_: Exception) {
+        }
+        _isSpeaking.value = false
     }
 
     fun shutdown() {

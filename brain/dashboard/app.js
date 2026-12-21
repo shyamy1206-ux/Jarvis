@@ -1376,10 +1376,10 @@
     const existingEmpty = activityFeed.querySelector(".empty-state");
     if (existingEmpty) existingEmpty.remove();
     const tempRow = document.createElement("div");
-    tempRow.className = "activity-item jarvis-pending-item";
+    tempRow.className = "activity-item jarvis-pending-item is-new";
     tempRow.innerHTML = `
       <div class="activity-user">${escapeHtml(promptText)}${attached ? " 📷" : ""}</div>
-      <div class="activity-reply is-pending">Thinking...</div>
+      <div class="activity-reply is-pending"><span class="thinking-dots" aria-label="Thinking"><span></span><span></span><span></span></span></div>
     `;
     activityFeed.appendChild(tempRow);
     activityFeed.scrollTop = activityFeed.scrollHeight;
@@ -2925,6 +2925,22 @@
   const micIconSvg = document.getElementById("micIconSvg");
   const sendIconSvg = document.getElementById("sendIconSvg");
 
+  const tabGlider = document.getElementById("tabGlider");
+  let lastShowSend = null;
+
+  function moveTabGlider(showSettings) {
+    if (!tabGlider) return;
+    const activeBtn = showSettings ? tabSettings : tabJarvisMain;
+    if (!activeBtn) return;
+    tabGlider.style.width = `${activeBtn.offsetWidth}px`;
+    tabGlider.style.transform = `translateX(${activeBtn.offsetLeft - 4}px)`;
+    if (!prefersReducedMotion) {
+      tabGlider.classList.remove("glider-stretching");
+      void tabGlider.offsetWidth;
+      tabGlider.classList.add("glider-stretching");
+    }
+  }
+
   function setHudTab(tab) {
     const showSettings = tab === "settings";
     if (overviewView) overviewView.hidden = showSettings;
@@ -2938,12 +2954,45 @@
       tabSettings.classList.toggle("active", showSettings);
       tabSettings.setAttribute("aria-selected", String(showSettings));
     }
+    moveTabGlider(showSettings);
     if (showSettings) {
       loadAppSettings();
       loadMcpPlugins();
       loadPairingQr(true);
     }
   }
+  window.addEventListener("resize", () => {
+    moveTabGlider(Boolean(tabSettings && tabSettings.classList.contains("active")));
+  });
+  setTimeout(() => moveTabGlider(false), 60);
+
+  // Pointer-origin liquid ripple ring on all pill buttons (clipped inside pill bounds)
+  document.addEventListener("pointerdown", (ev) => {
+    if (prefersReducedMotion) return;
+    const btn = ev.target && ev.target.closest ? ev.target.closest(".liquid-btn, .btn, .glass-style-pill, .icon-btn") : null;
+    if (!btn) return;
+    const rect = btn.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const ripple = document.createElement("span");
+    ripple.className = "liquid-ripple";
+    const size = Math.max(rect.width, rect.height);
+    ripple.style.width = `${size}px`;
+    ripple.style.height = `${size}px`;
+    ripple.style.left = `${ev.clientX - rect.left}px`;
+    ripple.style.top = `${ev.clientY - rect.top}px`;
+    btn.appendChild(ripple);
+    setTimeout(() => ripple.remove(), 560);
+    // Re-trigger guaranteed quick-tap liquid squish & overshoot bounce
+    btn.classList.remove("tap-bounce");
+    void btn.offsetWidth;
+    btn.classList.add("tap-bounce");
+    setTimeout(() => btn.classList.remove("tap-bounce"), 400);
+    if (btn.id === "cameraAttachBtn") {
+      btn.classList.remove("shutter-pop");
+      void btn.offsetWidth;
+      btn.classList.add("shutter-pop");
+    }
+  }, { passive: true });
 
   if (tabJarvisMain) tabJarvisMain.addEventListener("click", () => setHudTab("jarvis"));
   if (tabSettings) tabSettings.addEventListener("click", () => setHudTab("settings"));
@@ -2968,6 +3017,12 @@
     const hasText = Boolean(commandInput && commandInput.value.trim().length > 0);
     const hasImg = Boolean(window.__jarvisAttachedImage);
     const showSend = hasText || hasImg;
+    if (lastShowSend !== null && lastShowSend !== showSend && micOrSendBtn && !prefersReducedMotion) {
+      micOrSendBtn.classList.remove("morph-flip");
+      void micOrSendBtn.offsetWidth;
+      micOrSendBtn.classList.add("morph-flip");
+    }
+    lastShowSend = showSend;
     if (micIconSvg) {
       micIconSvg.hidden = showSend;
       micIconSvg.style.display = showSend ? "none" : "block";
@@ -3031,6 +3086,119 @@
   });
 
   // Gentle floating obsidian-cyan particles
+  // --- Dynamic Wallpaper Multi-Color Stack (ZERO hardcoded blue/cyan/navy) ---
+  const PEARL_OPAL_STACK = {
+    source: "pearl_opal",
+    primary: "#E6DDD4",
+    secondary: "#D9C4C8",
+    tertiary: "#F5EFE6",
+    rim_warm: "#FFF9F0",
+    rim_cool: "#CFC8D8",
+    deep_base: "#17151A",
+    glass_tint: "rgba(24, 21, 28, 0.22)",
+    text_primary: "#FAF7F4",
+    text_muted: "#C4BCC4",
+    state_online: "#9BE2B6",
+    state_thinking: "#E8CFA4",
+    state_warn: "#E5989B",
+  };
+
+  function hexToRgbTuple(hex) {
+    const clean = String(hex || "").replace("#", "");
+    if (clean.length !== 6) return [230, 221, 212];
+    return [
+      parseInt(clean.slice(0, 2), 16) || 0,
+      parseInt(clean.slice(2, 4), 16) || 0,
+      parseInt(clean.slice(4, 6), 16) || 0,
+    ];
+  }
+  function rgbStr(tuple, alpha) {
+    return `rgba(${tuple[0]},${tuple[1]},${tuple[2]},${Number(alpha).toFixed(2)})`;
+  }
+  function lerpRgb(a, b, t) {
+    const k = Math.max(0, Math.min(1, t));
+    return [
+      Math.round(a[0] + (b[0] - a[0]) * k),
+      Math.round(a[1] + (b[1] - a[1]) * k),
+      Math.round(a[2] + (b[2] - a[2]) * k),
+    ];
+  }
+
+  let activeColorStack = { ...PEARL_OPAL_STACK };
+  let wallpaperDataCache = null;
+  let colorMode = "wallpaper";
+  try {
+    const savedMode = localStorage.getItem("jarvis_color_mode");
+    if (savedMode === "wallpaper" || savedMode === "pure_glass") colorMode = savedMode;
+  } catch (_) {}
+
+  const wallpaperBackdrop = document.getElementById("wallpaperBackdrop");
+  const colorModeSelector = document.getElementById("colorModeSelector");
+
+  function applyColorStack(stack) {
+    activeColorStack = stack || { ...PEARL_OPAL_STACK };
+    const root = document.documentElement.style;
+    root.setProperty("--wp-primary", activeColorStack.primary);
+    root.setProperty("--wp-secondary", activeColorStack.secondary);
+    root.setProperty("--wp-tertiary", activeColorStack.tertiary);
+    root.setProperty("--wp-rim-warm", activeColorStack.rim_warm);
+    root.setProperty("--wp-rim-cool", activeColorStack.rim_cool);
+    root.setProperty("--wp-deep-base", activeColorStack.deep_base);
+    root.setProperty("--wp-glass-tint", activeColorStack.glass_tint || "rgba(24,21,28,0.22)");
+    root.setProperty("--wp-text-primary", activeColorStack.text_primary || "#FAF7F4");
+    root.setProperty("--wp-text-muted", activeColorStack.text_muted || "#C4BCC4");
+    root.setProperty("--state-online", activeColorStack.state_online || "#9BE2B6");
+    root.setProperty("--state-thinking", activeColorStack.state_thinking || "#E8CFA4");
+    root.setProperty("--state-warn", activeColorStack.state_warn || "#E5989B");
+    if (wallpaperBackdrop) {
+      if (colorMode === "wallpaper" && wallpaperDataCache && wallpaperDataCache.preview_data_url) {
+        wallpaperBackdrop.style.backgroundImage = `url(${wallpaperDataCache.preview_data_url})`;
+        wallpaperBackdrop.classList.add("has-wallpaper");
+      } else {
+        wallpaperBackdrop.classList.remove("has-wallpaper");
+      }
+    }
+  }
+
+  function syncColorModeUi() {
+    document.body.setAttribute("data-color-mode", colorMode);
+    if (colorModeSelector) {
+      colorModeSelector.querySelectorAll(".color-mode-pill").forEach((btn) => {
+        const active = btn.getAttribute("data-color-option") === colorMode;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      });
+    }
+    if (colorMode === "pure_glass") applyColorStack(PEARL_OPAL_STACK);
+    else applyColorStack(wallpaperDataCache || PEARL_OPAL_STACK);
+  }
+
+  if (colorModeSelector) {
+    colorModeSelector.querySelectorAll(".color-mode-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const opt = btn.getAttribute("data-color-option");
+        if (opt === "wallpaper" || opt === "pure_glass") {
+          colorMode = opt;
+          try { localStorage.setItem("jarvis_color_mode", colorMode); } catch (_) {}
+          syncColorModeUi();
+        }
+      });
+    });
+  }
+  syncColorModeUi();
+
+  // Fetch local Windows wallpaper theme (localhost only; gracefully falls back to pearl-opal)
+  fetch("/local/wallpaper-theme")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((data) => {
+      if (data && data.primary) {
+        wallpaperDataCache = data;
+        if (colorMode === "wallpaper") syncColorModeUi();
+      }
+    })
+    .catch(() => {});
+
+  // Subtle floating multi-tone particles backdrop (uses live color stack)
   if (hudParticlesCanvas && hudParticlesCanvas.getContext) {
     const pctx = hudParticlesCanvas.getContext("2d");
     const resizeParticles = () => {
@@ -3039,23 +3207,32 @@
     };
     resizeParticles();
     window.addEventListener("resize", resizeParticles);
-    const dots = Array.from({ length: 36 }, () => ({
+    const dots = Array.from({ length: 34 }, (_, i) => ({
       x: Math.random() * window.innerWidth,
       y: Math.random() * window.innerHeight,
-      r: 0.7 + Math.random() * 1.5,
-      vx: (Math.random() - 0.5) * 0.22,
-      vy: -0.08 - Math.random() * 0.22,
-      a: 0.14 + Math.random() * 0.34,
+      r: 0.7 + Math.random() * 1.4,
+      vx: (Math.random() - 0.5) * 0.2,
+      vy: -0.06 - Math.random() * 0.2,
+      a: 0.14 + Math.random() * 0.28,
+      role: i % 3,
     }));
     const drawParticles = () => {
       pctx.clearRect(0, 0, hudParticlesCanvas.width, hudParticlesCanvas.height);
+      const is3d = document.body.getAttribute("data-effects-3d") !== "off";
+      const roles = [
+        hexToRgbTuple(activeColorStack.primary),
+        hexToRgbTuple(activeColorStack.secondary),
+        hexToRgbTuple(activeColorStack.tertiary),
+      ];
       for (const d of dots) {
-        d.x += d.vx; d.y += d.vy;
-        if (d.y < -10) { d.y = hudParticlesCanvas.height + 10; d.x = Math.random() * hudParticlesCanvas.width; }
-        if (d.x < -10) d.x = hudParticlesCanvas.width + 10;
-        if (d.x > hudParticlesCanvas.width + 10) d.x = -10;
+        if (is3d) {
+          d.x += d.vx; d.y += d.vy;
+          if (d.y < -10) { d.y = hudParticlesCanvas.height + 10; d.x = Math.random() * hudParticlesCanvas.width; }
+          if (d.x < -10) d.x = hudParticlesCanvas.width + 10;
+          if (d.x > hudParticlesCanvas.width + 10) d.x = -10;
+        }
         pctx.beginPath();
-        pctx.fillStyle = `rgba(0,217,255,${d.a.toFixed(2)})`;
+        pctx.fillStyle = rgbStr(roles[d.role], d.a);
         pctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
         pctx.fill();
       }
@@ -3064,11 +3241,11 @@
     requestAnimationFrame(drawParticles);
   }
 
-  // Holographic Wireframe Face + Rotating Orbital Rings + Audio Equalizer Waveform
+  // State-driven orb helpers (preserves existing hands-free / wake-word hooks)
   let orbOverride = null;
   let orbOverrideCustom = null;
   let orbPhase = 0;
-  let lastOrbMode = null;
+  let lastOrbMode = "idle";
 
   function computeEffectiveOrbState() {
     if (orbOverride) return orbOverride;
@@ -3081,9 +3258,6 @@
     return "idle";
   }
 
-  let handsFreeEnabled = true;
-  let handsFreeSpeaking = false;
-
   function updateOrbStatusText(mode, custom) {
     if (!orbStatusLabel) return;
     if (custom) { orbStatusLabel.textContent = custom; return; }
@@ -3093,16 +3267,8 @@
       mode === "speaking" ? "SPEAKING..." :
       mode === "approval" ? "APPROVAL REQUIRED" :
       mode === "offline" ? "NOT CONNECTED" :
-      mode === "paused" ? "MIC PAUSED" :
-      (handsFreeEnabled ? 'LISTENING FOR "JARVIS"' : "MIC PAUSED");
+      "STANDBY / AWAITING INPUT";
   }
-
-  window.__jarvisSyncHandsFree = (enabled, _sensitivity) => {
-    handsFreeEnabled = Boolean(enabled);
-    if (!orbOverride && !handsFreeSpeaking) {
-      updateOrbStatusText(computeEffectiveOrbState(), null);
-    }
-  };
 
   window.__jarvisSetOrbOverride = (mode, label) => {
     orbOverride = mode || null;
@@ -3113,128 +3279,357 @@
     updateOrbStatusText(eff, orbOverrideCustom);
   };
 
+  // --- Liquid Glass Style + 3D Effects Persistence & Parallax Controller ---
+  const prefersReducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let glassStyle = "balanced";
+  let effects3dEnabled = !prefersReducedMotion;
+  try {
+    const savedGlass = localStorage.getItem("jarvis_glass_style");
+    if (savedGlass === "clear" || savedGlass === "balanced" || savedGlass === "frosted") glassStyle = savedGlass;
+    const saved3d = localStorage.getItem("jarvis_effects_3d");
+    if (saved3d === "off" || saved3d === "false") effects3dEnabled = false;
+    else if (saved3d === "on" || saved3d === "true") effects3dEnabled = !prefersReducedMotion;
+  } catch (_) {}
+
+  const glassStyleSelector = document.getElementById("glassStyleSelector");
+  const effects3dToggle = document.getElementById("effects3dToggle");
+
+  function applyGlassAnd3d() {
+    document.body.setAttribute("data-glass-style", glassStyle);
+    document.body.setAttribute("data-effects-3d", (effects3dEnabled && !prefersReducedMotion) ? "on" : "off");
+    if (glassStyleSelector) {
+      glassStyleSelector.querySelectorAll(".glass-style-pill").forEach((btn) => {
+        const active = btn.getAttribute("data-glass-option") === glassStyle;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", String(active));
+      });
+    }
+    if (effects3dToggle) effects3dToggle.checked = effects3dEnabled;
+  }
+  applyGlassAnd3d();
+
+  if (glassStyleSelector) {
+    glassStyleSelector.querySelectorAll(".glass-style-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const opt = btn.getAttribute("data-glass-option");
+        if (opt === "clear" || opt === "balanced" || opt === "frosted") {
+          glassStyle = opt;
+          try { localStorage.setItem("jarvis_glass_style", glassStyle); } catch (_) {}
+          applyGlassAnd3d();
+        }
+      });
+    });
+  }
+  if (effects3dToggle) {
+    effects3dToggle.addEventListener("change", () => {
+      effects3dEnabled = Boolean(effects3dToggle.checked);
+      try { localStorage.setItem("jarvis_effects_3d", effects3dEnabled ? "on" : "off"); } catch (_) {}
+      applyGlassAnd3d();
+      if (!effects3dEnabled) {
+        document.querySelectorAll(".tilt-3d").forEach((el) => {
+          el.style.transform = "";
+          el.style.setProperty("--glare-opacity", "0");
+        });
+        document.querySelectorAll(".ambient-orb").forEach((orb) => { orb.style.transform = ""; });
+        if (wallpaperBackdrop) wallpaperBackdrop.style.transform = "";
+      }
+    });
+  }
+
+  document.querySelectorAll(".settings-tab-panel .card").forEach((card) => {
+    card.classList.add("tilt-3d");
+  });
+
+  // Smooth damped pointer & optional DeviceOrientation gyro state for 3D Face + Parallax
+  let targetPointerX = 0;
+  let targetPointerY = 0;
+  let pointerX = 0;
+  let pointerY = 0;
+
+  window.addEventListener("pointermove", (ev) => {
+    if (!effects3dEnabled || prefersReducedMotion) return;
+    targetPointerX = (ev.clientX / Math.max(window.innerWidth, 1)) * 2 - 1;
+    targetPointerY = (ev.clientY / Math.max(window.innerHeight, 1)) * 2 - 1;
+    document.querySelectorAll(".ambient-orb").forEach((orb) => {
+      const depth = Number(orb.getAttribute("data-parallax-depth") || 16);
+      orb.style.transform = `translate3d(${(-targetPointerX * depth).toFixed(1)}px, ${(-targetPointerY * depth).toFixed(1)}px, 0)`;
+    });
+    if (wallpaperBackdrop) {
+      wallpaperBackdrop.style.transform = `translate3d(${(-targetPointerX * 10).toFixed(1)}px, ${(-targetPointerY * 8).toFixed(1)}px, 0) scale(1.04)`;
+    }
+  }, { passive: true });
+
+  if ("DeviceOrientationEvent" in window) {
+    window.addEventListener("deviceorientation", (ev) => {
+      if (!effects3dEnabled || prefersReducedMotion) return;
+      if (typeof ev.gamma === "number" && typeof ev.beta === "number") {
+        targetPointerX = Math.max(-1, Math.min(1, ev.gamma / 30));
+        targetPointerY = Math.max(-1, Math.min(1, (ev.beta - 35) / 30));
+      }
+    }, { passive: true });
+  }
+
+  document.querySelectorAll(".tilt-3d").forEach((el) => {
+    el.addEventListener("pointermove", (ev) => {
+      if (!effects3dEnabled || prefersReducedMotion) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const px = (ev.clientX - rect.left) / rect.width;
+      const py = (ev.clientY - rect.top) / rect.height;
+      const rx = (0.5 - py) * 11;
+      const ry = (px - 0.5) * 12;
+      el.style.transform = `perspective(1000px) rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg)`;
+      el.style.setProperty("--glare-x", `${(px * 100).toFixed(1)}%`);
+      el.style.setProperty("--glare-y", `${(py * 100).toFixed(1)}%`);
+      el.style.setProperty("--glare-opacity", "1");
+    });
+    el.addEventListener("pointerleave", () => {
+      el.style.transform = "";
+      el.style.setProperty("--glare-opacity", "0");
+    });
+  });
+
+  // --- TRUE 3D Sculpted Wireframe + Translucent Multi-Tone Glass Face Mesh (Offline Canvas) ---
   if (jarvisOrbCanvas && jarvisOrbCanvas.getContext) {
     const ctx = jarvisOrbCanvas.getContext("2d");
     const wctx = jarvisWaveformCanvas && jarvisWaveformCanvas.getContext ? jarvisWaveformCanvas.getContext("2d") : null;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const logicalSize = 256;
+    jarvisOrbCanvas.width = logicalSize * dpr;
+    jarvisOrbCanvas.height = logicalSize * dpr;
+    ctx.scale(dpr, dpr);
+
+    // Build procedural 3D sculpted head surface grid (rows x cols) with facial topology
+    const ROWS = 13;
+    const COLS = 13;
+    function sculptedPoint(u, v, mouthOpen, eyeBlink) {
+      // u: -1..1 (left to right), v: -1..1 (top forehead to chin)
+      const lat = v * (Math.PI * 0.48);
+      const lon = u * (Math.PI * 0.46);
+      const baseRx = 48;
+      const baseRy = 66;
+      const baseRz = 44;
+
+      let x = Math.sin(lon) * Math.cos(lat * 0.85) * baseRx;
+      let y = Math.sin(lat) * baseRy;
+      let z = Math.cos(lon) * Math.cos(lat * 0.85) * baseRz;
+
+      // Sculpted jawline taper on lower half
+      if (v > 0.15) {
+        const taper = 1 - Math.pow((v - 0.15) / 0.85, 1.35) * 0.46;
+        x *= taper;
+        z *= (0.96 - (v - 0.15) * 0.18);
+      }
+      // Forehead volume & brow ridge
+      if (v < -0.18 && v > -0.52) {
+        z += Math.exp(-Math.pow((v + 0.30) / 0.11, 2)) * Math.exp(-Math.pow(u / 0.72, 2)) * 6.5;
+      }
+      // Recessed eye sockets around v = -0.12, u = +/-0.36
+      const eyeL = Math.exp(-Math.pow((u + 0.35) / 0.16, 2) - Math.pow((v + 0.12) / 0.10, 2));
+      const eyeR = Math.exp(-Math.pow((u - 0.35) / 0.16, 2) - Math.pow((v + 0.12) / 0.10, 2));
+      z -= (eyeL + eyeR) * 8.5;
+
+      // Sculpted nose bridge & tip
+      const noseBridge = Math.exp(-Math.pow(u / 0.12, 2)) * Math.exp(-Math.pow((v - 0.08) / 0.24, 2));
+      const noseTip = Math.exp(-Math.pow(u / 0.10, 2) - Math.pow((v - 0.24) / 0.09, 2));
+      z += noseBridge * 8.0 + noseTip * 11.5;
+
+      // Cheekbones
+      const cheekL = Math.exp(-Math.pow((u + 0.42) / 0.20, 2) - Math.pow((v - 0.14) / 0.14, 2));
+      const cheekR = Math.exp(-Math.pow((u - 0.42) / 0.20, 2) - Math.pow((v - 0.14) / 0.14, 2));
+      z += (cheekL + cheekR) * 5.8;
+
+      // Articulated chin & jaw drop with speaking amplitude
+      if (v > 0.46) {
+        y += mouthOpen * 8.5 * Math.min(1, (v - 0.46) / 0.35);
+      }
+      // Lip furrow / slight parting
+      const mouthMask = Math.exp(-Math.pow(u / 0.28, 2) - Math.pow((v - 0.46) / 0.06, 2));
+      z -= mouthMask * (2.5 + mouthOpen * 3.5);
+
+      return { x, y, z, u, v };
+    }
+
+    function project3D(x, y, z, rotX, rotY, rotZ, fov, cx, cy) {
+      const cz = Math.cos(rotZ), sz = Math.sin(rotZ);
+      const x0 = x * cz - y * sz;
+      const y0 = x * sz + y * cz;
+      const cy1 = Math.cos(rotY), sy1 = Math.sin(rotY);
+      const x1 = x0 * cy1 + z * sy1;
+      const z1 = -x0 * sy1 + z * cy1;
+      const cx1 = Math.cos(rotX), sx1 = Math.sin(rotX);
+      const y2 = y0 * cx1 - z1 * sx1;
+      const z2 = y0 * sx1 + z1 * cx1;
+      const scale = fov / Math.max(fov - z2, 60);
+      return { x: cx + x1 * scale, y: cy + y2 * scale, z: z2, scale };
+    }
+
+    // Subtle multi-tone neural sparks orbiting temples when THINKING
+    const sparks = Array.from({ length: 14 }, (_, i) => ({
+      angle: (i / 14) * Math.PI * 2,
+      radius: 74 + (i % 3) * 14,
+      yOff: ((i * 19) % 70) - 35,
+      role: i % 3,
+      speed: 0.4 + (i % 3) * 0.22,
+    }));
 
     const renderCore = () => {
       const mode = computeEffectiveOrbState();
       if (jarvisOrbBtn) jarvisOrbBtn.setAttribute("data-orb-state", mode);
-      if (mode !== lastOrbMode && !orbOverrideCustom) {
-        lastOrbMode = mode;
-        updateOrbStatusText(mode);
-      }
+      const is3d = effects3dEnabled && !prefersReducedMotion;
+
+      const cPrimary = hexToRgbTuple(activeColorStack.primary);
+      const cSecondary = hexToRgbTuple(activeColorStack.secondary);
+      const cTertiary = hexToRgbTuple(activeColorStack.tertiary);
+      const cRimWarm = hexToRgbTuple(activeColorStack.rim_warm);
+      const cWarn = hexToRgbTuple(activeColorStack.state_warn);
+      const cThink = hexToRgbTuple(activeColorStack.state_thinking);
+
       const speed =
-        mode === "listening" ? 0.085 :
-        mode === "thinking" ? 0.115 :
-        mode === "speaking" ? 0.095 :
-        mode === "approval" ? 0.06 :
-        mode === "offline" ? 0.015 : 0.032;
-      orbPhase += speed;
+        mode === "listening" ? 0.068 :
+        mode === "thinking" ? 0.092 :
+        mode === "speaking" ? 0.088 :
+        mode === "approval" ? 0.05 :
+        mode === "offline" ? 0.01 : 0.025;
+      if (is3d) orbPhase += speed;
 
-      const rgb = mode === "offline" ? "255,77,106" : (mode === "approval" ? "255,176,32" : "0,217,255");
-      const breathe = 1 + Math.sin(orbPhase * 1.1) * (mode === "listening" ? 0.038 : 0.016);
+      const damp = 0.08;
+      pointerX += ((is3d ? targetPointerX : 0) - pointerX) * damp;
+      pointerY += ((is3d ? targetPointerY : 0) - pointerY) * damp;
 
-      const W = jarvisOrbCanvas.width;
-      const H = jarvisOrbCanvas.height;
-      const cx = W / 2;
-      const cy = H / 2;
-      ctx.clearRect(0, 0, W, H);
+      // Damped real 3D head tracking (yaw / pitch / gentle roll)
+      const yaw = pointerX * 0.48 + (is3d ? Math.sin(orbPhase * 0.42) * 0.09 : 0);
+      const pitch = -pointerY * 0.34 + (is3d ? Math.cos(orbPhase * 0.36) * 0.05 : 0);
+      const roll = pointerX * 0.08;
+      const mouthOpen = mode === "speaking" ? (0.35 + Math.abs(Math.sin(orbPhase * 3.1)) * 0.65) : (mode === "listening" ? 0.14 : 0.03);
+      const blinkWave = Math.sin(orbPhase * 0.55);
+      const eyeBlink = blinkWave > 0.96 ? (blinkWave - 0.96) / 0.04 : 0;
+      const speakScale = 1 + (mode === "speaking" ? mouthOpen * 0.04 : (mode === "listening" ? 0.025 : 0));
 
-      const grad = ctx.createRadialGradient(cx, cy, 14, cx, cy, 146 * breathe);
-      grad.addColorStop(0, `rgba(${rgb},${mode === "listening" ? "0.28" : "0.16"})`);
-      grad.addColorStop(0.55, `rgba(${rgb},0.05)`);
-      grad.addColorStop(1, "rgba(0,0,0,0)");
-      ctx.fillStyle = grad;
+      const cx = logicalSize / 2;
+      const cy = logicalSize / 2;
+      ctx.clearRect(0, 0, logicalSize, logicalSize);
+
+      // Multi-tone depth halo behind sculpted glass face (NO hardcoded blue)
+      const halo1 = ctx.createRadialGradient(cx - 18, cy - 22, 8, cx, cy, 118 * speakScale);
+      halo1.addColorStop(0, rgbStr(mode === "offline" ? cWarn : cPrimary, mode === "listening" ? 0.28 : 0.18));
+      halo1.addColorStop(0.55, rgbStr(cSecondary, 0.08));
+      halo1.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = halo1;
       ctx.beginPath();
-      ctx.arc(cx, cy, 148 * breathe, 0, Math.PI * 2);
+      ctx.arc(cx, cy, 118 * speakScale, 0, Math.PI * 2);
       ctx.fill();
 
-      const drawArcRing = (r, angle, segs, lw, alpha) => {
-        ctx.save();
-        ctx.translate(cx, cy);
-        ctx.rotate(angle);
-        ctx.strokeStyle = `rgba(${rgb},${alpha})`;
-        ctx.lineWidth = lw;
-        ctx.lineCap = "round";
-        for (let i = 0; i < segs; i++) {
-          const s = (i / segs) * Math.PI * 2 + 0.14;
-          const e = ((i + 1) / segs) * Math.PI * 2 - 0.22;
-          ctx.beginPath();
-          ctx.arc(0, 0, r, s, e);
-          ctx.stroke();
-        }
-        ctx.restore();
-      };
-      drawArcRing(142, orbPhase * 0.22, 4, 1.4, 0.34);
-      drawArcRing(126, -orbPhase * 0.36, 3, 2.2, 0.56);
-      drawArcRing(110, orbPhase * 0.52, 6, 1.3, 0.42);
-      drawArcRing(95, -orbPhase * 0.28, 2, 1.8, 0.65);
-
-      // Glowing cyan holographic wireframe face
+      // Subtle tilted halo ring around the sculpted head (multi-stop gradient)
       ctx.save();
-      ctx.translate(cx, cy - 2);
-      ctx.scale(breathe, breathe);
-      ctx.strokeStyle = `rgba(${rgb},0.74)`;
-      ctx.lineWidth = 1.5;
+      ctx.translate(cx, cy);
+      ctx.rotate(roll * 0.6 + (is3d ? orbPhase * 0.08 : 0));
+      const ringGrad = ctx.createLinearGradient(-96, -96, 96, 96);
+      ringGrad.addColorStop(0, rgbStr(cRimWarm, 0.44));
+      ringGrad.addColorStop(0.35, rgbStr(cPrimary, 0.42));
+      ringGrad.addColorStop(0.7, rgbStr(cSecondary, 0.36));
+      ringGrad.addColorStop(1, rgbStr(cTertiary, 0.42));
+      ctx.strokeStyle = ringGrad;
+      ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.moveTo(0, -68);
-      ctx.bezierCurveTo(38, -68, 56, -40, 52, -4);
-      ctx.bezierCurveTo(49, 26, 34, 52, 16, 66);
-      ctx.lineTo(0, 74);
-      ctx.lineTo(-16, 66);
-      ctx.bezierCurveTo(-34, 52, -49, 26, -52, -4);
-      ctx.bezierCurveTo(-56, -40, -38, -68, 0, -68);
-      ctx.closePath();
-      ctx.stroke();
-
-      ctx.strokeStyle = `rgba(${rgb},0.28)`;
-      ctx.lineWidth = 1;
-      const lines = [
-        [[-46, -24], [46, -24]],
-        [[-50, -6], [50, -6]],
-        [[-40, 20], [40, 20]],
-        [[-26, 44], [26, 44]],
-        [[0, -68], [0, 74]],
-        [[-22, -60], [-14, 60]],
-        [[22, -60], [14, 60]],
-        [[-46, -24], [0, 18]],
-        [[46, -24], [0, 18]],
-        [[-40, 20], [0, -24]],
-        [[40, 20], [0, -24]],
-      ];
-      for (const [[x1, y1], [x2, y2]] of lines) {
-        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-      }
-
-      const eyeGlow = 0.72 + 0.28 * Math.sin(orbPhase * 2.4);
-      const drawEye = (ex) => {
-        ctx.save();
-        ctx.shadowColor = `rgba(${rgb},0.95)`;
-        ctx.shadowBlur = mode === "listening" ? 20 : 12;
-        ctx.fillStyle = `rgba(${rgb},${eyeGlow.toFixed(2)})`;
-        ctx.beginPath();
-        ctx.moveTo(ex - 15, -11);
-        ctx.lineTo(ex + 15, -11);
-        ctx.lineTo(ex + 10, -4);
-        ctx.lineTo(ex - 10, -4);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-      };
-      drawEye(-21);
-      drawEye(21);
-
-      const mouthAmp = mode === "speaking" ? 5 + Math.abs(Math.sin(orbPhase * 3.8)) * 7 : (mode === "listening" ? 3.5 : 1.2);
-      ctx.strokeStyle = `rgba(${rgb},0.85)`;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(-16, 36);
-      ctx.quadraticCurveTo(0, 36 + mouthAmp, 16, 36);
+      ctx.ellipse(0, 0, 96 * speakScale, 102 * speakScale, 0, 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
 
-      // Equalizer waveform bar underneath
+      // Generate & project 3D sculpted face grid
+      const grid = [];
+      for (let r = 0; r < ROWS; r++) {
+        const v = (r / (ROWS - 1)) * 2 - 1;
+        const row = [];
+        for (let c = 0; c < COLS; c++) {
+          const u = (c / (COLS - 1)) * 2 - 1;
+          const pt = sculptedPoint(u, v, mouthOpen, eyeBlink);
+          const pr = project3D(pt.x * speakScale, pt.y * speakScale, pt.z * speakScale, pitch, yaw, roll, 290, cx, cy);
+          row.push({ ...pr, u, v });
+        }
+        grid.push(row);
+      }
+
+      // Draw translucent depth-sorted glass facets (soft multi-tone shading)
+      const quads = [];
+      for (let r = 0; r < ROWS - 1; r++) {
+        for (let c = 0; c < COLS - 1; c++) {
+          const a = grid[r][c], b = grid[r][c + 1], d = grid[r + 1][c + 1], e = grid[r + 1][c];
+          const avgZ = (a.z + b.z + d.z + e.z) / 4;
+          const avgV = (a.v + b.v + d.v + e.v) / 4;
+          quads.push({ a, b, d, e, avgZ, avgV });
+        }
+      }
+      quads.sort((q1, q2) => q1.avgZ - q2.avgZ);
+
+      for (const q of quads) {
+        const depthT = Math.max(0, Math.min(1, (q.avgZ + 38) / 86));
+        let faceRgb;
+        if (q.avgV < -0.15) faceRgb = lerpRgb(cPrimary, cRimWarm, depthT * 0.65);
+        else if (q.avgV > 0.25) faceRgb = lerpRgb(cSecondary, cTertiary, depthT * 0.35);
+        else faceRgb = lerpRgb(cSecondary, cPrimary, depthT * 0.72);
+        if (mode === "offline") faceRgb = lerpRgb(cWarn, cSecondary, 0.35);
+        if (mode === "approval") faceRgb = lerpRgb(cThink, cRimWarm, depthT * 0.45);
+
+        ctx.fillStyle = rgbStr(faceRgb, 0.03 + depthT * 0.11);
+        ctx.strokeStyle = rgbStr(faceRgb, 0.10 + depthT * 0.44);
+        ctx.lineWidth = 0.7 + depthT * 0.45;
+        ctx.beginPath();
+        ctx.moveTo(q.a.x, q.a.y);
+        ctx.lineTo(q.b.x, q.b.y);
+        ctx.lineTo(q.d.x, q.d.y);
+        ctx.lineTo(q.e.x, q.e.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // Luminous iris / pupil nodes inside recessed 3D eye sockets
+      const eyeOpenScale = Math.max(0.12, 1 - eyeBlink);
+      [-0.35, 0.35].forEach((eu) => {
+        const ep = sculptedPoint(eu, -0.12, mouthOpen, eyeBlink);
+        const pr = project3D(ep.x * speakScale, ep.y * speakScale, (ep.z + 2.5) * speakScale, pitch, yaw, roll, 290, cx, cy);
+        const eyeCol = mode === "offline" ? cWarn : (mode === "approval" ? cThink : cRimWarm);
+        ctx.save();
+        ctx.shadowColor = rgbStr(cPrimary, 0.9);
+        ctx.shadowBlur = mode === "listening" ? 18 : 11;
+        ctx.fillStyle = rgbStr(eyeCol, 0.92);
+        ctx.beginPath();
+        ctx.ellipse(pr.x, pr.y, 7.5 * pr.scale, 3.2 * pr.scale * eyeOpenScale, roll, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+
+      // Articulated luminous mouth seam
+      const mPts = [-0.26, -0.12, 0, 0.12, 0.26].map((mu) => {
+        const mp = sculptedPoint(mu, 0.46, mouthOpen, eyeBlink);
+        return project3D(mp.x * speakScale, (mp.y + mouthOpen * 3.5 * (1 - Math.abs(mu) * 2.5)) * speakScale, (mp.z + 2) * speakScale, pitch, yaw, roll, 290, cx, cy);
+      });
+      ctx.strokeStyle = rgbStr(mode === "speaking" ? cRimWarm : cTertiary, 0.88);
+      ctx.lineWidth = 1.6 + mouthOpen * 1.4;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      mPts.forEach((pt, idx) => (idx === 0 ? ctx.moveTo(pt.x, pt.y) : ctx.lineTo(pt.x, pt.y)));
+      ctx.stroke();
+
+      // Multi-tone neural sparks orbiting gently around temples (brighter on THINKING)
+      if (is3d) {
+        const sparkRoles = [cPrimary, cSecondary, cTertiary];
+        for (const sp of sparks) {
+          const a = sp.angle + orbPhase * sp.speed * (mode === "thinking" ? 1.4 : 0.4);
+          const sx = Math.cos(a) * sp.radius;
+          const sz = Math.sin(a) * sp.radius;
+          const sy = sp.yOff + Math.sin(orbPhase + sp.angle) * 5;
+          const pr = project3D(sx, sy, sz, pitch * 0.6, yaw * 0.6, 0, 300, cx, cy);
+          const sa = (mode === "thinking" ? 0.82 : 0.34) * Math.max(0.15, (pr.z + 85) / 170);
+          ctx.fillStyle = rgbStr(sparkRoles[sp.role], sa);
+          ctx.beginPath();
+          ctx.arc(pr.x, pr.y, Math.max(1, (mode === "thinking" ? 2.4 : 1.5) * pr.scale), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      // Multi-tone audio equalizer waveform underneath (blends Primary -> Secondary -> Tertiary)
       if (wctx) {
         const ww = jarvisWaveformCanvas.width;
         const wh = jarvisWaveformCanvas.height;
@@ -3242,19 +3637,22 @@
         const bars = 28;
         const gap = ww / bars;
         for (let i = 0; i < bars; i++) {
-          const centerFade = 1 - Math.abs((i - (bars - 1) / 2) / (bars / 2));
-          const wave = Math.abs(Math.sin(orbPhase * 2.6 + i * 0.45));
+          const t = i / (bars - 1);
+          const centerFade = 1 - Math.abs(t - 0.5) * 2;
+          const wave = is3d ? Math.abs(Math.sin(orbPhase * 2.5 + i * 0.46)) : 0.24;
           const ampScale =
-            mode === "speaking" ? 0.95 :
+            mode === "speaking" ? 0.96 :
             mode === "listening" ? 0.85 :
-            mode === "thinking" ? 0.55 : 0.2;
+            mode === "thinking" ? 0.56 : 0.22;
           const bh = Math.max(3, (4 + wave * 20 * ampScale) * (0.35 + centerFade * 0.65));
           const bx = i * gap + 2;
           const by = (wh - bh) / 2;
-          wctx.fillStyle = `rgba(${rgb},${(0.32 + centerFade * 0.62).toFixed(2)})`;
+          const barRgb = t < 0.5 ? lerpRgb(cPrimary, cSecondary, t * 2) : lerpRgb(cSecondary, cTertiary, (t - 0.5) * 2);
+          wctx.fillStyle = rgbStr(mode === "offline" ? cWarn : barRgb, 0.34 + centerFade * 0.60);
           wctx.fillRect(bx, by, gap - 4, bh);
         }
       }
+
       requestAnimationFrame(renderCore);
     };
     requestAnimationFrame(renderCore);

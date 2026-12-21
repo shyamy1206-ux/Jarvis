@@ -12,7 +12,20 @@ from brain.config import Settings
 from brain.language import sanitize_spoken_reply, to_sarvam_tts_language
 from shared.protocol import LanguageCode
 
+import re
+
 logger = logging.getLogger(__name__)
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
+
+
+def split_sentences_for_streaming(text: str) -> list[str]:
+    """Split spoken text into sentence chunks so the first sentence starts speaking immediately."""
+    cleaned = sanitize_spoken_reply(text)
+    if not cleaned:
+        return []
+    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(cleaned) if p.strip()]
+    return parts if parts else [cleaned]
 
 SARVAM_STREAM_MODEL = "bulbul:v4-flash"
 DEFAULT_V4_FLASH_SPEAKER = "roopa_hi_companion"

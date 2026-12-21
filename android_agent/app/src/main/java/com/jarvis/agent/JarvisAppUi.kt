@@ -1,7 +1,22 @@
 package com.jarvis.agent
 
+import android.content.Context
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -15,6 +30,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -91,6 +108,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -112,20 +130,35 @@ enum class JarvisTab { HOME, APPROVALS, CAMERA, SETTINGS }
 
 enum class VoiceOrbMode { IDLE, LISTENING, THINKING, SPEAKING, PAUSED }
 
-// JARVIS CORE Obsidian & iOS Frosted-Glass Palette
-private val HudBg = Color(0xFF040812)
-private val HudGlass = Color(0xB80A1428)
-private val HudGlassStrong = Color(0xDD0B162C)
-private val HudHairline = Color(0x1EFFFFFF)
-private val HudCyan = Color(0xFF00D9FF)
-private val HudCyanSoft = Color(0x2200D9FF)
-private val HudCyanBorder = Color(0x4D00D9FF)
-private val HudAmber = Color(0xFFFFB020)
-private val HudAmberBorder = Color(0x73FFB020)
-private val HudGreen = Color(0xFF22E58B)
-private val HudDanger = Color(0xFFFF4D6A)
-private val HudText = Color(0xFFEAF4FF)
-private val HudMuted = Color(0xFF8AA3C4)
+
+@Composable
+private fun rememberLiquidButtonInteraction(): MutableInteractionSource = remember { MutableInteractionSource() }
+
+@Composable
+private fun LiquidButtonWrapper(
+    modifier: Modifier = Modifier,
+    content: @Composable (MutableInteractionSource) -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(modifier = modifier.liquidPress(interactionSource = interaction, withHaptic = true)) {
+        content(interaction)
+    }
+}
+
+// Default Pearl-Opal Liquid Glass Palette (overridden dynamically by JarvisColorStack)
+private val HudBg = Color(0xFF17151A)
+private val HudGlass = Color(0x5218151C)
+private val HudGlassStrong = Color(0x7A18151C)
+private val HudHairline = Color(0x24FFFFFF)
+private val HudCyan = Color(0xFFE6DDD4)          // Harmonized Primary pearl (no hardcoded blue)
+private val HudCyanSoft = Color(0x24E6DDD4)
+private val HudCyanBorder = Color(0x52F5EFE6)
+private val HudAmber = Color(0xFFE8CFA4)         // Champagne-gold highlight
+private val HudAmberBorder = Color(0x66E8CFA4)
+private val HudGreen = Color(0xFF9BE2B6)         // Soft sage-mint online
+private val HudDanger = Color(0xFFE5989B)        // Muted warm-coral warning
+private val HudText = Color(0xFFFAF7F4)
+private val HudMuted = Color(0xFFC4BCC4)
 
 private val JarvisColorScheme = darkColorScheme(
     primary = HudCyan,
@@ -204,6 +237,9 @@ data class JarvisMainUiState(
     val isTestingConnection: Boolean = false,
     val connectionTestStatus: String? = null,
     val connectionTestOk: Boolean? = null,
+    val morningBriefingEnabled: Boolean = false,
+    val morningBriefingTime: String = "08:00",
+    val notificationTestStatus: String? = null,
     val showQrScanner: Boolean = false,
     val pptShareState: PptShareCardState? = null
 )
@@ -367,6 +403,10 @@ fun JarvisCompanionApp(
     onTogglePauseService: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onPauseAccessibilityForUpi: () -> Unit = {},
+    onOpenDefaultAssistantSettings: () -> Unit = {},
+    onToggleMorningBriefing: (Boolean) -> Unit = {},
+    onSelectBriefingTime: (String) -> Unit = {},
+    onTestNotification: () -> Unit = {},
     onOpenNotificationSettings: () -> Unit,
     onToggleOfflineBrain: (Boolean) -> Unit,
     onToggleAlwaysSpeak: (Boolean) -> Unit = {},
@@ -386,6 +426,20 @@ fun JarvisCompanionApp(
 ) {
     // Strictly 2 tabs: 0 = JARVIS, 1 = Settings
     var activeTab by remember { mutableStateOf(0) }
+    val uiContext = LocalContext.current
+    val uiPrefs = remember(uiContext) { uiContext.getSharedPreferences("jarvis_ui_prefs", Context.MODE_PRIVATE) }
+    var colorMode by remember { mutableStateOf(ColorMode.fromKey(uiPrefs.getString("color_mode", "wallpaper"))) }
+    var glassStyle by remember { mutableStateOf(GlassStyle.fromKey(uiPrefs.getString("glass_style", "balanced"))) }
+    var effects3dEnabled by remember { mutableStateOf(uiPrefs.getBoolean("effects_3d", true)) }
+    val colorStack = rememberJarvisColorStack(colorMode)
+    val crossWindowBlurOn = rememberCrossWindowBlurAndApply(glassStyle)
+    EnableHighRefreshRate()
+    val animationsEnabled = rememberAnimationsEnabled()
+    val effective3d = effects3dEnabled && animationsEnabled
+    val tiltController = rememberDeviceTiltController(enabled = effective3d)
+    val tiltState = tiltController.state
+    val statusInteraction = remember { MutableInteractionSource() }
+    val muteInteraction = remember { MutableInteractionSource() }
 
     val isConnected = state.connectionState.isConnected || (state.connectionTestOk == true)
     val isWakingCloud = state.isTestingConnection && state.connectionTestOk == null
@@ -411,16 +465,26 @@ fun JarvisCompanionApp(
             return@MaterialTheme
         }
 
+        val backdropScrimAlpha = when {
+            colorMode == ColorMode.PURE_GLASS -> 0.56f
+            crossWindowBlurOn && glassStyle == GlassStyle.CLEAR -> 0.24f
+            crossWindowBlurOn && glassStyle == GlassStyle.BALANCED -> 0.36f
+            else -> 0.54f
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(Color(0xFF061124), HudBg, Color(0xFF02050C))
-                    )
-                )
+                .background(colorStack.deepBase.copy(alpha = backdropScrimAlpha))
         ) {
-            FloatingParticlesLayer()
+            AmbientGlowBackdrop(
+                colorStack = colorStack,
+                tiltState = tiltState,
+                effects3dEnabled = effective3d,
+                animationsEnabled = animationsEnabled
+            )
+            if (animationsEnabled) {
+                FloatingParticlesLayer()
+            }
 
             state.pptShareState?.let { ppt ->
                 PptReadyToShareOverlay(
@@ -463,35 +527,50 @@ fun JarvisCompanionApp(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(
-                            shape = CircleShape,
-                            color = if (state.quietMode) HudDanger.copy(alpha = 0.14f) else HudCyanSoft,
-                            border = BorderStroke(1.dp, if (state.quietMode) HudDanger.copy(alpha = 0.42f) else HudCyanBorder),
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .clickable { onToggleQuietMode(!state.quietMode) }
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (state.quietMode) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
-                                    contentDescription = if (state.quietMode) "Unmute voice replies" else "Mute voice replies",
-                                    tint = if (state.quietMode) HudDanger else HudCyan,
-                                    modifier = Modifier.size(16.dp)
+                                .size(34.dp)
+                                .springPress(muteInteraction, withHaptic = true)
+                                .liquidGlassSurface(
+                                    shape = CircleShape,
+                                    style = glassStyle,
+                                    colorStack = colorStack,
+                                    crossWindowBlurEnabled = crossWindowBlurOn,
+                                    accentBorder = if (state.quietMode) colorStack.stateWarn else null
                                 )
-                            }
+                                .clickable(
+                                    interactionSource = muteInteraction,
+                                    indication = null
+                                ) { onToggleQuietMode(!state.quietMode) }
+                        ) {
+                            Icon(
+                                imageVector = if (state.quietMode) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                                contentDescription = if (state.quietMode) "Unmute voice replies" else "Mute voice replies",
+                                tint = if (state.quietMode) HudDanger else HudCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
                         }
 
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = statusColor.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, statusColor.copy(alpha = 0.42f)),
-                            modifier = Modifier.clickable {
-                                if (!isConnected) activeTab = 1
-                            }
+                        Box(
+                            modifier = Modifier
+                                .springPress(statusInteraction, withHaptic = true)
+                                .tilt3DParallax(tiltState, enabled = effective3d, maxDeg = 5f)
+                                .liquidGlassSurface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    style = glassStyle,
+                                    colorStack = colorStack,
+                                    crossWindowBlurEnabled = crossWindowBlurOn,
+                                    accentBorder = statusColor,
+                                    enableRefraction = true
+                                )
+                                .clickable(
+                                    interactionSource = statusInteraction,
+                                    indication = null
+                                ) { if (!isConnected) activeTab = 1 }
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Box(
@@ -513,42 +592,120 @@ fun JarvisCompanionApp(
                     }
                 }
 
-                // 2. Floating iOS 2-Pill Tab Switcher (ONLY JARVIS and Settings)
+                // 2. Floating iOS 2-Pill Tab Switcher with gliding spring highlight
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = HudGlass,
-                        border = BorderStroke(1.dp, HudHairline)
+                    val gliderOffset by animateDpAsState(
+                        targetValue = if (activeTab == 0) 0.dp else 112.dp,
+                        animationSpec = spring(
+                            dampingRatio = 0.68f,
+                            stiffness = 320f
+                        ),
+                        label = "tabGlider"
+                    )
+                    Box(
+                        modifier = Modifier
+                            .tilt3DParallax(tiltState, enabled = effective3d, maxDeg = 5f)
+                            .liquidGlassSurface(
+                                shape = RoundedCornerShape(999.dp),
+                                style = glassStyle,
+                                colorStack = colorStack,
+                                crossWindowBlurEnabled = crossWindowBlurOn,
+                                strong = true,
+                                enableRefraction = true
+                            )
+                            .padding(4.dp)
                     ) {
-                        Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            IosPillTab(label = "JARVIS", selected = activeTab == 0) { activeTab = 0 }
-                            IosPillTab(label = "Settings", selected = activeTab == 1) { activeTab = 1 }
+                        // Gliding translucent active pill (draw-phase translationX never crashes on spring overshoot)
+                        Box(
+                            modifier = Modifier
+                                .graphicsLayer {
+                                    val px = gliderOffset.toPx()
+                                    val maxPx = 112.dp.toPx().coerceAtLeast(1f)
+                                    val prog = (px / maxPx).coerceIn(0f, 1f)
+                                    val midStretch = 1f + kotlin.math.sin(prog * PI.toFloat()) * 0.14f
+                                    translationX = px
+                                    scaleX = midStretch
+                                }
+                                .width(108.dp)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(
+                                            colorStack.primary.copy(alpha = 0.36f),
+                                            colorStack.secondary.copy(alpha = 0.30f)
+                                        )
+                                    )
+                                )
+                                .border(1.dp, colorStack.tertiary.copy(alpha = 0.56f), RoundedCornerShape(999.dp))
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IosPillTab(label = "JARVIS", selected = activeTab == 0, modifier = Modifier.width(108.dp)) { activeTab = 0 }
+                            IosPillTab(label = "Settings", selected = activeTab == 1, modifier = Modifier.width(108.dp)) { activeTab = 1 }
                         }
                     }
                 }
 
-                if (activeTab == 0) {
+                AnimatedContent(
+                    targetState = activeTab,
+                    transitionSpec = {
+                        if (targetState > initialState) {
+                            (slideInHorizontally { it / 6 } + fadeIn()) togetherWith (slideOutHorizontally { -it / 6 } + fadeOut())
+                        } else {
+                            (slideInHorizontally { -it / 6 } + fadeIn()) togetherWith (slideOutHorizontally { it / 6 } + fadeOut())
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    label = "hudTabTransition"
+                ) { tab ->
+                if (tab == 0) {
                     JarvisCoreMainTab(
                         state = state,
                         isConnected = isConnected,
+                        glassStyle = glassStyle,
+                        colorStack = colorStack,
+                        crossWindowBlurOn = crossWindowBlurOn,
+                        tiltState = tiltState,
+                        effective3d = effective3d,
+                        onRecenterFace = { tiltController.recenter() },
                         onOpenSettings = { activeTab = 1 },
                         onPushToTalk = onPushToTalk,
+                        onCancelReply = onCancelReply,
                         onSendPrompt = onSendPrompt,
                         onResolveApproval = onResolveApproval,
                         onCapturePhoto = onShowJarvisCapture,
                         onPickPhoto = onPickPhoto,
                         onClearCapturedPhoto = onClearCapturedPhoto,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxSize()
                     )
                 } else {
                     JarvisIosSettingsTab(
                         state = state,
                         isConnected = isConnected,
+                        glassStyle = glassStyle,
+                        colorMode = colorMode,
+                        colorStack = colorStack,
+                        crossWindowBlurOn = crossWindowBlurOn,
+                        effects3dEnabled = effects3dEnabled,
+                        tiltState = tiltState,
+                        effective3d = effective3d,
+                        onSelectColorMode = { next ->
+                            colorMode = next
+                            uiPrefs.edit().putString("color_mode", next.key).apply()
+                        },
+                        onSelectGlassStyle = { next ->
+                            glassStyle = next
+                            uiPrefs.edit().putString("glass_style", next.key).apply()
+                        },
+                        onToggleEffects3d = { enabled ->
+                            effects3dEnabled = enabled
+                            uiPrefs.edit().putBoolean("effects_3d", enabled).apply()
+                        },
                         onOpenQrScanner = onOpenQrScanner,
                         onUpdateConnectionConfig = onUpdateConnectionConfig,
                         onConnectService = onConnectService,
@@ -565,6 +722,10 @@ fun JarvisCompanionApp(
                         onOpenOverlaySettings = onOpenOverlaySettings,
                         onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                         onPauseAccessibilityForUpi = onPauseAccessibilityForUpi,
+                        onOpenDefaultAssistantSettings = onOpenDefaultAssistantSettings,
+                        onToggleMorningBriefing = onToggleMorningBriefing,
+                        onSelectBriefingTime = onSelectBriefingTime,
+                        onTestNotification = onTestNotification,
                         onLoadLocalModel = onLoadLocalModel,
                         onRefreshHybridMode = onRefreshHybridMode,
                         onSyncNotes = onSyncNotes,
@@ -574,8 +735,9 @@ fun JarvisCompanionApp(
                         onReplayPendingTasks = onReplayPendingTasks,
                         onClearPendingTasks = onClearPendingTasks,
                         onOpenHudSimulator = onOpenHudSimulator,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.fillMaxSize()
                     )
+                }
                 }
             }
         }
@@ -583,19 +745,21 @@ fun JarvisCompanionApp(
 }
 
 @Composable
-private fun IosPillTab(label: String, selected: Boolean, onClick: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = if (selected) Color(0x3800D9FF) else Color.Transparent,
-        border = if (selected) BorderStroke(1.dp, HudCyanBorder) else null,
-        modifier = Modifier.clickable(onClick = onClick)
+private fun IosPillTab(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .height(34.dp)
+            .springPress(interaction, withHaptic = true)
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
     ) {
         Text(
             text = label,
             color = if (selected) Color.White else HudMuted,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 28.dp, vertical = 7.dp),
             maxLines = 1
         )
     }
@@ -632,8 +796,15 @@ private fun FloatingParticlesLayer() {
 private fun JarvisCoreMainTab(
     state: JarvisMainUiState,
     isConnected: Boolean,
+    glassStyle: GlassStyle,
+    colorStack: JarvisColorStack,
+    crossWindowBlurOn: Boolean,
+    tiltState: androidx.compose.runtime.State<Offset>,
+    effective3d: Boolean,
+    onRecenterFace: () -> Unit,
     onOpenSettings: () -> Unit,
     onPushToTalk: () -> Unit,
+    onCancelReply: () -> Unit,
     onSendPrompt: (String) -> Unit,
     onResolveApproval: (String, Boolean) -> Unit,
     onCapturePhoto: () -> Unit,
@@ -686,10 +857,19 @@ private fun JarvisCoreMainTab(
                 .padding(top = 2.dp, bottom = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            val isActiveOrSpeaking =
+                effectiveMode == VoiceOrbMode.SPEAKING ||
+                    effectiveMode == VoiceOrbMode.THINKING ||
+                    state.wakeState == JarvisWakeState.SPEAKING
             HolographicWireframeFaceCore(
                 mode = effectiveMode,
                 isDisconnected = !isConnected && !state.offlineBrainPreferred,
-                onClick = onPushToTalk
+                colorStack = colorStack,
+                tiltState = tiltState,
+                effective3d = effective3d,
+                liveMicLevel = state.micLevel,
+                onDoubleTapRecenter = onRecenterFace,
+                onClick = if (isActiveOrSpeaking) onCancelReply else onPushToTalk
             )
             Spacer(modifier = Modifier.height(2.dp))
             CyanEqualizerWaveform(mode = effectiveMode, liveMicLevel = state.micLevel)
@@ -827,20 +1007,24 @@ private fun JarvisCoreMainTab(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            val allowInt = rememberLiquidButtonInteraction()
                             Button(
                                 onClick = { onResolveApproval(item.approvalId, true) },
-                                colors = ButtonDefaults.buttonColors(containerColor = HudGreen, contentColor = Color(0xFF031A10)),
+                                interactionSource = allowInt,
+                                colors = ButtonDefaults.buttonColors(containerColor = colorStack.stateOnline, contentColor = colorStack.deepBase),
                                 shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).liquidPress(allowInt, colorStack = colorStack),
                                 contentPadding = PaddingValues(vertical = 8.dp)
                             ) {
                                 Text("Allow", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                             }
+                            val denyInt = rememberLiquidButtonInteraction()
                             Button(
                                 onClick = { onResolveApproval(item.approvalId, false) },
-                                colors = ButtonDefaults.buttonColors(containerColor = HudDanger, contentColor = Color.White),
+                                interactionSource = denyInt,
+                                colors = ButtonDefaults.buttonColors(containerColor = colorStack.stateWarn, contentColor = colorStack.deepBase),
                                 shape = RoundedCornerShape(999.dp),
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).liquidPress(denyInt, colorStack = colorStack),
                                 contentPadding = PaddingValues(vertical = 8.dp)
                             ) {
                                 Text("Deny", fontWeight = FontWeight.Bold, fontSize = 13.sp)
@@ -882,13 +1066,21 @@ private fun JarvisCoreMainTab(
             }
         }
 
-        // Bottom iOS Manual Input Pill (Camera + Input + Mic/Send)
+        // Bottom iOS Liquid Glass Input Pill (Camera + Input + Mic/Send with 3D flip morph)
         val hasContent = draftText.trim().isNotEmpty() || state.capturedBitmap != null
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = HudGlassStrong,
-            border = BorderStroke(1.dp, HudHairline),
-            modifier = Modifier.fillMaxWidth()
+        val cameraInteraction = remember { MutableInteractionSource() }
+        val micSendInteraction = remember { MutableInteractionSource() }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .liquidGlassSurface(
+                    shape = RoundedCornerShape(999.dp),
+                    style = glassStyle,
+                    colorStack = colorStack,
+                    crossWindowBlurEnabled = crossWindowBlurOn,
+                    strong = true,
+                    enableRefraction = true
+                )
         ) {
             Row(
                 modifier = Modifier
@@ -899,10 +1091,12 @@ private fun JarvisCoreMainTab(
                 Box {
                     IconButton(
                         onClick = { showPhotoMenu = true },
+                        interactionSource = cameraInteraction,
                         modifier = Modifier
                             .size(38.dp)
+                            .springPress(cameraInteraction, withHaptic = true)
                             .clip(CircleShape)
-                            .background(Color(0x14FFFFFF))
+                            .background(Color(0x18FFFFFF))
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.CameraAlt,
@@ -972,17 +1166,28 @@ private fun JarvisCoreMainTab(
                             onPushToTalk()
                         }
                     },
+                    interactionSource = micSendInteraction,
                     modifier = Modifier
                         .size(40.dp)
+                        .springPress(micSendInteraction, withHaptic = true)
                         .clip(CircleShape)
-                        .background(Brush.linearGradient(listOf(HudCyan, Color(0xFF0088FF))))
+                        .background(Brush.linearGradient(listOf(colorStack.primary, colorStack.secondary)))
+                        .border(1.dp, Color.White.copy(alpha = 0.42f), CircleShape)
                 ) {
-                    Icon(
-                        imageVector = if (hasContent) Icons.Rounded.Send else Icons.Rounded.Mic,
-                        contentDescription = if (hasContent) "Send" else "Speak",
-                        tint = Color(0xFF03101F),
-                        modifier = Modifier.size(19.dp)
-                    )
+                    AnimatedContent(
+                        targetState = hasContent,
+                        transitionSpec = {
+                            (scaleIn(initialScale = 0.7f) + fadeIn()) togetherWith (scaleOut(targetScale = 0.7f) + fadeOut())
+                        },
+                        label = "micSendMorph"
+                    ) { isSend ->
+                        Icon(
+                            imageVector = if (isSend) Icons.Rounded.Send else Icons.Rounded.Mic,
+                            contentDescription = if (isSend) "Send" else "Speak",
+                            tint = Color(0xFF03101F),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
                 }
             }
         }
@@ -993,121 +1198,198 @@ private fun JarvisCoreMainTab(
 private fun HolographicWireframeFaceCore(
     mode: VoiceOrbMode,
     isDisconnected: Boolean,
+    colorStack: JarvisColorStack = PearlOpalColorStack,
+    tiltState: androidx.compose.runtime.State<Offset> = remember { mutableStateOf(Offset.Zero) },
+    effective3d: Boolean = true,
+    liveMicLevel: Float = 0f,
+    onDoubleTapRecenter: () -> Unit = {},
     onClick: () -> Unit
 ) {
-    val transition = rememberInfiniteTransition(label = "jarvisFace")
-    val spinFast by transition.animateFloat(
-        initialValue = 0f, targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(4200, easing = LinearEasing)), label = "spinFast"
-    )
-    val spinSlow by transition.animateFloat(
-        initialValue = 360f, targetValue = 0f,
-        animationSpec = infiniteRepeatable(tween(14000, easing = LinearEasing)), label = "spinSlow"
-    )
-    val breathe by transition.animateFloat(
-        initialValue = 0.96f, targetValue = 1.04f,
-        animationSpec = infiniteRepeatable(tween(2200, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "breathe"
-    )
+    val phase by if (effective3d) {
+        val transition = rememberInfiniteTransition(label = "jarvisFace3D")
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(tween(9000, easing = LinearEasing), RepeatMode.Restart),
+            label = "facePhase"
+        )
+    } else {
+        remember { mutableStateOf(0f) }
+    }
 
-    val accent = when {
-        isDisconnected -> HudDanger
-        mode == VoiceOrbMode.SPEAKING -> HudAmber
-        else -> HudCyan
+    fun lerpColor(a: Color, b: Color, t: Float): Color {
+        val k = t.coerceIn(0f, 1f)
+        return Color(
+            red = a.red + (b.red - a.red) * k,
+            green = a.green + (b.green - a.green) * k,
+            blue = a.blue + (b.blue - a.blue) * k,
+            alpha = 1f
+        )
     }
 
     Box(
         modifier = Modifier
-            .size(182.dp)
+            .size(196.dp)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .pointerInput(onClick, onDoubleTapRecenter) {
+                detectTapGestures(
+                    onTap = { onClick() },
+                    onDoubleTap = { onDoubleTapRecenter() }
+                )
+            },
         contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val cx = size.width / 2f
             val cy = size.height / 2f
-            val s = (size.minDimension / 240f) * breathe
+            val tilt = if (effective3d) tiltState.value else Offset.Zero
+            val yaw = (tilt.x * 0.46f + if (effective3d) sin(phase * 1.1f) * 0.08f else 0f).coerceIn(-0.50f, 0.50f)
+            val pitch = (-tilt.y * 0.34f + if (effective3d) cos(phase * 0.9f) * 0.05f else 0f).coerceIn(-0.36f, 0.36f)
+            val roll = (tilt.x * 0.07f).coerceIn(-0.14f, 0.14f)
 
-            // Soft holographic radial glow
+            val mouthOpen = when (mode) {
+                VoiceOrbMode.SPEAKING -> (0.35f + abs(sin(phase * 9f)) * 0.65f)
+                VoiceOrbMode.LISTENING -> (0.12f + liveMicLevel * 0.55f).coerceIn(0.12f, 0.72f)
+                else -> 0.03f
+            }
+            val blinkWave = sin(phase * 1.6f)
+            val eyeBlink = if (blinkWave > 0.96f) (blinkWave - 0.96f) / 0.04f else 0f
+            val speakScale = 1f + if (mode == VoiceOrbMode.SPEAKING) mouthOpen * 0.045f else 0f
+            val unit = (size.minDimension / 196f) * speakScale
+
+            // Multi-tone depth halo behind sculpted glass head (NO hardcoded blue)
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(accent.copy(alpha = if (mode == VoiceOrbMode.LISTENING) 0.30f else 0.16f), Color.Transparent),
-                    center = Offset(cx, cy),
+                    colors = listOf(
+                        (if (isDisconnected) colorStack.stateWarn else colorStack.primary).copy(alpha = 0.24f),
+                        colorStack.secondary.copy(alpha = 0.10f),
+                        Color.Transparent
+                    ),
+                    center = Offset(cx - 12f, cy - 14f),
                     radius = size.minDimension * 0.52f
                 ),
                 radius = size.minDimension * 0.52f,
                 center = Offset(cx, cy)
             )
 
-            // Multi-layered rotating orbital rings
-            val angleA = if (mode == VoiceOrbMode.LISTENING || mode == VoiceOrbMode.THINKING) spinFast else spinSlow
-            val ringRadii = listOf(0.47f, 0.41f, 0.35f)
-            ringRadii.forEachIndexed { idx, frac ->
-                val r = size.minDimension * frac
-                val startBase = if (idx % 2 == 0) angleA else -angleA * 1.25f
-                val segs = if (idx == 0) 4 else if (idx == 1) 3 else 5
-                for (i in 0 until segs) {
-                    drawArc(
-                        color = accent.copy(alpha = 0.32f + idx * 0.16f),
-                        startAngle = startBase + i * (360f / segs) + 10f,
-                        sweepAngle = (360f / segs) - 24f,
-                        useCenter = false,
-                        topLeft = Offset(cx - r, cy - r),
-                        size = Size(r * 2f, r * 2f),
-                        style = Stroke(width = if (idx == 1) 3.2f else 2f, cap = StrokeCap.Round)
+            // Multi-stop prismatic orbital ring
+            drawCircle(
+                brush = Brush.sweepGradient(
+                    listOf(
+                        colorStack.rimWarm.copy(alpha = 0.44f),
+                        colorStack.primary.copy(alpha = 0.46f),
+                        colorStack.secondary.copy(alpha = 0.38f),
+                        colorStack.tertiary.copy(alpha = 0.44f),
+                        colorStack.rimWarm.copy(alpha = 0.44f)
                     )
-                }
-            }
-
-            // Wireframe face contour
-            val facePath = Path().apply {
-                moveTo(cx, cy - 66f * s)
-                cubicTo(cx + 38f * s, cy - 66f * s, cx + 54f * s, cy - 38f * s, cx + 50f * s, cy - 4f * s)
-                cubicTo(cx + 46f * s, cy + 26f * s, cx + 32f * s, cy + 50f * s, cx + 15f * s, cy + 63f * s)
-                lineTo(cx, cy + 71f * s)
-                lineTo(cx - 15f * s, cy + 63f * s)
-                cubicTo(cx - 32f * s, cy + 50f * s, cx - 46f * s, cy + 26f * s, cx - 50f * s, cy - 4f * s)
-                cubicTo(cx - 54f * s, cy - 38f * s, cx - 38f * s, cy - 66f * s, cx, cy - 66f * s)
-                close()
-            }
-            drawPath(facePath, color = accent.copy(alpha = 0.78f), style = Stroke(width = 2.2f))
-
-            // Wireframe mesh lines
-            val mesh = listOf(
-                Pair(Offset(cx - 44f * s, cy - 22f * s), Offset(cx + 44f * s, cy - 22f * s)),
-                Pair(Offset(cx - 48f * s, cy - 5f * s), Offset(cx + 48f * s, cy - 5f * s)),
-                Pair(Offset(cx - 38f * s, cy + 20f * s), Offset(cx + 38f * s, cy + 20f * s)),
-                Pair(Offset(cx, cy - 66f * s), Offset(cx, cy + 71f * s)),
-                Pair(Offset(cx - 44f * s, cy - 22f * s), Offset(cx, cy + 18f * s)),
-                Pair(Offset(cx + 44f * s, cy - 22f * s), Offset(cx, cy + 18f * s))
+                ),
+                radius = size.minDimension * 0.45f,
+                center = Offset(cx, cy),
+                style = Stroke(width = 1.6f)
             )
-            mesh.forEach { (a, b) ->
-                drawLine(color = accent.copy(alpha = 0.28f), start = a, end = b, strokeWidth = 1.2f)
-            }
 
-            // Glowing cyan holographic eyes
-            val eyeAlpha = if (mode == VoiceOrbMode.LISTENING) 1f else (0.72f + 0.26f * ((sin(spinFast * 0.05) + 1.0) / 2.0).toFloat())
-            listOf(-20f, 20f).forEach { dx ->
-                val eye = Path().apply {
-                    moveTo(cx + (dx - 13f) * s, cy - 11f * s)
-                    lineTo(cx + (dx + 13f) * s, cy - 11f * s)
-                    lineTo(cx + (dx + 9f) * s, cy - 4f * s)
-                    lineTo(cx + (dx - 9f) * s, cy - 4f * s)
-                    close()
+            data class P3(val x: Float, val y: Float, val z: Float, val s: Float, val v: Float)
+
+            fun project(u: Float, v: Float, extraZ: Float = 0f, extraY: Float = 0f): P3 {
+                val lat = v * (PI.toFloat() * 0.48f)
+                val lon = u * (PI.toFloat() * 0.46f)
+                var x = sin(lon) * cos(lat * 0.85f) * 44f * unit
+                var y = sin(lat) * 60f * unit + extraY * unit
+                var z = cos(lon) * cos(lat * 0.85f) * 40f * unit + extraZ * unit
+
+                if (v > 0.15f) {
+                    val taper = 1f - ((v - 0.15f) / 0.85f) * 0.42f
+                    x *= taper
+                    z *= (0.96f - (v - 0.15f) * 0.16f)
                 }
-                drawPath(eye, color = accent.copy(alpha = eyeAlpha))
+                if (v < -0.18f && v > -0.52f) {
+                    val b = kotlin.math.exp(-((v + 0.30f) / 0.11f) * ((v + 0.30f) / 0.11f))
+                    z += b * 6f * unit
+                }
+                val eyeL = kotlin.math.exp(-(((u + 0.35f) / 0.16f) * ((u + 0.35f) / 0.16f) + ((v + 0.12f) / 0.10f) * ((v + 0.12f) / 0.10f)))
+                val eyeR = kotlin.math.exp(-(((u - 0.35f) / 0.16f) * ((u - 0.35f) / 0.16f) + ((v + 0.12f) / 0.10f) * ((v + 0.12f) / 0.10f)))
+                z -= (eyeL + eyeR) * 8f * unit
+
+                val nose = kotlin.math.exp(-((u / 0.12f) * (u / 0.12f) + ((v - 0.18f) / 0.18f) * ((v - 0.18f) / 0.18f)))
+                z += nose * 10.5f * unit
+
+                val cheekL = kotlin.math.exp(-(((u + 0.42f) / 0.20f) * ((u + 0.42f) / 0.20f) + ((v - 0.14f) / 0.14f) * ((v - 0.14f) / 0.14f)))
+                val cheekR = kotlin.math.exp(-(((u - 0.42f) / 0.20f) * ((u - 0.42f) / 0.20f) + ((v - 0.14f) / 0.14f) * ((v - 0.14f) / 0.14f)))
+                z += (cheekL + cheekR) * 5.2f * unit
+
+                if (v > 0.46f) y += mouthOpen * 7.5f * unit
+
+                val cz = cos(roll); val sz = sin(roll)
+                val x0 = x * cz - y * sz
+                val y0 = x * sz + y * cz
+                val cy1 = cos(yaw); val sy1 = sin(yaw)
+                val x1 = x0 * cy1 + z * sy1
+                val z1 = -x0 * sy1 + z * cy1
+                val cx1 = cos(pitch); val sx1 = sin(pitch)
+                val y2 = y0 * cx1 - z1 * sx1
+                val z2 = y0 * sx1 + z1 * cx1
+                val sc = 260f / (260f - z2).coerceAtLeast(60f)
+                return P3(cx + x1 * sc, cy + y2 * sc, z2, sc, v)
             }
 
-            // Reactive voice mouth arc
-            val mouthDrop = when (mode) {
-                VoiceOrbMode.SPEAKING -> 10f + abs(sin(spinFast * 0.08)).toFloat() * 8f
-                VoiceOrbMode.LISTENING -> 6f
-                else -> 2f
+            // Build & render 10x10 depth-sorted multi-tone translucent glass face facets
+            val rows = 10
+            val cols = 10
+            val reuseQuad = Path()
+            val grid = Array(rows) { r ->
+                val v = (r.toFloat() / (rows - 1)) * 2f - 1f
+                Array(cols) { c ->
+                    val u = (c.toFloat() / (cols - 1)) * 2f - 1f
+                    project(u, v)
+                }
             }
-            val mouth = Path().apply {
-                moveTo(cx - 15f * s, cy + 35f * s)
-                quadraticTo(cx, cy + (35f + mouthDrop) * s, cx + 15f * s, cy + 35f * s)
+            for (r in 0 until rows - 1) {
+                for (c in 0 until cols - 1) {
+                    val a = grid[r][c]
+                    val b = grid[r][c + 1]
+                    val d = grid[r + 1][c + 1]
+                    val e = grid[r + 1][c]
+                    val avgZ = (a.z + b.z + d.z + e.z) / 4f
+                    val avgV = (a.v + b.v + d.v + e.v) / 4f
+                    val dt = ((avgZ + 32f) / 76f).coerceIn(0f, 1f)
+                    val tone = when {
+                        isDisconnected -> lerpColor(colorStack.stateWarn, colorStack.secondary, 0.35f)
+                        avgV < -0.15f -> lerpColor(colorStack.primary, colorStack.rimWarm, dt * 0.65f)
+                        avgV > 0.25f -> lerpColor(colorStack.secondary, colorStack.tertiary, dt * 0.35f)
+                        else -> lerpColor(colorStack.secondary, colorStack.primary, dt * 0.72f)
+                    }
+                    reuseQuad.reset()
+                    reuseQuad.moveTo(a.x, a.y); reuseQuad.lineTo(b.x, b.y); reuseQuad.lineTo(d.x, d.y); reuseQuad.lineTo(e.x, e.y); reuseQuad.close()
+                    drawPath(reuseQuad, color = tone.copy(alpha = 0.04f + dt * 0.12f))
+                    drawPath(reuseQuad, color = tone.copy(alpha = 0.14f + dt * 0.44f), style = Stroke(width = 0.85f + dt * 0.45f))
+                }
             }
-            drawPath(mouth, color = accent.copy(alpha = 0.9f), style = Stroke(width = 2.6f, cap = StrokeCap.Round))
+
+            // Luminous blinking iris / pupil nodes inside recessed 3D sockets
+            val eyeH = (1f - eyeBlink).coerceAtLeast(0.14f) * 3.2f * unit
+            listOf(-0.35f, 0.35f).forEach { eu ->
+                val ep = project(eu, -0.12f, extraZ = 2.5f)
+                val eyeCol = if (isDisconnected) colorStack.stateWarn else colorStack.rimWarm
+                drawOval(
+                    color = eyeCol.copy(alpha = 0.94f),
+                    topLeft = Offset(ep.x - 6.8f * ep.s * unit, ep.y - eyeH * ep.s),
+                    size = Size(13.6f * ep.s * unit, eyeH * 2f * ep.s)
+                )
+            }
+
+            // Articulated luminous mouth seam synced to voice/speaking amplitude
+            val mLeft = project(-0.24f, 0.46f, extraZ = 2f)
+            val mMid = project(0f, 0.46f, extraZ = 2.5f, extraY = mouthOpen * 4.5f)
+            val mRight = project(0.24f, 0.46f, extraZ = 2f)
+            val mouthPath = Path().apply {
+                moveTo(mLeft.x, mLeft.y)
+                quadraticTo(mMid.x, mMid.y, mRight.x, mRight.y)
+            }
+            drawPath(
+                mouthPath,
+                color = (if (mode == VoiceOrbMode.SPEAKING) colorStack.rimWarm else colorStack.tertiary).copy(alpha = 0.92f),
+                style = Stroke(width = 1.8f + mouthOpen * 1.4f, cap = StrokeCap.Round)
+            )
         }
     }
 }
@@ -1146,7 +1428,7 @@ private fun CyanEqualizerWaveform(mode: VoiceOrbMode, liveMicLevel: Float = 0f) 
 @Composable
 private fun GlassChatBubble(message: ChatMessage) {
     val align = if (message.isUser) Alignment.End else Alignment.Start
-    val bg = if (message.isUser) Color(0x2B00D9FF) else Color(0xCC0F1D38)
+    val bg = if (message.isUser) Color(0x2AE6DDD4) else Color(0x9918151C)
     val border = if (message.isUser) HudCyanBorder else HudHairline
     val shape = RoundedCornerShape(
         topStart = 16.dp, topEnd = 16.dp,
@@ -1170,6 +1452,16 @@ private fun GlassChatBubble(message: ChatMessage) {
 private fun JarvisIosSettingsTab(
     state: JarvisMainUiState,
     isConnected: Boolean,
+    glassStyle: GlassStyle,
+    colorMode: ColorMode,
+    colorStack: JarvisColorStack,
+    crossWindowBlurOn: Boolean,
+    effects3dEnabled: Boolean,
+    tiltState: androidx.compose.runtime.State<Offset>,
+    effective3d: Boolean,
+    onSelectColorMode: (ColorMode) -> Unit,
+    onSelectGlassStyle: (GlassStyle) -> Unit,
+    onToggleEffects3d: (Boolean) -> Unit,
     onOpenQrScanner: () -> Unit,
     onUpdateConnectionConfig: (String, String, String, String) -> Unit,
     onConnectService: () -> Unit,
@@ -1186,6 +1478,10 @@ private fun JarvisIosSettingsTab(
     onOpenOverlaySettings: () -> Unit = {},
     onOpenAccessibilitySettings: () -> Unit = {},
     onPauseAccessibilityForUpi: () -> Unit = {},
+    onOpenDefaultAssistantSettings: () -> Unit = {},
+    onToggleMorningBriefing: (Boolean) -> Unit = {},
+    onSelectBriefingTime: (String) -> Unit = {},
+    onTestNotification: () -> Unit = {},
     onLoadLocalModel: () -> Unit,
     onRefreshHybridMode: () -> Unit,
     onSyncNotes: () -> Unit,
@@ -1211,8 +1507,137 @@ private fun JarvisIosSettingsTab(
             .padding(top = 6.dp, bottom = 18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Grouped iOS Card 0: Compact Glass Style & 3D Effects
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .tilt3DParallax(tiltState, enabled = effective3d, maxDeg = 4.5f)
+                .liquidGlassSurface(
+                    shape = RoundedCornerShape(20.dp),
+                    style = glassStyle,
+                    colorStack = colorStack,
+                    crossWindowBlurEnabled = crossWindowBlurOn,
+                    strong = true
+                )
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Color Mode", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colorStack.deepBase.copy(alpha = 0.50f))
+                        .border(1.dp, HudHairline, RoundedCornerShape(999.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    ColorMode.entries.forEach { option ->
+                        val active = option == colorMode
+                        val modeInteraction = remember { MutableInteractionSource() }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .springPress(modeInteraction, withHaptic = true)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    if (active) Brush.linearGradient(
+                                        listOf(colorStack.primary.copy(alpha = 0.36f), colorStack.secondary.copy(alpha = 0.30f))
+                                    ) else Brush.linearGradient(listOf(Color.Transparent, Color.Transparent))
+                                )
+                                .border(
+                                    width = if (active) 1.dp else 0.dp,
+                                    color = if (active) colorStack.tertiary.copy(alpha = 0.55f) else Color.Transparent,
+                                    shape = RoundedCornerShape(999.dp)
+                                )
+                                .clickable(interactionSource = modeInteraction, indication = null) {
+                                    onSelectColorMode(option)
+                                }
+                                .padding(vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = option.label,
+                                color = if (active) Color.White else HudMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                Text("Glass Style", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0x55040A16))
+                        .border(1.dp, HudHairline, RoundedCornerShape(999.dp))
+                        .padding(3.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    GlassStyle.entries.forEach { option ->
+                        val active = option == glassStyle
+                        val pillInteraction = remember { MutableInteractionSource() }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .springPress(pillInteraction, withHaptic = true)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(
+                                    if (active) colorStack.primary.copy(alpha = 0.34f) else Color.Transparent
+                                )
+                                .border(
+                                    width = if (active) 1.dp else 0.dp,
+                                    color = if (active) HudCyanBorder else Color.Transparent,
+                                    shape = RoundedCornerShape(999.dp)
+                                )
+                                .clickable(interactionSource = pillInteraction, indication = null) {
+                                    onSelectGlassStyle(option)
+                                }
+                                .padding(vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = option.label,
+                                color = if (active) Color.White else HudMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("3D Effects", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text("Gyroscope tilt, parallax & 3D orbit", color = HudMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = effects3dEnabled,
+                        onCheckedChange = onToggleEffects3d,
+                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = HudCyan)
+                    )
+                }
+            }
+        }
+
         // Grouped iOS Card 1: Connect to Laptop
-        Surface(shape = RoundedCornerShape(20.dp), color = HudGlass, border = BorderStroke(1.dp, HudHairline)) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .tilt3DParallax(tiltState, enabled = effective3d, maxDeg = 4.5f)
+                .liquidGlassSurface(
+                    shape = RoundedCornerShape(20.dp),
+                    style = glassStyle,
+                    colorStack = colorStack,
+                    crossWindowBlurEnabled = crossWindowBlurOn,
+                    strong = true
+                )
+        ) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                     Text("Connect to Laptop", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
@@ -1233,11 +1658,13 @@ private fun JarvisIosSettingsTab(
                     }
                 }
 
+                val qrInt = rememberLiquidButtonInteraction()
                 Button(
                     onClick = onOpenQrScanner,
-                    colors = ButtonDefaults.buttonColors(containerColor = HudCyan, contentColor = Color(0xFF031122)),
+                    interactionSource = qrInt,
+                    colors = ButtonDefaults.buttonColors(containerColor = colorStack.primary, contentColor = colorStack.deepBase),
                     shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().liquidPress(qrInt, colorStack = colorStack)
                 ) {
                     Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -1278,14 +1705,16 @@ private fun JarvisIosSettingsTab(
                 )
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    val testInt = rememberLiquidButtonInteraction()
                     OutlinedButton(
                         onClick = {
                             onUpdateConnectionConfig(serverUrl, authToken, deviceId, pcMac)
                             onTestConnection(serverUrl, authToken)
                         },
-                        border = BorderStroke(1.dp, HudCyanBorder),
+                        interactionSource = testInt,
+                        border = BorderStroke(1.dp, colorStack.tertiary.copy(alpha = 0.55f)),
                         shape = RoundedCornerShape(999.dp),
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).liquidPress(testInt, colorStack = colorStack, enabled = !state.isTestingConnection),
                         enabled = !state.isTestingConnection
                     ) {
                         Text(if (state.isTestingConnection) "Testing..." else "Test Connection", color = HudCyan, maxLines = 1, fontSize = 13.sp)
@@ -1392,6 +1821,66 @@ private fun JarvisIosSettingsTab(
                         Text("Pause for UPI / Banking", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                 }
+
+                HorizontalDivider(color = HudHairline)
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Daily Morning Briefing", color = HudText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Push summary & due reminders via ntfy", color = HudMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = state.morningBriefingEnabled,
+                        onCheckedChange = onToggleMorningBriefing,
+                        colors = SwitchDefaults.colors(checkedTrackColor = HudCyan, checkedThumbColor = Color.White)
+                    )
+                }
+
+                if (state.morningBriefingEnabled) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        listOf("07:00", "08:00", "09:00").forEach { t ->
+                            val selected = state.morningBriefingTime == t
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) HudCyan.copy(alpha = 0.28f) else Color(0x14FFFFFF),
+                                border = BorderStroke(1.dp, if (selected) HudCyan else HudHairline),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { onSelectBriefingTime(t) }
+                            ) {
+                                Text(
+                                    text = t,
+                                    color = if (selected) Color.White else HudMuted,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = onTestNotification,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, HudCyanBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Test Notification (ntfy)", color = HudCyan, fontSize = 12.sp, maxLines = 1)
+                }
+
+                if (!state.notificationTestStatus.isNullOrBlank()) {
+                    Text(
+                        text = state.notificationTestStatus,
+                        color = if (state.notificationTestStatus.contains("sent", ignoreCase = true)) HudGreen else HudAmber,
+                        fontSize = 11.sp
+                    )
+                }
             }
         }
 
@@ -1420,7 +1909,7 @@ private fun JarvisIosSettingsTab(
                             val selected = state.pauseBeforeSendMs == ms
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
-                                color = if (selected) Color(0x3800D9FF) else Color(0x14FFFFFF),
+                                color = if (selected) HudCyan.copy(alpha = 0.28f) else Color(0x14FFFFFF),
                                 border = BorderStroke(1.dp, if (selected) HudCyan else HudHairline),
                                 modifier = Modifier
                                     .weight(1f)
@@ -1478,6 +1967,19 @@ private fun JarvisIosSettingsTab(
                 ) {
                     Text("Battery Optimization (Set Unrestricted)", color = HudCyan, fontSize = 12.sp, maxLines = 1)
                 }
+                OutlinedButton(
+                    onClick = onOpenDefaultAssistantSettings,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, HudCyanBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Default Digital Assistant (Power Button)", color = HudCyan, fontSize = 12.sp, maxLines = 1)
+                }
+                Text(
+                    text = "Tip: Add the \"Ask JARVIS\" Quick Settings tile or set JARVIS as Default Digital Assistant to summon with Listen in Background OFF.",
+                    color = HudMuted,
+                    fontSize = 10.sp
+                )
                 Text(
                     "Allow \"Display over other apps\" if you want background voice commands to open apps automatically instead of posting a tap notification.",
                     color = HudMuted,
@@ -1542,7 +2044,7 @@ private fun JarvisIosSettingsTab(
 
         // ONE Collapsed iOS-Style Expandable Row: "Advanced"
         Surface(shape = RoundedCornerShape(20.dp), color = HudGlass, border = BorderStroke(1.dp, HudHairline)) {
-            Column(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.fillMaxWidth().animateContentSize(spring(dampingRatio = 0.72f, stiffness = 320f))) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1552,7 +2054,17 @@ private fun JarvisIosSettingsTab(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text("Advanced", color = HudCyan, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Icon(if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null, tint = HudMuted)
+                    val chevronDeg by androidx.compose.animation.core.animateFloatAsState(
+                        targetValue = if (advancedExpanded) 180f else 0f,
+                        animationSpec = spring(dampingRatio = 0.68f, stiffness = 360f),
+                        label = "advChevron"
+                    )
+                    Icon(
+                        Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = HudMuted,
+                        modifier = Modifier.graphicsLayer { rotationZ = chevronDeg }
+                    )
                 }
 
                 AnimatedVisibility(visible = advancedExpanded) {
@@ -1579,10 +2091,12 @@ private fun JarvisIosSettingsTab(
                         }
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(onClick = onLoadLocalModel, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudCyanBorder)) {
+                            val loadInt = rememberLiquidButtonInteraction()
+                            OutlinedButton(onClick = onLoadLocalModel, interactionSource = loadInt, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudCyanBorder)) {
                                 Text("Load Model", color = HudCyan, fontSize = 12.sp, maxLines = 1)
                             }
-                            OutlinedButton(onClick = onSyncNotes, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudCyanBorder)) {
+                            val syncInt = rememberLiquidButtonInteraction()
+                            OutlinedButton(onClick = onSyncNotes, interactionSource = syncInt, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudCyanBorder)) {
                                 Text("Sync Notes", color = HudCyan, fontSize = 12.sp, maxLines = 1)
                             }
                         }
@@ -1599,18 +2113,22 @@ private fun JarvisIosSettingsTab(
                         )
 
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(onClick = onWakeLaptop, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudHairline), modifier = Modifier.weight(1f)) {
+                            val wakeInt = rememberLiquidButtonInteraction()
+                            OutlinedButton(onClick = onWakeLaptop, interactionSource = wakeInt, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudHairline), modifier = Modifier.weight(1f)) {
                                 Text("Wake PC", color = HudText, fontSize = 12.sp, maxLines = 1)
                             }
-                            OutlinedButton(onClick = onSystemCheck, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudHairline), modifier = Modifier.weight(1f)) {
+                            val checkInt = rememberLiquidButtonInteraction()
+                            OutlinedButton(onClick = onSystemCheck, interactionSource = checkInt, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudHairline), modifier = Modifier.weight(1f)) {
                                 Text("Self-Test", color = HudText, fontSize = 12.sp, maxLines = 1)
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(onClick = onToggleMeetingScribe, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudHairline), modifier = Modifier.weight(1f)) {
+                            val scribeInt = rememberLiquidButtonInteraction()
+                            OutlinedButton(onClick = onToggleMeetingScribe, interactionSource = scribeInt, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudHairline), modifier = Modifier.weight(1f)) {
                                 Text("Meeting Scribe", color = HudText, fontSize = 12.sp, maxLines = 1)
                             }
-                            OutlinedButton(onClick = onOpenHudSimulator, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudAmberBorder), modifier = Modifier.weight(1f)) {
+                            val hudInt = rememberLiquidButtonInteraction()
+                            OutlinedButton(onClick = onOpenHudSimulator, interactionSource = hudInt, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudAmberBorder), modifier = Modifier.weight(1f)) {
                                 Text("Glasses HUD", color = HudAmber, fontSize = 12.sp, maxLines = 1)
                             }
                         }
@@ -1624,7 +2142,8 @@ private fun JarvisIosSettingsTab(
                             }
                         }
                         if (state.connectionState.isRunning) {
-                            OutlinedButton(onClick = onDisconnectService, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudDanger.copy(alpha = 0.6f)), modifier = Modifier.fillMaxWidth()) {
+                            val discInt = rememberLiquidButtonInteraction()
+                            OutlinedButton(onClick = onDisconnectService, interactionSource = discInt, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudDanger.copy(alpha = 0.6f)), modifier = Modifier.fillMaxWidth()) {
                                 Text("Disconnect Service", color = Color(0xFFFFB0BE), fontSize = 12.sp)
                             }
                         }

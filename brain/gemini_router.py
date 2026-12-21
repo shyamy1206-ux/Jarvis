@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -15,7 +16,20 @@ from brain.language import (
     sanitize_spoken_reply,
 )
 from brain.memory import MemoryStore
+from brain.model_router import (
+    build_implicit_cache_contents,
+    select_gemini_route,
+    strip_explicit_cache_kwargs,
+)
 from brain.resilience import call_with_timeout_and_retry, summarize_cloud_error
+
+
+def _is_retryable_api_error(exc: Exception) -> bool:
+    """Retry temporary 429/503/502/504 API errors, not hanging request timeouts."""
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return False
+    msg = str(exc).lower()
+    return any(code in msg for code in ("429", "503", "502", "504", "rate limit", "resource_exhausted", "overloaded", "unavailable"))
 from brain.tools_registry import to_gemini_function_declarations
 from brain.time_utils import format_current_time_reply, get_current_time
 from shared.protocol import (
@@ -419,28 +433,42 @@ class GeminiRouter:
                 error=err,
             )
 
-        contents = self._build_contents(session_id, text)
+        contents = build_implicit_cache_contents(
+            history=self.memory.get_recent_messages(session_id, limit=10),
+            user_text=text,
+        )
         tools = self._build_gemini_tools()
-        config: dict[str, Any] = {
-            "system_instruction": f"{SYSTEM_INSTRUCTION}\nActive user language code: {lang.value}.",
-            "tools": tools,
-        }
+        route = select_gemini_route(
+            text,
+            fast_model=self.settings.gemini_model,
+            smart_model=getattr(self.settings, "gemini_deep_model", self.settings.gemini_model),
+            fallback_model=getattr(self.settings, "gemini_fallback_model", None),
+        )
+        config: dict[str, Any] = strip_explicit_cache_kwargs(
+            {
+                # Static instructions & tool schemas FIRST; variable language hint & history LAST for implicit caching.
+                "system_instruction": f"{SYSTEM_INSTRUCTION}\nActive user language code: {lang.value}.",
+                "tools": tools,
+                **route.to_generation_config(),
+            }
+        )
 
         try:
             response = await call_with_timeout_and_retry(
                 lambda: client.models.generate_content(
-                    model=self.settings.gemini_model,
+                    model=route.model,
                     contents=contents,
                     config=config,
                 ),
                 timeout_seconds=float(getattr(self.settings, "cloud_timeout_seconds", 8.0)),
-                max_retries=0,
-                should_retry=lambda _exc: False,
+                max_retries=2,
+                base_delay_seconds=0.35,
+                should_retry=_is_retryable_api_error,
                 label="gemini.router.generate_content",
             )
         except Exception as exc:  # noqa: BLE001
-            err = f"Gemini routing error: {summarize_cloud_error(exc)}"
-            logger.warning("Gemini call failed: %s", summarize_cloud_error(exc))
+            err = summarize_cloud_error(exc)
+            logger.warning("Gemini call failed after retries (%s): %s", route.model, err)
             return CommandResponse(
                 session_id=session_id,
                 language=lang,

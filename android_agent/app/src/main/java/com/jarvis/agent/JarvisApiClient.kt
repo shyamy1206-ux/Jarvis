@@ -725,4 +725,68 @@ class JarvisApiClient(
             Result.failure(exc)
         }
     }
+
+    /** Sends a quick test push alert via POST /api/dashboard/ntfy/test. */
+    suspend fun sendTestNotification(
+        rawServerUrl: String,
+        authToken: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val base = JarvisEndpoints.normalizeHttpBase(rawServerUrl)
+            ?: return@withContext Result.failure(IllegalArgumentException("Server URL is not configured."))
+        try {
+            val reqBuilder = Request.Builder()
+                .url("$base/api/dashboard/ntfy/test")
+                .post("{}".toRequestBody(jsonMedia))
+            if (authToken.isNotBlank()) {
+                reqBuilder.addHeader("Authorization", "Bearer $authToken")
+            }
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty().ifBlank { "{}" }
+                val obj = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                if (!resp.isSuccessful) {
+                    val detail = obj.optString("detail", "HTTP ${resp.code}")
+                    return@withContext Result.failure(IllegalStateException(detail))
+                }
+                if (obj.optBoolean("ok", false)) {
+                    Result.success("Test notification sent to your ntfy topic!")
+                } else {
+                    Result.failure(IllegalStateException(obj.optString("error", obj.optString("reason", "Could not send test notification."))))
+                }
+            }
+        } catch (exc: Exception) {
+            Result.failure(exc)
+        }
+    }
+
+    /** Updates daily morning briefing toggle and time via POST /api/dashboard/briefing/config. */
+    suspend fun updateBriefingConfig(
+        rawServerUrl: String,
+        authToken: String,
+        enabled: Boolean,
+        time: String
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        val base = JarvisEndpoints.normalizeHttpBase(rawServerUrl)
+            ?: return@withContext Result.failure(IllegalArgumentException("Server URL is not configured."))
+        try {
+            val payload = JSONObject()
+                .put("enabled", enabled)
+                .put("time", time)
+                .toString()
+                .toRequestBody(jsonMedia)
+            val reqBuilder = Request.Builder()
+                .url("$base/api/dashboard/briefing/config")
+                .post(payload)
+            if (authToken.isNotBlank()) {
+                reqBuilder.addHeader("Authorization", "Bearer $authToken")
+            }
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("HTTP ${resp.code}"))
+                }
+                Result.success(true)
+            }
+        } catch (exc: Exception) {
+            Result.failure(exc)
+        }
+    }
 }

@@ -128,6 +128,20 @@ def detect_language(text: str, sarvam_language_code: str | None = None) -> Langu
     return LanguageCode.EN
 
 
+_BARGE_IN_STOP_RE = re.compile(
+    r"^\s*(?:jarvis\s+stop|stop\s+jarvis|stop\s+(?:speaking|talking|now|it|everything)|"
+    r"be\s+quiet|shut\s+up|quiet|hush|chup(?:\s+ho\s+jao|\s+rah|\s+baith)?|bas\s+kar(?:o)?|"
+    r"ruko|ruk\s+jao|thamb(?:a)?|रुक\s*जाओ|चुप\s*हो\s*जाओ|बस\s*करो|थांब(?:ा)?|गप्प\s*बस)[.!?।]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def is_barge_in_stop_utterance(text: str) -> bool:
+    """Recognize immediate voice barge-in stop phrases (e.g. 'jarvis stop', 'थांबा', 'रुक जाओ')."""
+    normalized = re.sub(r"\s+", " ", (text or "").strip())
+    return bool(normalized and _BARGE_IN_STOP_RE.match(normalized))
+
+
 def is_current_time_query(text: str) -> bool:
     """Recognize simple current-time questions that can be answered locally."""
     normalized = re.sub(r"\s+", " ", (text or "").strip())

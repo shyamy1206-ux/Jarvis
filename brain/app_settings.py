@@ -225,7 +225,11 @@ class AppSettingsStore:
                 ai_mode = "cloud"
 
             gemini_model = str(raw.get("gemini_model") or DEFAULT_GEMINI_MODEL).strip()
-            if not gemini_model or gemini_model == "gemini-2.5-flash":
+            if not gemini_model or gemini_model.lower() in {
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
+                "gemini-4-argon",
+            }:
                 gemini_model = DEFAULT_GEMINI_MODEL
 
             gemini_live_model = normalize_gemini_live_model(raw.get("gemini_live_model"))

@@ -112,7 +112,8 @@ async def transcribe_with_gemini_audio(
     if not audio_bytes:
         raise SarvamSTTError("Audio payload is empty.")
 
-    model = (settings.gemini_model or "gemini-2.5-flash").strip()
+    from brain.model_router import DEFAULT_FAST_MODEL, normalize_gemini_model
+    model = normalize_gemini_model(settings.gemini_model, default=DEFAULT_FAST_MODEL)
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     lang_hint = f" Expected language hint: {language_code}." if language_code else ""
     prompt = (

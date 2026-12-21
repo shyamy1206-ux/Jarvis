@@ -24,6 +24,7 @@ from typing import Any, Callable
 from brain.config import Settings, get_settings
 from brain.language import sanitize_spoken_reply
 from brain.sarvam_tts import SarvamTTSClient, SarvamTTSError
+from brain.tts_stream import SARVAM_STREAM_MODEL, SarvamTTSStreamClient, split_sentences_for_streaming
 
 logger = logging.getLogger("jarvis.tts")
 
@@ -68,9 +69,14 @@ def build_action_confirmation_phrase(tool_name: str, args: dict[str, Any] | None
     return ""
 
 
-def _play_audio_bytes_sync(audio_bytes: bytes, codec: str = "wav") -> None:
-    """Play WAV bytes synchronously on Windows using built-in winsound."""
-    if not audio_bytes:
+def _play_audio_bytes_sync(
+    audio_bytes: bytes,
+    codec: str = "wav",
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Play WAV bytes synchronously on Windows using built-in winsound (cancellable)."""
+    if not audio_bytes or (cancel_event is not None and cancel_event.is_set()):
         return
     if platform.system() != "Windows":
         logger.debug("Non-Windows platform: skipping winsound playback (%d bytes, %s).", len(audio_bytes), codec)
@@ -92,6 +98,18 @@ def _play_audio_bytes_sync(audio_bytes: bytes, codec: str = "wav") -> None:
         raise RuntimeError(f"Unsupported codec '{codec}' for winsound playback; use 'wav'.")
 
 
+def _stop_active_audio_sync() -> None:
+    """Immediately stop any active Windows winsound playback."""
+    if platform.system() != "Windows":
+        return
+    try:
+        import winsound
+
+        winsound.PlaySound(None, 0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _speak_pyttsx3_sync(text: str) -> None:
     """Speak text synchronously offline using pyttsx3."""
     import pyttsx3
@@ -107,16 +125,20 @@ def synthesize_and_play_sync(
     language: str = "en-IN",
     settings: Settings | None = None,
     sarvam_synth_fn: Callable[[str, str], bytes] | None = None,
+    sarvam_stream_fn: Callable[[list[str], str], list[bytes]] | None = None,
     play_fn: Callable[[bytes, str], None] | None = None,
     offline_speak_fn: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
-    """Speak text via Sarvam TTS primary, automatically falling back to offline pyttsx3.
+    """Speak text via Sarvam streaming WebSocket primary, falling back to REST then offline pyttsx3.
 
-    Returns the engine used: ``"sarvam"`` or ``"pyttsx3"`` or ``"skipped"``.
+    Returns the engine used: ``"sarvam_stream"``, ``"sarvam"``, ``"pyttsx3"``, ``"cancelled"``, or ``"skipped"``.
     """
     cleaned = sanitize_spoken_reply(text)
     if not cleaned:
         return "skipped"
+    if cancel_event is not None and cancel_event.is_set():
+        return "cancelled"
 
     cfg = settings or get_settings()
     if getattr(cfg, "quiet_mode", False):
@@ -125,11 +147,65 @@ def synthesize_and_play_sync(
 
     _play = play_fn or _play_audio_bytes_sync
     _offline = offline_speak_fn or _speak_pyttsx3_sync
+    sentences = split_sentences_for_streaming(cleaned)
 
     sarvam_error: str | None = None
+    # 1. Preferred low-latency WebSocket streaming (bulbul:v4-flash)
+    if sarvam_stream_fn is not None:
+        try:
+            chunks = sarvam_stream_fn(sentences, language)
+            for chunk in chunks:
+                if cancel_event is not None and cancel_event.is_set():
+                    _stop_active_audio_sync()
+                    return "cancelled"
+                _play(chunk, "wav")
+            logger.info("[TTS] Streamed via sarvam_stream (%s): %s", language, cleaned[:60])
+            return "sarvam_stream"
+        except Exception as exc:  # noqa: BLE001
+            sarvam_error = f"WS {type(exc).__name__}: {exc}"
+            logger.info("[TTS] Sarvam WebSocket streaming unavailable (%s); falling back to REST.", sarvam_error)
+    elif sarvam_synth_fn is None and cfg.sarvam_api_key and (cfg.sarvam_tts_model or "").strip().lower() == SARVAM_STREAM_MODEL:
+        try:
+            async def _run_stream() -> list[bytes]:
+                ws_client = SarvamTTSStreamClient(cfg, timeout_seconds=10.0)
+                async_cancel = asyncio.Event()
+                out: list[bytes] = []
+                async for audio_chunk in ws_client.stream_audio(
+                    sentences,
+                    language=language,
+                    codec="wav",
+                    cancel_event=async_cancel,
+                ):
+                    if cancel_event is not None and cancel_event.is_set():
+                        async_cancel.set()
+                        break
+                    out.append(audio_chunk)
+                return out
+
+            chunks = asyncio.run(_run_stream())
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled"
+            if chunks:
+                for chunk in chunks:
+                    if cancel_event is not None and cancel_event.is_set():
+                        _stop_active_audio_sync()
+                        return "cancelled"
+                    _play(chunk, "wav")
+                logger.info("[TTS] Streamed via sarvam/%s WS (%s): %s", cfg.sarvam_tts_model, language, cleaned[:60])
+                return "sarvam_stream"
+        except Exception as exc:  # noqa: BLE001
+            sarvam_error = f"WS {type(exc).__name__}: {exc}"
+            logger.info("[TTS] Sarvam WS streaming failed (%s); falling back to REST.", sarvam_error)
+
+    if cancel_event is not None and cancel_event.is_set():
+        return "cancelled"
+
+    # 2. Standard Sarvam REST TTS fallback
     if sarvam_synth_fn is not None:
         try:
             audio = sarvam_synth_fn(cleaned, language)
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled"
             _play(audio, "wav")
             logger.info("[TTS] Spoken via sarvam (%s): %s", language, cleaned[:60])
             return "sarvam"
@@ -145,6 +221,8 @@ def synthesize_and_play_sync(
                     codec="wav",
                 )
             )
+            if cancel_event is not None and cancel_event.is_set():
+                return "cancelled"
             _play(result.audio_bytes, result.codec)
             logger.info("[TTS] Spoken via sarvam/%s (%s): %s", cfg.sarvam_tts_model, language, cleaned[:60])
             return "sarvam"
@@ -153,6 +231,10 @@ def synthesize_and_play_sync(
     else:
         sarvam_error = "SARVAM_API_KEY is not configured"
 
+    if cancel_event is not None and cancel_event.is_set():
+        return "cancelled"
+
+    # 3. Local offline pyttsx3 fallback
     logger.warning(
         "[TTS] Sarvam AI TTS failed (%s). Falling back to offline pyttsx3 voice.",
         sarvam_error,
@@ -173,12 +255,29 @@ class SpeechQueue:
         self._queue: queue.Queue[_SpeechJob | None] = queue.Queue()
         self._lock = threading.Lock()
         self._worker: threading.Thread | None = None
+        self._cancel_event = threading.Event()
 
     def _ensure_worker(self) -> None:
         with self._lock:
             if self._worker is None or not self._worker.is_alive():
                 self._worker = threading.Thread(target=self._run, name="jarvis-tts-queue", daemon=True)
                 self._worker.start()
+
+    def interrupt(self) -> int:
+        """Immediately cancel active TTS playback and drain any queued speech jobs."""
+        self._cancel_event.set()
+        _stop_active_audio_sync()
+        drained = 0
+        while True:
+            try:
+                job = self._queue.get_nowait()
+            except queue.Empty:
+                break
+            if job is not None:
+                job.done.set()
+                drained += 1
+            self._queue.task_done()
+        return drained
 
     def _run(self) -> None:
         while True:
@@ -187,7 +286,8 @@ class SpeechQueue:
                 self._queue.task_done()
                 return
             try:
-                synthesize_and_play_sync(job.text, language=job.language)
+                self._cancel_event.clear()
+                synthesize_and_play_sync(job.text, language=job.language, cancel_event=self._cancel_event)
             except Exception as exc:  # noqa: BLE001
                 logger.error("[TTS] SpeechQueue worker error: %s", exc)
             finally:
