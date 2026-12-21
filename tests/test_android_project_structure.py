@@ -31,10 +31,12 @@ def test_android_project_core_files_exist() -> None:
 
 def test_android_manifest_and_safety_gate_rules() -> None:
     manifest = (ANDROID_ROOT / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
-    assert "BIND_ACCESSIBILITY_SERVICE" in manifest
     assert "FOREGROUND_SERVICE" in manifest
-    assert "JarvisAccessibilityService" in manifest
     assert "JarvisForegroundService" in manifest
+    assert "READ_SMS" not in manifest
+    assert "RECEIVE_SMS" not in manifest
+    assert "BIND_ACCESSIBILITY_SERVICE" not in manifest
+    assert "BIND_NOTIFICATION_LISTENER_SERVICE" not in manifest
 
     safety_kt = (ANDROID_ROOT / "app/src/main/java/com/jarvis/agent/SafetyGate.kt").read_text(encoding="utf-8")
     for tool in (

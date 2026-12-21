@@ -18,8 +18,10 @@ from brain.ntfy_bridge import (
     normalize_callback_base_url,
     normalize_ntfy_server_url,
 )
+from brain.postgres_store import PostgresConnection, is_postgres_url
 from brain.tts_stream import DEFAULT_V4_FLASH_SPEAKER, resolve_v4_flash_speaker
 from shared.app_paths import get_settings_path
+from shared.protocol import utc_now_iso
 from shared.secrets_store import SecretsStore
 
 logger = logging.getLogger(__name__)
@@ -48,7 +50,7 @@ VALID_PERSONALITY_MODES = frozenset({"default", "study_buddy", "demo_mode"})
 
 DEFAULT_FEATURE_TOGGLES: dict[str, bool] = {
     "wake_word": False,
-    "floating_voice_orb": True,
+    "floating_voice_orb": False,
     "silent_hotkey_alt_j": True,
     "project_library_auto_search": True,
     "background_workers": True,
@@ -128,6 +130,9 @@ class AppSettingsData:
     experimental_browser_control: bool = False
     browser_computer_use_model: str = DEFAULT_BROWSER_COMPUTER_USE_MODEL
     sarvam_tts_speaker: str = DEFAULT_V4_FLASH_SPEAKER
+    always_speak_replies: bool = True
+    quiet_mode: bool = False
+    ask_before_lock_sleep: bool = False
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "qwen2.5:7b"
     preferred_languages: list[str] = field(default_factory=lambda: ["en", "mr", "hi"])
@@ -153,27 +158,66 @@ class AppSettingsStore:
         settings_path: str | Path | None = None,
         *,
         secrets_store: SecretsStore | None = None,
+        database_url: str | None = None,
     ) -> None:
         self.path = Path(settings_path) if settings_path is not None else get_settings_path()
         self.secrets = secrets_store or SecretsStore()
+        self.database_url = (database_url or "").strip()
+        self._pg: PostgresConnection | None = None
+        if is_postgres_url(self.database_url):
+            self.backend = "postgres"
+            self._pg = PostgresConnection(self.database_url)
+            self._pg.execute_script(
+                [
+                    """
+                    CREATE TABLE IF NOT EXISTS jarvis_settings (
+                        key TEXT PRIMARY KEY,
+                        value_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                ]
+            )
+        else:
+            self.backend = "json"
         self._lock = threading.Lock()
         self.data = AppSettingsData()
         self.load()
 
     def load(self) -> AppSettingsData:
-        """Load ``settings.json`` from disk safely (never crashes on missing/corrupt file)."""
+        """Load settings from PostgreSQL (when configured) or ``settings.json`` safely."""
         with self._lock:
-            if not self.path.is_file():
-                self.data = AppSettingsData()
-                return self.data
-            try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if not isinstance(raw, dict):
-                    raise ValueError("settings.json root must be an object.")
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to load settings.json from %s (%s); using defaults.", self.path, exc)
-                self.data = AppSettingsData()
-                return self.data
+            raw: dict[str, Any] | None = None
+            if self._pg is not None:
+                try:
+                    row = self._pg.fetchone(
+                        "SELECT value_json FROM jarvis_settings WHERE key = %s",
+                        ("default",),
+                    )
+                    if row is None:
+                        self.data = AppSettingsData()
+                        return self.data
+                    parsed = json.loads(row["value_json"])
+                    if not isinstance(parsed, dict):
+                        raise ValueError("jarvis_settings payload must be an object.")
+                    raw = parsed
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to load settings from PostgreSQL (%s); using defaults.", exc)
+                    self.data = AppSettingsData()
+                    return self.data
+            else:
+                if not self.path.is_file():
+                    self.data = AppSettingsData()
+                    return self.data
+                try:
+                    parsed = json.loads(self.path.read_text(encoding="utf-8"))
+                    if not isinstance(parsed, dict):
+                        raise ValueError("settings.json root must be an object.")
+                    raw = parsed
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to load settings.json from %s (%s); using defaults.", self.path, exc)
+                    self.data = AppSettingsData()
+                    return self.data
 
             ai_mode = str(raw.get("ai_brain_mode", "cloud")).strip().lower()
             if ai_mode not in VALID_AI_MODES:
@@ -200,6 +244,9 @@ class AppSettingsStore:
                     or DEFAULT_BROWSER_COMPUTER_USE_MODEL
                 ),
                 sarvam_tts_speaker=resolve_v4_flash_speaker(raw.get("sarvam_tts_speaker")),
+                always_speak_replies=bool(raw.get("always_speak_replies", True)),
+                quiet_mode=bool(raw.get("quiet_mode", False)),
+                ask_before_lock_sleep=bool(raw.get("ask_before_lock_sleep", False)),
                 ollama_base_url=str(raw.get("ollama_base_url") or "http://localhost:11434").strip(),
                 ollama_model=str(raw.get("ollama_model") or "qwen2.5:7b").strip(),
                 preferred_languages=_normalize_languages(raw.get("preferred_languages")),
@@ -231,10 +278,28 @@ class AppSettingsStore:
             return self.data
 
     def save(self) -> Path:
-        """Atomically persist current settings to ``settings.json``."""
+        """Atomically persist current settings to PostgreSQL or ``settings.json``."""
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             payload = asdict(self.data)
+            if self._pg is not None:
+                # Never persist raw cloud API keys into Postgres either; rely on env vars.
+                payload["gemini_api_key"] = ""
+                payload["sarvam_api_key"] = ""
+                payload["jarvis_auth_token"] = ""
+                payload["ntfy_topic"] = ""
+                payload["ntfy_token"] = ""
+                self._pg.execute_commit(
+                    """
+                    INSERT INTO jarvis_settings (key, value_json, updated_at)
+                    VALUES (%s, %s, %s)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    ("default", json.dumps(payload, ensure_ascii=False), utc_now_iso()),
+                )
+                return self.path
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.secrets.keyring_active:
                 # Persist raw API keys strictly in Windows Credential Manager, never in settings.json.
                 self.secrets.set_secret("GEMINI_API_KEY", self.data.gemini_api_key)
@@ -318,6 +383,15 @@ class AppSettingsStore:
 
             if "sarvam_tts_speaker" in patch:
                 self.data.sarvam_tts_speaker = resolve_v4_flash_speaker(patch["sarvam_tts_speaker"])
+
+            if "always_speak_replies" in patch:
+                self.data.always_speak_replies = bool(patch["always_speak_replies"])
+
+            if "quiet_mode" in patch:
+                self.data.quiet_mode = bool(patch["quiet_mode"])
+
+            if "ask_before_lock_sleep" in patch:
+                self.data.ask_before_lock_sleep = bool(patch["ask_before_lock_sleep"])
 
             if "ollama_base_url" in patch:
                 url = str(patch["ollama_base_url"] or "").strip()
@@ -407,6 +481,10 @@ class AppSettingsStore:
             cfg.browser_computer_use_model = data.browser_computer_use_model
         if data.sarvam_tts_speaker:
             cfg.sarvam_tts_speaker = resolve_v4_flash_speaker(data.sarvam_tts_speaker)
+        cfg.always_speak_replies = bool(data.always_speak_replies)
+        cfg.quiet_mode = bool(data.quiet_mode)
+        if hasattr(cfg, "ask_before_lock_sleep"):
+            cfg.ask_before_lock_sleep = bool(data.ask_before_lock_sleep)
         if hasattr(cfg, "ntfy_enabled"):
             cfg.ntfy_enabled = bool(data.ntfy_enabled)
         if hasattr(cfg, "ntfy_server_url") and data.ntfy_server_url:
@@ -442,6 +520,9 @@ class AppSettingsStore:
             "experimental_browser_control": bool(self.data.experimental_browser_control),
             "browser_computer_use_model": self.data.browser_computer_use_model or DEFAULT_BROWSER_COMPUTER_USE_MODEL,
             "sarvam_tts_speaker": resolve_v4_flash_speaker(self.data.sarvam_tts_speaker),
+            "always_speak_replies": bool(self.data.always_speak_replies),
+            "quiet_mode": bool(self.data.quiet_mode),
+            "ask_before_lock_sleep": bool(self.data.ask_before_lock_sleep),
             "ollama_base_url": self.data.ollama_base_url,
             "ollama_model": self.data.ollama_model,
             "gemini_api_key_set": bool(eff_gemini),

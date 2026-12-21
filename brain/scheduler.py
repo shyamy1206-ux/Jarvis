@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
 
+from brain.postgres_store import PostgresConnection, is_postgres_url
 from shared.protocol import utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -34,21 +35,50 @@ class ReminderScheduler:
         self,
         db_path: str | Path,
         *,
+        database_url: str | None = None,
         on_fire_speak: Callable[[dict[str, Any]], Any] | None = None,
         on_fire_notify: Callable[[dict[str, Any]], Any] | None = None,
         is_device_paused_fn: Callable[[str], bool] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
-        if str(self.db_path) != ":memory:" and self.db_path.parent:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.database_url = (database_url or "").strip()
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
+        self._pg: PostgresConnection | None = None
+        self._conn: sqlite3.Connection | None = None  # type: ignore[assignment]
         self._on_fire_speak = on_fire_speak
         self._on_fire_notify = on_fire_notify
         self._is_device_paused_fn = is_device_paused_fn or (lambda _dev: False)
         self._scheduler: Any | None = None
-        self._init_schema()
+        if is_postgres_url(self.database_url):
+            self.backend = "postgres"
+            self._pg = PostgresConnection(self.database_url)
+            self._init_pg_schema()
+        else:
+            self.backend = "sqlite"
+            if str(self.db_path) != ":memory:" and self.db_path.parent:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+
+    def _init_pg_schema(self) -> None:
+        assert self._pg is not None
+        self._pg.execute_script(
+            [
+                """
+                CREATE TABLE IF NOT EXISTS reminders (
+                    reminder_id TEXT PRIMARY KEY,
+                    message TEXT NOT NULL,
+                    run_at_iso TEXT NOT NULL,
+                    target_device TEXT NOT NULL DEFAULT 'pc',
+                    scope TEXT NOT NULL DEFAULT 'personal',
+                    recurrence TEXT,
+                    status TEXT NOT NULL DEFAULT 'scheduled',
+                    created_at TEXT NOT NULL
+                )
+                """
+            ]
+        )
 
     def _init_schema(self) -> None:
         with self._lock, self._conn:
@@ -92,7 +122,12 @@ class ReminderScheduler:
     def close(self) -> None:
         self.stop()
         with self._lock:
-            self._conn.close()
+            if self._pg is not None:
+                self._pg.close()
+                self._pg = None
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def _reload_jobs_into_apscheduler(self) -> None:
         if self._scheduler is None:
@@ -160,6 +195,26 @@ class ReminderScheduler:
             "status": "scheduled",
             "created_at": utc_now_iso(),
         }
+        if self._pg is not None:
+            self._pg.execute_commit(
+                """
+                INSERT INTO reminders (
+                    reminder_id, message, run_at_iso, target_device, scope, recurrence, status, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    record["reminder_id"],
+                    record["message"],
+                    record["run_at_iso"],
+                    record["target_device"],
+                    record["scope"],
+                    record["recurrence"],
+                    record["status"],
+                    record["created_at"],
+                ),
+            )
+            self._register_apscheduler_job(record)
+            return record
         with self._lock, self._conn:
             self._conn.execute(
                 """
@@ -201,6 +256,8 @@ class ReminderScheduler:
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM reminders {where_sql} ORDER BY run_at_iso ASC"
+        if self._pg is not None:
+            return self._pg.fetchall(sql.replace("?", "%s"), tuple(params))
         with self._lock:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [dict(r) for r in rows]
@@ -224,6 +281,12 @@ class ReminderScheduler:
                 self._scheduler.remove_job(rid)
             except Exception:  # noqa: BLE001
                 pass
+        if self._pg is not None:
+            rc = self._pg.execute_commit(
+                "UPDATE reminders SET status = 'cancelled' WHERE reminder_id = %s AND status = 'scheduled'",
+                (rid,),
+            )
+            return rc > 0
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE reminders SET status = 'cancelled' WHERE reminder_id = ? AND status = 'scheduled'",
@@ -233,6 +296,29 @@ class ReminderScheduler:
 
     def fire_reminder(self, reminder_id: str) -> dict[str, Any]:
         """Deliver a due reminder via TTS (or silent notification if target device is paused)."""
+        if self._pg is not None:
+            row = self._pg.fetchone(
+                "SELECT * FROM reminders WHERE reminder_id = %s",
+                (reminder_id,),
+            )
+            if row is None or row["status"] != "scheduled":
+                return {"reminder_id": reminder_id, "delivered": False, "mode": "skipped"}
+            rem = dict(row)
+            paused = bool(self._is_device_paused_fn(rem["target_device"]))
+            if paused:
+                mode = "notification"
+                if self._on_fire_notify is not None:
+                    self._on_fire_notify(rem)
+            else:
+                mode = "tts"
+                if self._on_fire_speak is not None:
+                    self._on_fire_speak(rem)
+            if not rem.get("recurrence"):
+                self._pg.execute_commit(
+                    "UPDATE reminders SET status = 'fired' WHERE reminder_id = %s",
+                    (reminder_id,),
+                )
+            return {"reminder_id": reminder_id, "delivered": True, "mode": mode, "message": rem["message"]}
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM reminders WHERE reminder_id = ?",

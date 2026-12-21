@@ -151,12 +151,16 @@ def test_fast_vs_deep_model_routing_and_voice_mode_splitting() -> None:
 
 def test_bulbul_v4_flash_speaker_validation_rejects_legacy_names() -> None:
     """Legacy v2/v3 short speaker names are NEVER sent to bulbul:v4-flash."""
-    assert DEFAULT_V4_FLASH_SPEAKER == "shubh_enhi_ads"
-    assert is_valid_v4_flash_speaker("shubh_enhi_ads") is True
+    assert DEFAULT_V4_FLASH_SPEAKER == "roopa_hi_companion"
+    assert is_valid_v4_flash_speaker("roopa_hi_companion") is True
     assert is_valid_v4_flash_speaker("anushka") is False
+    assert is_valid_v4_flash_speaker("roopa") is False
+    assert is_valid_v4_flash_speaker("Roopa") is False
     assert is_valid_v4_flash_speaker("shubh") is False
     assert resolve_v4_flash_speaker("anushka") == DEFAULT_V4_FLASH_SPEAKER
+    assert resolve_v4_flash_speaker("Roopa") == DEFAULT_V4_FLASH_SPEAKER
     assert resolve_v4_flash_speaker("shubh") == DEFAULT_V4_FLASH_SPEAKER
+    assert resolve_v4_flash_speaker("Roopa_Hi_Companion") == "roopa_hi_companion"
     assert resolve_v4_flash_speaker("kavya_enhi_calm") == "kavya_enhi_calm"
 
     url = build_sarvam_tts_ws_url("https://api.sarvam.ai")

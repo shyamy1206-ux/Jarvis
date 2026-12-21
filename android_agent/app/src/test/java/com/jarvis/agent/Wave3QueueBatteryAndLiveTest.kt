@@ -97,4 +97,29 @@ class Wave3QueueBatteryAndLiveTest {
             JarvisEndpoints.buildLiveWsUrl("https://jarvis.tailnet.ts.net", "gemini-live-1")
         )
     }
+
+    @Test
+    fun queueOnlyTargetsExplicitPcCommandsAndFormatsRealErrors() {
+        assertFalse(PendingTaskQueueManager.isExplicitPcControlCommand("hello Jarvis"))
+        assertFalse(PendingTaskQueueManager.isExplicitPcControlCommand("how are you today?"))
+        assertTrue(PendingTaskQueueManager.isExplicitPcControlCommand("open notepad on my laptop"))
+        assertTrue(PendingTaskQueueManager.isExplicitPcControlCommand("turn my laptop to sleep"))
+        assertTrue(PendingTaskQueueManager.isExplicitPcControlCommand("lock my pc"))
+
+        assertTrue(PendingTaskQueueManager.isNoPcAgentOnlineReply("No PC agent is currently online."))
+        assertFalse(PendingTaskQueueManager.isNoPcAgentOnlineReply("Hello! How can I help you today?"))
+
+        assertEquals(
+            "Wrong Auth Token in Settings",
+            PendingTaskQueueManager.describeUnreachableReason("PC Brain HTTP 401")
+        )
+        assertTrue(
+            PendingTaskQueueManager.describeUnreachableReason("failed to connect to /10.164.205.18:8000")
+                .contains("Tailscale", ignoreCase = true)
+        )
+        assertTrue(
+            PendingTaskQueueManager.describeUnreachableReason("Connection refused")
+                .contains("refused", ignoreCase = true)
+        )
+    }
 }

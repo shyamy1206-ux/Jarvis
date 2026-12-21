@@ -8,6 +8,7 @@ python-multipart>=0.0.12,<1.0.0
 httpx>=0.27.2,<1.0.0
 websockets>=13.1
 aiosqlite>=0.20.0
+psycopg[binary]>=3.2.0
 typing_extensions>=4.12.0
 zeroconf>=0.132.0
 
@@ -16,9 +17,10 @@ faster-whisper>=1.0.3
 edge-tts>=6.1.12
 pyttsx3>=2.90; sys_platform == "win32"
 
-# --- Document Reading (Milestone 10) ---
+# --- Document Reading & Generation (Milestone 10+) ---
 pypdf>=5.0.0
 python-docx>=1.1.2
+python-pptx>=1.0.2
 
 # --- Windows System Tray & Native Desktop App (Milestone 11+) ---
 pystray>=0.19.5; sys_platform == "win32"

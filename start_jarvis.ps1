@@ -90,6 +90,7 @@ if (-not $GeminiKey) {
 $HealthUrl = "http://127.0.0.1:$ServerPort/health"
 $DashboardUrl = "http://127.0.0.1:$ServerPort/dashboard"
 $BrainProc = $null
+$PcAgentProc = $null
 $AlreadyRunning = $false
 
 try {
@@ -135,6 +136,24 @@ try {
 }
 
 try {
+    # 3b. Auto-start local PC Agent worker against the healthy Brain server
+    if (-not $ServerOnly) {
+        $AgentOutLog = Join-Path $LogDir "pc_agent.log"
+        $AgentErrLog = Join-Path $LogDir "pc_agent.err.log"
+        $env:JARVIS_BRAIN_WS_URL = "ws://127.0.0.1:$ServerPort/ws/agent"
+        $env:JARVIS_BRAIN_HTTP_URL = "http://127.0.0.1:$ServerPort"
+        $env:JARVIS_PC_DEVICE_ID = "pc"
+        Write-Host "[START] Launching local PC Agent worker..." -ForegroundColor Cyan
+        $PcAgentProc = Start-Process -FilePath $VenvPython `
+            -ArgumentList @("-m", "pc_agent.client") `
+            -WorkingDirectory $ProjectRoot `
+            -RedirectStandardOutput $AgentOutLog `
+            -RedirectStandardError $AgentErrLog `
+            -PassThru `
+            -WindowStyle Hidden
+        Write-Host "[OK] Local PC Agent started (PID $($PcAgentProc.Id)). Logs: logs\pc_agent.log" -ForegroundColor Green
+    }
+
     # 4. Open Dashboard in browser
     if (-not $NoBrowser) {
         Write-Host "[OPEN] Opening dashboard: $DashboardUrl" -ForegroundColor Cyan
@@ -176,6 +195,10 @@ try {
         }
     }
 } finally {
+    if ($PcAgentProc -and -not $PcAgentProc.HasExited) {
+        Write-Host "[STOP] Stopping local PC Agent (PID $($PcAgentProc.Id))..." -ForegroundColor Cyan
+        Stop-Process -Id $PcAgentProc.Id -Force -ErrorAction SilentlyContinue
+    }
     if (-not $AlreadyRunning -and $BrainProc -and -not $BrainProc.HasExited) {
         Write-Host "[STOP] Stopping JARVIS Brain server (PID $($BrainProc.Id))..." -ForegroundColor Cyan
         Stop-Process -Id $BrainProc.Id -Force -ErrorAction SilentlyContinue

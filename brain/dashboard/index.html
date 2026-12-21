@@ -3,133 +3,176 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>JARVIS — Live Dashboard</title>
+  <title>JARVIS CORE</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
   <link rel="stylesheet" href="/dashboard/static/styles.css" />
 </head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="logo-dot" id="stateDot"></div>
-      <div>
-        <h1>JARVIS</h1>
-        <p class="subtitle">Local Wi-Fi Control Dashboard</p>
+<body class="jarvis-hud-body">
+  <!-- Deep obsidian space backdrop + faint cyan glow + floating particle canvas -->
+  <div class="hud-bg-glow" aria-hidden="true"></div>
+  <canvas id="hudParticlesCanvas" class="hud-particles" aria-hidden="true"></canvas>
+
+  <div class="jarvis-shell">
+    <!-- Minimal Top Header: diamond icon + JARVIS CORE left, Core Online pill badge right -->
+    <header class="jarvis-topbar">
+      <div class="jarvis-brand">
+        <span class="diamond-mark" aria-hidden="true"></span>
+        <span class="logo-dot" id="stateDot" aria-hidden="true" hidden></span>
+        <h1 class="jarvis-wordmark">JARVIS CORE</h1>
       </div>
-      <nav class="dashboard-tabs" aria-label="Dashboard views">
-        <button type="button" class="dashboard-tab active" id="tabOverview" data-tab="overview" aria-current="page">Overview</button>
-        <button type="button" class="dashboard-tab" id="tabHealthSpeed" data-tab="health-speed">Health &amp; Speed</button>
-        <button type="button" class="dashboard-tab" id="tabSettings" data-tab="settings">Settings</button>
-        <a class="dashboard-tab" href="/dashboard/hud3d">3D HUD</a>
-      </nav>
-    </div>
-    <div style="display:flex;align-items:center;gap:10px;">
-      <button type="button" class="btn btn-deny" id="emergencyStopBtn" title="Stop Computer Use browser operator immediately (Ctrl+Shift+Esc)">Emergency Stop</button>
-      <div class="status-pill" id="stateBadge" aria-live="polite">Idle</div>
-    </div>
-  </header>
-
-  <main class="container">
-    <!-- Health & Speed Telemetry Tab (Milestone 35: Flight Recorder) -->
-    <section id="healthSpeedView" class="hs-view" hidden aria-label="Health & Speed Telemetry">
-      <div class="card hs-hero-card">
-        <div class="card-header">
-          <div>
-            <h2>Health &amp; Speed</h2>
-            <p class="muted" style="margin:2px 0 0;">Local Flight Recorder — redacted timings &amp; usage only (no secrets, prompts, or clipboard content stored).</p>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="scope-tag" id="hsOtelPill">OTEL: Off (SQLite Local)</span>
-            <button type="button" class="btn btn-primary" id="hsRefreshBtn">Refresh</button>
-          </div>
-        </div>
-
-        <div class="hs-kpi-grid">
-          <div class="hs-kpi-card">
-            <div class="hs-kpi-label">Avg Turn Latency</div>
-            <div class="hs-kpi-value" id="hsAvgTotal">0 ms</div>
-            <div class="hs-kpi-sub" id="hsTotalTurns">0 recorded turns</div>
-          </div>
-          <div class="hs-kpi-card">
-            <div class="hs-kpi-label">Today's Free-Tier Usage</div>
-            <div class="hs-kpi-value" id="hsTodayTokens">0 tok</div>
-            <div class="hs-progress-track" aria-label="Daily free-tier usage">
-              <div class="hs-progress-fill" id="hsUsageBar" style="width:0%"></div>
-            </div>
-            <div class="hs-kpi-sub" id="hsUsageMeta">0% of 250,000 daily est. • ₹0.0000</div>
-          </div>
-          <div class="hs-kpi-card">
-            <div class="hs-kpi-label">Recent Errors (24h)</div>
-            <div class="hs-kpi-value" id="hsErrorCount">0</div>
-            <div class="hs-kpi-sub" id="hsErrorMeta">All clear • 0 total errors</div>
-          </div>
-        </div>
+      <div class="jarvis-topbar-actions">
+        <button
+          type="button"
+          class="icon-btn ios-pill"
+          id="muteToggleBtn"
+          aria-label="Mute or unmute voice replies"
+          aria-pressed="false"
+          title="Voice replies ON — click to Mute"
+          style="width:34px;height:34px;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;"
+        >
+          <svg id="speakerOnSvg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+          </svg>
+          <svg id="speakerOffSvg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <line x1="23" y1="9" x2="17" y2="15"></line>
+            <line x1="17" y1="9" x2="23" y2="15"></line>
+          </svg>
+        </button>
+        <button
+          type="button"
+          class="status-pill ios-pill"
+          id="stateBadge"
+          title="Connection status — click to open Settings"
+          aria-live="polite"
+        >
+          <span class="status-pill-dot" aria-hidden="true"></span>
+          <span id="stateBadgeText">Core Online</span>
+        </button>
       </div>
+    </header>
 
-      <section class="card">
-        <div class="card-header">
-          <h2>Average Response Time: Hearing → Thinking → Speaking</h2>
-          <span class="muted" id="hsToolAvgChip">Tools: 0 ms avg</span>
-        </div>
-        <div class="hs-pipeline" id="hsPipeline">
-          <div class="hs-stage">
-            <div class="hs-stage-title">Hearing (STT)</div>
-            <div class="hs-stage-ms" id="hsAvgStt">0 ms</div>
-          </div>
-          <div class="hs-arrow" aria-hidden="true">→</div>
-          <div class="hs-stage">
-            <div class="hs-stage-title">Thinking (LLM)</div>
-            <div class="hs-stage-ms" id="hsAvgLlm">0 ms</div>
-          </div>
-          <div class="hs-arrow" aria-hidden="true">→</div>
-          <div class="hs-stage">
-            <div class="hs-stage-title">Speaking (TTS)</div>
-            <div class="hs-stage-ms" id="hsAvgTts">0 ms</div>
-          </div>
-        </div>
-        <div class="hs-stacked-bar" aria-label="Pipeline latency split">
-          <div class="hs-seg hs-seg-stt" id="hsBarStt" style="width:33%" title="Hearing (STT)"></div>
-          <div class="hs-seg hs-seg-llm" id="hsBarLlm" style="width:34%" title="Thinking (LLM)"></div>
-          <div class="hs-seg hs-seg-tts" id="hsBarTts" style="width:33%" title="Speaking (TTS)"></div>
-        </div>
-        <div class="hs-legend">
-          <span><i class="hs-dot hs-seg-stt"></i>Hearing (STT)</span>
-          <span><i class="hs-dot hs-seg-llm"></i>Thinking (LLM)</span>
-          <span><i class="hs-dot hs-seg-tts"></i>Speaking (TTS)</span>
-        </div>
-      </section>
+    <!-- Floating iOS Tab Switcher: ONLY 2 pill tabs (JARVIS and Settings) -->
+    <nav class="ios-tab-switcher" role="tablist" aria-label="Main navigation">
+      <button type="button" class="ios-tab active" id="tabJarvisMain" role="tab" aria-selected="true" data-hud-tab="jarvis">JARVIS</button>
+      <button type="button" class="ios-tab" id="tabSettings" role="tab" aria-selected="false" data-hud-tab="settings">Settings</button>
+    </nav>
 
-      <section class="card">
-        <div class="card-header">
-          <h2>Recent Flight Recorder Traces</h2>
-          <span class="muted" id="hsTracesMeta">Last 10 turns</span>
-        </div>
-        <div class="hs-table-wrap">
-          <table class="hs-table">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Provider</th>
-                <th>Hear</th>
-                <th>Think</th>
-                <th>Tool</th>
-                <th>Speak</th>
-                <th>Total</th>
-                <th>Tokens</th>
-                <th>Cost (₹)</th>
-                <th>Tools</th>
-                <th>Status</th>
-              </tr>
-            </thead>
-            <tbody id="hsTracesBody">
-              <tr><td colspan="11" class="empty-state">No traces recorded yet.</td></tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
+    <!-- TAB 1: Main JARVIS Screen (Voice + Manual Seamlessly Together) -->
+    <main class="jarvis-stage" id="overviewView" role="tabpanel">
+      <!-- Slim conditional notices -->
+      <!-- Clean 1-line Cloud-to-Ollama Fallback Notice -->
+    <section class="card" id="brainNoticeBanner" hidden style="padding:10px 14px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;font-size:13px;" aria-live="polite">
+      <span id="brainNoticeText"></span>
     </section>
+      <!-- Bright Meeting Recording Banner (Milestone 22) -->
+    <section class="meeting-banner" id="meetingBanner" hidden aria-live="assertive">
+      <span class="rec-dot"></span>
+      <span id="meetingBannerText">MEETING RECORDING — JARVIS is listening</span>
+    </section>
+      <section class="jarvis-error-banner" id="jarvisErrorBanner" hidden aria-live="assertive">
+        <span id="jarvisErrorText"></span>
+        <button type="button" class="banner-action-btn" id="jarvisErrorSettingsBtn">Open Settings</button>
+      </section>
 
-    <!-- Settings & First-Run Configuration Tab (Zero .env editing) -->
-    <section id="settingsView" class="settings-view" hidden aria-label="Settings">
+      <!-- Centerpiece: Holographic Wireframe Face + Rotating Orbital Rings + Waveform -->
+      <section class="orb-stage" aria-label="JARVIS Core">
+        <button
+          type="button"
+          class="orb-button"
+          id="jarvisOrbBtn"
+          data-orb-state="idle"
+          aria-label="Toggle voice listening"
+          title="Tap J.A.R.V.I.S. to speak (English, Marathi, or Hindi)"
+        >
+          <canvas id="jarvisOrbCanvas" width="320" height="320" aria-hidden="true"></canvas>
+        </button>
+        <div class="waveform-wrap" aria-hidden="true">
+          <canvas id="jarvisWaveformCanvas" width="260" height="30"></canvas>
+        </div>
+        <p class="orb-status-label" id="orbStatusLabel" aria-live="polite">STANDBY / AWAITING INPUT</p>
+      </section>
+
+      <!-- Clean Conversation Overlay (scrollable dark-glass chat bubbles) -->
+      <section class="chat-stage" aria-label="Live conversation">
+        <div class="sr-only-heading">
+          <h2>Live Voice &amp; Activity Feed</h2>
+        </div>
+        <div id="activityFeed" class="activity-feed">
+          <p class="empty-state">Standing by. Tap the core to speak or type below in English, मराठी, or हिंदी.</p>
+        </div>
+      </section>
+
+      <!-- Inline iOS Approval Sheet (slides up over main screen on CONFIRM_REQUIRED) -->
+      <div class="approval-sheet-slot" id="approvalSheetSlot">
+        <!-- Clickable Approval Queue (shown prominently at top) -->
+    <section class="card approval-section" id="approvalSection" hidden>
+      <div class="card-header">
+        <h2>Pending Approvals</h2>
+        <span class="count-badge" id="approvalCount">0</span>
+      </div>
+      <div id="approvalList" class="approval-list"></div>
+    </section>
+      </div>
+
+      <!-- Bottom iOS Manual Input Pill (Camera + Input + Mic/Send) -->
+      <div class="composer-wrap">
+        <div class="attachment-preview" id="attachmentPreview" hidden>
+          <img id="attachmentThumb" alt="Attached photo preview" />
+          <span id="attachmentName">Photo attached</span>
+          <button type="button" class="attachment-remove" id="attachmentRemoveBtn" aria-label="Remove attached photo">&times;</button>
+        </div>
+        <form id="commandForm" class="command-bar jarvis-composer ios-glass-pill">
+          <input type="file" id="cameraFileInput" accept="image/*" capture="environment" hidden />
+          <button
+            type="button"
+            class="icon-btn composer-camera-btn"
+            id="cameraAttachBtn"
+            aria-label="Attach or capture photo"
+            title="Take or pick a photo"
+          >
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+              <circle cx="12" cy="13" r="4"></circle>
+            </svg>
+          </button>
+          <input
+            type="text"
+            id="commandInput"
+            placeholder="Ask J.A.R.V.I.S. in English, Marathi, or Hindi..."
+            autocomplete="off"
+          />
+          <button
+            type="button"
+            class="icon-btn composer-send-btn"
+            id="micOrSendBtn"
+            aria-label="Voice input or send"
+            title="Speak or Send"
+          >
+            <svg id="micIconSvg" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" y1="19" x2="12" y2="23"></line>
+              <line x1="8" y1="23" x2="16" y2="23"></line>
+            </svg>
+            <svg id="sendIconSvg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+              <line x1="22" y1="2" x2="11" y2="13"></line>
+              <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+            </svg>
+          </button>
+        </form>
+        <div class="composer-meta">
+          <span id="wsStatus">Connecting...</span>
+        </div>
+      </div>
+    </main>
+
+    <!-- TAB 2: Clean iOS-Style Grouped Settings Screen -->
+    <section id="settingsTabPanel" class="settings-tab-panel" hidden role="tabpanel" aria-label="Settings">
+      <div class="settings-scroll-inner">
+        <section id="settingsView" class="settings-view" aria-label="Settings">
       <div class="card settings-hero-card">
         <div class="card-header">
           <div>
@@ -137,6 +180,7 @@
             <p class="muted" style="margin:2px 0 0;">Configure everything with clicks — zero manual <code>.env</code> editing required. Saved locally only.</p>
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="scope-tag" id="pcAgentStatusBadge" title="Local Windows PC Agent connection status">PC Agent: Disconnected</span>
             <span class="scope-tag" id="settingsSavedBadge">Saved Locally</span>
             <button type="button" class="btn btn-outline" id="runSelfTestBtn">Run Self-Test</button>
             <button type="button" class="btn btn-outline" id="openWizardBtn">Setup Wizard</button>
@@ -405,6 +449,13 @@
             </label>
             <label class="toggle-row">
               <div>
+                <div class="device-name">Ask before Lock/Sleep</div>
+                <div class="device-sub">OFF by default — Lock and Sleep run immediately without a confirmation card</div>
+              </div>
+              <input type="checkbox" class="ui-switch" id="askBeforeLockSleepToggle" />
+            </label>
+            <label class="toggle-row">
+              <div>
                 <div class="device-name">Experimental Browser Control — Paid Gemini API Tier</div>
                 <div class="device-sub">OFF by default. Opens an isolated visible Chromium window (max 10 steps, approval required for forms, logins, and new domains).</div>
               </div>
@@ -534,8 +585,122 @@
       </div>
     </section>
 
-    <div id="overviewView" class="overview-view">
-    <!-- Morning Briefing Card (Proactive 4-Decision Engine) -->
+        <!-- ONE Collapsed iOS-Style Expandable Row Named "Advanced" -->
+        <details class="adv-settings ios-grouped-card" id="advancedSettingsDetails">
+          <summary class="adv-settings-summary">
+            <span>Advanced</span>
+            <span class="muted">Diagnostics, Plug-ins, Routines &amp; 3D HUD</span>
+          </summary>
+          <div class="adv-settings-body">
+            <div class="adv-toolbar">
+              <button type="button" class="btn btn-outline btn-sm" id="reconnectPcAgentBtn" title="Restart and reconnect the local Windows PC Agent worker">Reconnect PC Agent</button>
+              <button type="button" class="btn btn-deny btn-sm" id="emergencyStopBtn" title="Stop Computer Use browser operator immediately (Ctrl+Shift+Esc)">Emergency Stop</button>
+              <a class="btn btn-outline btn-sm" href="/dashboard/hud3d">3D HUD</a>
+              <button type="button" class="btn btn-outline btn-sm" id="tabOverview" data-tab="overview">Main View</button>
+              <button type="button" class="btn btn-outline btn-sm" id="tabHealthSpeed" data-tab="health-speed">Health &amp; Speed</button>
+            </div>
+            <div class="muted" id="pcAgentReconnectHint" style="font-size:12px;margin:6px 0 8px;" hidden></div>
+
+            <section id="healthSpeedView" class="hs-view" hidden aria-label="Health & Speed Telemetry">
+      <div class="card hs-hero-card">
+        <div class="card-header">
+          <div>
+            <h2>Health &amp; Speed</h2>
+            <p class="muted" style="margin:2px 0 0;">Local Flight Recorder — redacted timings &amp; usage only (no secrets, prompts, or clipboard content stored).</p>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="scope-tag" id="hsOtelPill">OTEL: Off (SQLite Local)</span>
+            <button type="button" class="btn btn-primary" id="hsRefreshBtn">Refresh</button>
+          </div>
+        </div>
+
+        <div class="hs-kpi-grid">
+          <div class="hs-kpi-card">
+            <div class="hs-kpi-label">Avg Turn Latency</div>
+            <div class="hs-kpi-value" id="hsAvgTotal">0 ms</div>
+            <div class="hs-kpi-sub" id="hsTotalTurns">0 recorded turns</div>
+          </div>
+          <div class="hs-kpi-card">
+            <div class="hs-kpi-label">Today's Free-Tier Usage</div>
+            <div class="hs-kpi-value" id="hsTodayTokens">0 tok</div>
+            <div class="hs-progress-track" aria-label="Daily free-tier usage">
+              <div class="hs-progress-fill" id="hsUsageBar" style="width:0%"></div>
+            </div>
+            <div class="hs-kpi-sub" id="hsUsageMeta">0% of 250,000 daily est. • ₹0.0000</div>
+          </div>
+          <div class="hs-kpi-card">
+            <div class="hs-kpi-label">Recent Errors (24h)</div>
+            <div class="hs-kpi-value" id="hsErrorCount">0</div>
+            <div class="hs-kpi-sub" id="hsErrorMeta">All clear • 0 total errors</div>
+          </div>
+        </div>
+      </div>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Average Response Time: Hearing → Thinking → Speaking</h2>
+          <span class="muted" id="hsToolAvgChip">Tools: 0 ms avg</span>
+        </div>
+        <div class="hs-pipeline" id="hsPipeline">
+          <div class="hs-stage">
+            <div class="hs-stage-title">Hearing (STT)</div>
+            <div class="hs-stage-ms" id="hsAvgStt">0 ms</div>
+          </div>
+          <div class="hs-arrow" aria-hidden="true">→</div>
+          <div class="hs-stage">
+            <div class="hs-stage-title">Thinking (LLM)</div>
+            <div class="hs-stage-ms" id="hsAvgLlm">0 ms</div>
+          </div>
+          <div class="hs-arrow" aria-hidden="true">→</div>
+          <div class="hs-stage">
+            <div class="hs-stage-title">Speaking (TTS)</div>
+            <div class="hs-stage-ms" id="hsAvgTts">0 ms</div>
+          </div>
+        </div>
+        <div class="hs-stacked-bar" aria-label="Pipeline latency split">
+          <div class="hs-seg hs-seg-stt" id="hsBarStt" style="width:33%" title="Hearing (STT)"></div>
+          <div class="hs-seg hs-seg-llm" id="hsBarLlm" style="width:34%" title="Thinking (LLM)"></div>
+          <div class="hs-seg hs-seg-tts" id="hsBarTts" style="width:33%" title="Speaking (TTS)"></div>
+        </div>
+        <div class="hs-legend">
+          <span><i class="hs-dot hs-seg-stt"></i>Hearing (STT)</span>
+          <span><i class="hs-dot hs-seg-llm"></i>Thinking (LLM)</span>
+          <span><i class="hs-dot hs-seg-tts"></i>Speaking (TTS)</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Recent Flight Recorder Traces</h2>
+          <span class="muted" id="hsTracesMeta">Last 10 turns</span>
+        </div>
+        <div class="hs-table-wrap">
+          <table class="hs-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Provider</th>
+                <th>Hear</th>
+                <th>Think</th>
+                <th>Tool</th>
+                <th>Speak</th>
+                <th>Total</th>
+                <th>Tokens</th>
+                <th>Cost (₹)</th>
+                <th>Tools</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="hsTracesBody">
+              <tr><td colspan="11" class="empty-state">No traces recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </section>
+
+    <!-- Settings & First-Run Configuration Tab (Zero .env editing) -->
+            <!-- Morning Briefing Card (Proactive 4-Decision Engine) -->
     <section class="card briefing-card" id="briefingCard" aria-live="polite">
       <div class="card-header">
         <div>
@@ -561,19 +726,7 @@
         <div id="briefingDraftsList" class="briefing-drafts-list"></div>
       </div>
     </section>
-
-    <!-- Clean 1-line Cloud-to-Ollama Fallback Notice -->
-    <section class="card" id="brainNoticeBanner" hidden style="padding:10px 14px;background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af;font-size:13px;" aria-live="polite">
-      <span id="brainNoticeText"></span>
-    </section>
-
-    <!-- Bright Meeting Recording Banner (Milestone 22) -->
-    <section class="meeting-banner" id="meetingBanner" hidden aria-live="assertive">
-      <span class="rec-dot"></span>
-      <span id="meetingBannerText">MEETING RECORDING — JARVIS is listening</span>
-    </section>
-
-    <!-- Urgent Notification Highlight (Milestone 33) -->
+            <!-- Urgent Notification Highlight (Milestone 33) -->
     <section class="card urgent-alerts-section" id="urgentAlertsSection" hidden aria-live="assertive">
       <div class="card-header">
         <h2>Urgent Alerts</h2>
@@ -581,8 +734,7 @@
       </div>
       <div id="urgentAlertsList" class="urgent-alerts-list"></div>
     </section>
-
-    <!-- Multi-Step Task Planner ("Whole Job Mode") Live Checklist -->
+            <!-- Multi-Step Task Planner ("Whole Job Mode") Live Checklist -->
     <section class="card planner-card" id="plannerCard" hidden aria-live="polite">
       <div class="card-header">
         <div>
@@ -598,17 +750,7 @@
       <ol id="plannerStepsList" class="planner-steps-list"></ol>
       <p class="planner-verify-note muted" id="plannerVerifyNote" hidden></p>
     </section>
-
-    <!-- Clickable Approval Queue (shown prominently at top) -->
-    <section class="card approval-section" id="approvalSection" hidden>
-      <div class="card-header">
-        <h2>Pending Approvals</h2>
-        <span class="count-badge" id="approvalCount">0</span>
-      </div>
-      <div id="approvalList" class="approval-list"></div>
-    </section>
-
-    <div class="grid">
+            <div class="grid">
       <!-- Connected Devices Panel -->
       <section class="card">
         <div class="card-header">
@@ -883,33 +1025,11 @@
       </div>
       <div id="timeTravelBranches" class="tt-branches"></div>
     </section>
-
-    <!-- Live Voice & Activity Feed -->
-    <section class="card activity-card">
-      <div class="card-header">
-        <h2>Live Voice &amp; Activity Feed</h2>
-        <span class="muted">Last 20 commands</span>
+          </div>
+        </details>
       </div>
-      <div id="activityFeed" class="activity-feed">
-        <p class="empty-state">No commands yet. Type below or speak to JARVIS.</p>
-      </div>
-      <form id="commandForm" class="command-bar">
-        <input
-          type="text"
-          id="commandInput"
-          placeholder="Type a command for JARVIS (English, Marathi, Hindi, Hinglish, Minglish)..."
-          autocomplete="off"
-          required
-        />
-        <button type="submit" class="btn btn-primary">Send</button>
-      </form>
     </section>
-    </div>
-  </main>
-
-  <footer class="footer">
-    <span id="wsStatus">Connecting to live feed...</span>
-  </footer>
+  </div>
 
   <!-- First-Run Setup Wizard Modal (clean blue-and-white) -->
   <div id="setupWizardModal" class="wizard-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="wizardTitle">

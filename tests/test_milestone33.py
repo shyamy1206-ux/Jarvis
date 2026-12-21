@@ -36,10 +36,9 @@ def _row_count(db_path: Path) -> int:
 
 def test_android_notification_listener_privacy_contract() -> None:
     manifest = (ANDROID_ROOT / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
-    assert "BIND_NOTIFICATION_LISTENER_SERVICE" in manifest
-    assert "JarvisNotificationService" in manifest
-    assert "android.service.notification.default_filter_types" in manifest
-    assert "conversations|alerting" in manifest
+    # High-risk Notification Listener service is intentionally removed from the manifest.
+    assert "BIND_NOTIFICATION_LISTENER_SERVICE" not in manifest
+    assert "JarvisNotificationService" not in manifest
 
     kt_path = ANDROID_ROOT / "app/src/main/java/com/jarvis/agent/JarvisNotificationService.kt"
     assert kt_path.is_file()

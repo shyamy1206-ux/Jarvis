@@ -64,6 +64,7 @@ from brain.memory_maintenance import MemoryMaintenance
 from brain.routines import RoutineManager, try_parse_routine_command
 from brain.notifications import NotificationTriageEngine
 from brain.ntfy_bridge import NtfyBridge, generate_ntfy_topic, is_weak_ntfy_topic
+from brain.ppt_routes import create_ppt_router
 from brain.overnight import OvernightEngine
 from brain.personas import PersonaManager
 from brain.proactive import ProactiveEngine
@@ -400,6 +401,9 @@ class AppSettingsUpdateRequest(BaseModel):
     gemini_live_model: str | None = Field(default=None, max_length=120)
     store_interactions: bool | None = None
     sarvam_tts_speaker: str | None = Field(default=None, max_length=80)
+    always_speak_replies: bool | None = None
+    quiet_mode: bool | None = None
+    ask_before_lock_sleep: bool | None = None
     ollama_base_url: str | None = Field(default=None, max_length=200)
     ollama_model: str | None = Field(default=None, max_length=120)
     preferred_languages: list[str] | None = None
@@ -474,7 +478,7 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the JARVIS Brain FastAPI app."""
     cfg = settings or get_settings()
-    settings_store = app_settings_store or AppSettingsStore()
+    settings_store = app_settings_store or AppSettingsStore(database_url=cfg.database_url)
     if app_settings_store is not None or is_packaged():
         settings_store.apply_to_runtime_settings(cfg, prefer_env=not is_packaged())
         if is_packaged() and not cfg.jarvis_auth_token:
@@ -482,7 +486,7 @@ def create_app(
     safety_gate = create_default_safety_gate()
     registry = device_registry or PairedDeviceRegistry.from_json_file(cfg.jarvis_devices_config)
     device_hub = MultiDeviceRouter(registry)
-    memory = MemoryStore(cfg.jarvis_db_path)
+    memory = MemoryStore(cfg.jarvis_db_path, database_url=cfg.database_url)
     team = team_manager or TeamManager(cfg.jarvis_db_path)
     dashboard = DashboardEventHub(max_activity=20)
     mcp_hub = mcp_bridge or MCPBridgeHub(config_path="mcp_servers.json")
@@ -522,6 +526,7 @@ def create_app(
     )
     scheduler = ReminderScheduler(
         cfg.jarvis_db_path,
+        database_url=cfg.database_url,
         is_device_paused_fn=lambda dev_name: bool(
             (d := team.get_device(dev_name)) and d.is_paused
         ),
@@ -883,6 +888,7 @@ def create_app(
         master_auth_token_getter=lambda: str(cfg.jarvis_auth_token or ""),
     )
     v_agent.ntfy_bridge = ntfy
+    router.ntfy_bridge = ntfy
 
     async def _ntfy_on_approval_added(approval: DashboardApproval) -> None:
         if not ntfy.is_ready:
@@ -891,6 +897,11 @@ def create_app(
             tokens = approval_tokens.issue_pair(approval.approval_id)
             preview_text = str(
                 (approval.exact_preview or {}).get("preview_text") or approval.description or approval.title
+            )
+            logger.info(
+                "[RISK][NTFY] Sending 1-tap approval prompt id=%s title=%s",
+                approval.approval_id,
+                approval.title,
             )
             await ntfy.send_approval_request(
                 approval_id=approval.approval_id,
@@ -1107,6 +1118,12 @@ def create_app(
     app.state.memory_maintenance = memory_maintenance
 
     app.include_router(
+        create_ppt_router(
+            ntfy_bridge=ntfy,
+            settings_override=cfg,
+        )
+    )
+    app.include_router(
         create_a2a_router(
             peer_registry=a2a_peers,
             memory_store=memory,
@@ -1137,6 +1154,15 @@ def create_app(
     @app.get("/health")
     async def health() -> dict[str, Any]:
         devices = await device_hub.list_devices()
+        pc_agents_online = sum(
+            1
+            for d in devices
+            if getattr(d, "online", True)
+            and (
+                str(getattr(d, "device_type", "")).lower().endswith("pc")
+                or str(getattr(d, "device_id", "")).lower() == "pc"
+            )
+        )
         return {
             "status": "ok",
             "service": "jarvis-brain",
@@ -1144,6 +1170,9 @@ def create_app(
             "sarvam_configured": bool(cfg.sarvam_api_key),
             "auth_configured": bool(cfg.jarvis_auth_token),
             "connected_devices": len(devices),
+            "pc_agent_connected": pc_agents_online > 0,
+            "pc_agents_online": pc_agents_online,
+            "database_backend": getattr(memory, "backend", "sqlite"),
             "registered_tools": len(safety_gate.list_tools()),
         }
 
@@ -1289,9 +1318,33 @@ def create_app(
                 "codec": result.codec,
                 "language_code": result.language_code,
                 "sample_rate": result.sample_rate,
+                "engine_used": "sarvam",
+                "fallback_used": False,
             }
         except SarvamTTSError as exc:
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+            logger.warning(
+                "[TTS] /voice/tts Sarvam failed (%s); falling back to offline TTS.",
+                exc,
+            )
+            try:
+                from brain.voice_nokey import synthesize_speech_nokey
+
+                audio_bytes, out_codec, engine = await synthesize_speech_nokey(req.text, req.language)
+                return {
+                    "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+                    "codec": out_codec,
+                    "language_code": req.language,
+                    "sample_rate": 22050,
+                    "engine_used": engine,
+                    "fallback_used": True,
+                    "fallback_reason": str(exc),
+                }
+            except Exception as fb_exc:  # noqa: BLE001
+                logger.error("[TTS] /voice/tts offline fallback failed: %s", fb_exc)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Sarvam TTS failed ({exc}); offline fallback failed ({fb_exc})",
+                ) from exc
 
     @app.post("/voice/expressive-tts", dependencies=[Depends(require_http_auth)])
     async def voice_expressive_tts(req: ExpressiveTTSRequest) -> dict[str, Any]:
@@ -2158,6 +2211,10 @@ def create_app(
         )
         if updated.sarvam_tts_speaker:
             cfg.sarvam_tts_speaker = updated.sarvam_tts_speaker
+        cfg.always_speak_replies = bool(updated.always_speak_replies)
+        cfg.quiet_mode = bool(updated.quiet_mode)
+        cfg.ask_before_lock_sleep = bool(updated.ask_before_lock_sleep)
+        safety_gate.ask_before_lock_sleep = bool(updated.ask_before_lock_sleep)
         if updated.ollama_base_url:
             cfg.ollama_base_url = updated.ollama_base_url
         if updated.ollama_model:
@@ -2706,11 +2763,17 @@ def create_app(
     @app.get("/api/dashboard/state", dependencies=[Depends(require_owner_or_local_dashboard)])
     async def get_dashboard_state() -> dict[str, Any]:
         telemetry_items = mqtt.telemetry_snapshot() or list(dashboard.telemetry.values())
+        dashboard_devices = await _build_dashboard_devices()
+        pc_agent_connected = any(
+            d.get("online") and (d.get("device_type") == "pc" or d.get("device_id") == "pc")
+            for d in dashboard_devices
+        )
         return {
             **dashboard.snapshot(),
             "telemetry": telemetry_items,
             "flight_recorder": telemetry.get_summary(),
-            "devices": await _build_dashboard_devices(),
+            "devices": dashboard_devices,
+            "pc_agent_connected": pc_agent_connected,
             "team_memories": memory.list_facts(scope="team"),
             "mcp_servers": mcp_hub.get_status_summary(),
             "mcp_plugins": mcp_mgr.get_status_summary(),
@@ -2735,6 +2798,39 @@ def create_app(
             "app_settings": _settings_response_payload(),
             "brain_status_notice": v_agent.fallback_status.snapshot(),
             "api_usage_today": v_agent.api_counter.get_today_counts() if v_agent.api_counter is not None else {},
+        }
+
+    @app.post("/api/dashboard/pc-agent/reconnect", dependencies=[Depends(require_owner_or_local_dashboard)])
+    async def reconnect_pc_agent() -> dict[str, Any]:
+        callback = getattr(app.state, "pc_agent_reconnect_callback", None)
+        triggered = False
+        if callable(callback):
+            try:
+                triggered = bool(callback())
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Local PC Agent reconnect callback failed: %s", exc)
+                return {
+                    "ok": False,
+                    "triggered": False,
+                    "pc_agent_connected": False,
+                    "message": f"Failed to trigger PC Agent reconnect: {exc}",
+                }
+        dashboard_devices = await _build_dashboard_devices()
+        pc_connected = any(
+            d.get("online") and (d.get("device_type") == "pc" or d.get("device_id") == "pc")
+            for d in dashboard_devices
+        )
+        if triggered:
+            msg = "Reconnect triggered for the local PC Agent worker."
+        elif pc_connected:
+            msg = "PC Agent is already connected to Brain."
+        else:
+            msg = "No managed local PC Agent handle is active in this server process. Restart Jarvis desktop app or run python -m pc_agent.client."
+        return {
+            "ok": True,
+            "triggered": triggered,
+            "pc_agent_connected": pc_connected,
+            "message": msg,
         }
 
     # ---------------- Milestone 34: Study & Viva Coach ----------------
@@ -2870,9 +2966,17 @@ def create_app(
                 }
 
         turn_t0 = time.perf_counter()
+        session_id = req.session_id or "dashboard"
+        safety_gate.ask_before_lock_sleep = bool(getattr(settings_store.data, "ask_before_lock_sleep", False))
+        pending_before = v_agent.confirmations.get_pending(session_id)
+        pending_id_before = pending_before.confirmation_id if pending_before is not None else None
         await dashboard.set_state("Thinking", req.text)
-        llm_res = await v_agent.generate_reply(req.text, session_id=req.session_id or "dashboard")
+        llm_res = await v_agent.generate_reply(req.text, session_id=session_id)
         tool_names = [t.get("name", "") for t in llm_res.tool_calls if t.get("name")]
+
+        # If the user answered "yes"/"no" and consumed a pending confirmation, close its dashboard approval card immediately.
+        if pending_id_before is not None and v_agent.confirmations.get_pending(session_id) is None:
+            await dashboard.remove_approval(pending_id_before)
 
         if llm_res.confirmation_required and llm_res.pending_confirmation:
             pend = llm_res.pending_confirmation
@@ -2921,6 +3025,18 @@ def create_app(
         )
         await dashboard.set_state("Offline Mode" if llm_res.offline_mode else "Idle")
         await dashboard.broadcast("flight_recorder", telemetry.get_summary())
+        if llm_res.assistant_text and getattr(cfg, "always_speak_replies", True) and not getattr(cfg, "quiet_mode", False):
+            try:
+                from brain.tts_queue import speak_reply
+                from brain.language import to_sarvam_tts_language
+
+                speak_reply(
+                    llm_res.assistant_text,
+                    language=to_sarvam_tts_language(llm_res.detected_language),
+                    wait=False,
+                )
+            except Exception as tts_exc:  # noqa: BLE001
+                logger.warning("[TTS] Failed to queue spoken reply: %s", tts_exc)
         return {
             "assistant_text": llm_res.assistant_text,
             "language": llm_res.detected_language.value,
@@ -3204,7 +3320,7 @@ def create_app(
 
                 device_name = str(msg.get("device_name") or "my_phone").strip()
                 owner_name = str(msg.get("owner_name") or "User").strip()
-                question = str(msg.get("question") or "Describe what you see.")
+                question = str(msg.get("question") or msg.get("prompt") or "Describe what you see.")
                 save_photo = bool(msg.get("save_photo", False))
                 img_b64 = str(msg.get("image_base64") or "").strip()
                 if not img_b64:
@@ -3216,13 +3332,24 @@ def create_app(
                     await websocket.send_json({"type": "error", "error": f"Invalid base64 image: {exc}"})
                     continue
 
-                result = await cam_vision.process_frame(
-                    image_bytes,
-                    question,
-                    device_name=device_name,
-                    owner_name=owner_name,
-                    save_to_project_files=save_photo,
-                )
+                try:
+                    result = await cam_vision.process_frame(
+                        image_bytes,
+                        question,
+                        device_name=device_name,
+                        owner_name=owner_name,
+                        save_to_project_files=save_photo,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "blocked": False,
+                            "error": str(exc),
+                            "temp_deleted": True,
+                        }
+                    )
+                    continue
                 if not result["ok"]:
                     await websocket.send_json(
                         {

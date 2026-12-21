@@ -38,7 +38,12 @@ async def analyze_image(
     cleaned_q = (question or "").strip() or "Explain clearly what is shown on this screen."
 
     cfg = settings or get_settings()
-    selected = (provider or cfg.vision_provider or "ollama").strip().lower()
+    if provider:
+        selected = provider.strip().lower()
+    elif cfg.gemini_api_key:
+        selected = "gemini"
+    else:
+        selected = (cfg.vision_provider or "ollama").strip().lower()
     lang = detect_language(cleaned_q)
     prompt = (
         f"Answer the user's question about this screenshot in {lang.value}. "
@@ -47,14 +52,27 @@ async def analyze_image(
     )
 
     if selected == "ollama":
-        return await _analyze_with_ollama(
-            image_bytes=image_bytes,
-            prompt=prompt,
-            cfg=cfg,
-            language=lang.value,
-            http_client=http_client,
-            timeout_seconds=timeout_seconds,
-        )
+        try:
+            return await _analyze_with_ollama(
+                image_bytes=image_bytes,
+                prompt=prompt,
+                cfg=cfg,
+                language=lang.value,
+                http_client=http_client,
+                timeout_seconds=timeout_seconds,
+            )
+        except VisionError:
+            if cfg.gemini_api_key:
+                logger.warning("Ollama vision unavailable; falling back to Gemini vision.")
+                return _analyze_with_gemini(
+                    image_bytes=image_bytes,
+                    prompt=prompt,
+                    cfg=cfg,
+                    language=lang.value,
+                    mime_type=mime_type,
+                    genai_client=genai_client,
+                )
+            raise
     if selected == "gemini":
         return _analyze_with_gemini(
             image_bytes=image_bytes,

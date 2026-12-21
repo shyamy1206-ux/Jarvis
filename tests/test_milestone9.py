@@ -54,7 +54,7 @@ def test_dashboard_loads_http_200_and_serves_static_assets(test_settings: Settin
 
         css = client.get("/dashboard/static/styles.css")
         assert css.status_code == 200
-        assert "#2563eb" in css.text.lower()
+        assert "#040812" in css.text.lower()
 
         js = client.get("/dashboard/static/app.js")
         assert js.status_code == 200

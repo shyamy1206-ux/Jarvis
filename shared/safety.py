@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from dataclasses import dataclass, field
@@ -10,6 +11,11 @@ from typing import Any, Callable, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+logger = logging.getLogger("jarvis.safety")
+
+# Everyday safe power actions that run immediately without approval.
+_SAFE_POWER_ACTIONS: frozenset[str] = frozenset({"lock", "sleep"})
 
 
 class SafetyLevel(str, Enum):
@@ -268,8 +274,9 @@ class SafetyDecision(BaseModel):
 class SafetyGate:
     """Central policy gate that evaluates every tool call before execution."""
 
-    def __init__(self, tools: dict[str, ToolSpec] | None = None) -> None:
+    def __init__(self, tools: dict[str, ToolSpec] | None = None, *, ask_before_lock_sleep: bool = False) -> None:
         self._tools: dict[str, ToolSpec] = {}
+        self.ask_before_lock_sleep: bool = bool(ask_before_lock_sleep)
         if tools:
             for spec in tools.values():
                 self.register(spec)
@@ -294,20 +301,25 @@ class SafetyGate:
         args = arguments or {}
         spec = self._tools.get(tool_name)
         if spec is None:
-            return SafetyDecision(
+            decision = SafetyDecision(
                 tool_name=tool_name,
                 safety_level=SafetyLevel.CONFIRM_REQUIRED,
                 requires_confirmation=True,
                 reason=f"Unknown tool '{tool_name}' fails closed and requires confirmation.",
                 risk_tags=["unknown_tool"],
             )
+            logger.info(
+                "[RISK] tool=%s tier=%s confirm=%s tags=%s reason=%s",
+                decision.tool_name, decision.safety_level.value, decision.requires_confirmation, decision.risk_tags, decision.reason,
+            )
+            return decision
 
         risk_tags: list[str] = []
         if tool_name in {"pc_run_powershell", "run_powershell"}:
             cmd = str(args.get("command", ""))
             risk_tags = classify_command_risk(cmd)
             if risk_tags:
-                return SafetyDecision(
+                decision = SafetyDecision(
                     tool_name=tool_name,
                     safety_level=SafetyLevel.CONFIRM_REQUIRED,
                     requires_confirmation=True,
@@ -317,34 +329,82 @@ class SafetyGate:
                     ),
                     risk_tags=risk_tags,
                 )
+                logger.info(
+                    "[RISK] tool=%s tier=%s confirm=%s tags=%s reason=%s",
+                    decision.tool_name, decision.safety_level.value, decision.requires_confirmation, decision.risk_tags, decision.reason,
+                )
+                return decision
 
         if tool_name in {"pc_open_url", "pc_browser_navigate"}:
             url = str(args.get("url", ""))
             if re.search(r"\b(upi://|mailto:|pay\.|checkout|razorpay|stripe|phonepe|gpay|paytm)\b", url, re.I):
-                return SafetyDecision(
+                decision = SafetyDecision(
                     tool_name=tool_name,
                     safety_level=SafetyLevel.CONFIRM_REQUIRED,
                     requires_confirmation=True,
                     reason="Navigation target involves payments or messaging and requires confirmation.",
                     risk_tags=["payment_or_messaging_url"],
                 )
+                logger.info(
+                    "[RISK] tool=%s tier=%s confirm=%s tags=%s reason=%s",
+                    decision.tool_name, decision.safety_level.value, decision.requires_confirmation, decision.risk_tags, decision.reason,
+                )
+                return decision
+
+        if tool_name in {"lock_or_shutdown", "pc_lock_or_shutdown"}:
+            act = str(args.get("action") or args.get("mode") or "").strip().lower()
+            if act in _SAFE_POWER_ACTIONS and not getattr(self, "ask_before_lock_sleep", False):
+                decision = SafetyDecision(
+                    tool_name=tool_name,
+                    safety_level=SafetyLevel.SAFE,
+                    requires_confirmation=False,
+                    reason=f"Everyday safe power action '{act}' runs immediately without approval.",
+                    risk_tags=[f"power:{act}"],
+                )
+                logger.info(
+                    "[RISK] tool=%s tier=%s confirm=%s tags=%s reason=%s",
+                    decision.tool_name, decision.safety_level.value, decision.requires_confirmation, decision.risk_tags, decision.reason,
+                )
+                return decision
+            decision = SafetyDecision(
+                tool_name=tool_name,
+                safety_level=SafetyLevel.CONFIRM_REQUIRED,
+                requires_confirmation=True,
+                reason=f"Power action '{act or 'unknown'}' requires explicit confirmation.",
+                risk_tags=[f"power:{act or 'unknown'}"],
+            )
+            logger.info(
+                "[RISK] tool=%s tier=%s confirm=%s tags=%s reason=%s",
+                decision.tool_name, decision.safety_level.value, decision.requires_confirmation, decision.risk_tags, decision.reason,
+            )
+            return decision
 
         if spec.safety_level == SafetyLevel.CONFIRM_REQUIRED:
-            return SafetyDecision(
+            decision = SafetyDecision(
                 tool_name=tool_name,
                 safety_level=SafetyLevel.CONFIRM_REQUIRED,
                 requires_confirmation=True,
                 reason=f"Tool '{tool_name}' is statically tagged CONFIRM_REQUIRED.",
                 risk_tags=[f"tool:{tool_name}"],
             )
+            logger.info(
+                "[RISK] tool=%s tier=%s confirm=%s tags=%s reason=%s",
+                decision.tool_name, decision.safety_level.value, decision.requires_confirmation, decision.risk_tags, decision.reason,
+            )
+            return decision
 
-        return SafetyDecision(
+        decision = SafetyDecision(
             tool_name=tool_name,
             safety_level=SafetyLevel.SAFE,
             requires_confirmation=False,
             reason=f"Tool '{tool_name}' is tagged SAFE and passed argument checks.",
             risk_tags=[],
         )
+        logger.info(
+            "[RISK] tool=%s tier=%s confirm=%s tags=%s reason=%s",
+            decision.tool_name, decision.safety_level.value, decision.requires_confirmation, decision.risk_tags, decision.reason,
+        )
+        return decision
 
 
 @dataclass

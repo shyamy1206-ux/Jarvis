@@ -226,20 +226,49 @@
 
   function renderState(stateText) {
     const s = stateText || "Idle";
-    stateBadge.textContent = s;
     const lowered = s.toLowerCase();
-    stateDot.className = "logo-dot";
-    stateBadge.className = "status-pill";
-    if (lowered.includes("listen")) stateDot.classList.add("listening");
-    else if (lowered.includes("think")) stateDot.classList.add("thinking");
-    else if (lowered.includes("speak")) stateDot.classList.add("speaking");
+    const _sbt = document.getElementById("stateBadgeText");
+    if (_sbt) {
+      _sbt.textContent = lowered.includes("offline") ? "Not Connected" : (lowered === "idle" ? "Core Online" : s);
+    } else if (stateBadge) {
+      stateBadge.textContent = s;
+    }
+    if (stateDot) stateDot.className = "logo-dot";
+    if (stateBadge) stateBadge.className = "status-pill ios-pill";
+    if (lowered.includes("listen")) { if (stateDot) stateDot.classList.add("listening"); }
+    else if (lowered.includes("think")) { if (stateDot) stateDot.classList.add("thinking"); }
+    else if (lowered.includes("speak")) { if (stateDot) stateDot.classList.add("speaking"); }
     else if (lowered.includes("offline")) {
-      stateDot.classList.add("offline");
-      stateBadge.classList.add("offline");
+      if (stateDot) stateDot.classList.add("offline");
+      if (stateBadge) stateBadge.classList.add("offline");
+    } else if (typeof window.__jarvisHideError === "function") {
+      window.__jarvisHideError();
+    }
+  }
+
+  function renderPcAgentStatus(connected) {
+    const badge = document.getElementById("pcAgentStatusBadge");
+    if (!badge) return;
+    if (connected) {
+      badge.textContent = "PC Agent: Connected";
+      badge.title = "Local Windows PC Agent is connected to Brain";
+      badge.style.color = "#82FFCA";
+      badge.style.borderColor = "rgba(34, 229, 139, 0.4)";
+      badge.style.background = "rgba(34, 229, 139, 0.12)";
+    } else {
+      badge.textContent = "PC Agent: Disconnected";
+      badge.title = "Local Windows PC Agent is offline — open Advanced Settings to reconnect";
+      badge.style.color = "#FFB0BE";
+      badge.style.borderColor = "rgba(255, 77, 106, 0.45)";
+      badge.style.background = "rgba(255, 77, 106, 0.14)";
     }
   }
 
   function renderDevices(devices) {
+    const pcConnected = Array.isArray(devices) && devices.some(
+      (d) => d && d.online && (d.device_type === "pc" || d.device_id === "pc")
+    );
+    renderPcAgentStatus(pcConnected);
     if (!devices || devices.length === 0) {
       deviceList.innerHTML = '<p class="empty-state">No devices registered yet.</p>';
       onlineCount.textContent = "0 online";
@@ -357,10 +386,16 @@
       approvalSection.hidden = true;
       approvalCount.textContent = "0";
       approvalList.innerHTML = "";
+      if (typeof window.__jarvisSetOrbOverride === "function") {
+        window.__jarvisSetOrbOverride(null);
+      }
       return;
     }
     approvalSection.hidden = false;
     approvalCount.textContent = String(approvals.length);
+    if (typeof window.__jarvisSetOrbOverride === "function") {
+      window.__jarvisSetOrbOverride(null);
+    }
     approvalList.innerHTML = approvals
       .map((a) => {
         const rem = Math.max(0, Math.round((a.expires_at_epoch || nowSec) - nowSec));
@@ -438,6 +473,8 @@
   }
 
   async function decideApproval(id, approved) {
+    approvals = (approvals || []).filter((a) => a.approval_id !== id);
+    renderApprovals();
     try {
       await fetch(`/api/dashboard/approvals/${encodeURIComponent(id)}`, {
         method: "POST",
@@ -445,8 +482,12 @@
         body: JSON.stringify({ approved }),
       });
       await loadSnapshot();
+      if (approvals.length === 0 && typeof window.__jarvisSetOrbOverride === "function") {
+        window.__jarvisSetOrbOverride(null);
+      }
     } catch (err) {
       console.error("Approval request failed:", err);
+      await loadSnapshot();
     }
   }
 
@@ -1005,6 +1046,9 @@
       const data = await resp.json();
       renderState(data.state);
       renderDevices(data.devices);
+      if (typeof data.pc_agent_connected === "boolean") {
+        renderPcAgentStatus(data.pc_agent_connected);
+      }
       approvals = data.approvals || [];
       renderApprovals();
       renderActivity(data.activity);
@@ -1319,18 +1363,61 @@
 
   commandForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const text = commandInput.value.trim();
-    if (!text) return;
+    const text = (commandInput.value || "").trim();
+    const attached = window.__jarvisAttachedImage || null;
+    if (!text && !attached) return;
+    const promptText = text || "Explain what you see clearly and concisely.";
     commandInput.value = "";
+    if (window.__jarvisClearAttachment) window.__jarvisClearAttachment();
+    if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride("thinking", "THINKING...");
+    if (window.__jarvisHideError) window.__jarvisHideError();
+
+    // Clear empty-state placeholder immediately and show optimistic user + loading bubble
+    const existingEmpty = activityFeed.querySelector(".empty-state");
+    if (existingEmpty) existingEmpty.remove();
+    const tempRow = document.createElement("div");
+    tempRow.className = "activity-item jarvis-pending-item";
+    tempRow.innerHTML = `
+      <div class="activity-user">${escapeHtml(promptText)}${attached ? " 📷" : ""}</div>
+      <div class="activity-reply is-pending">Thinking...</div>
+    `;
+    activityFeed.appendChild(tempRow);
+    activityFeed.scrollTop = activityFeed.scrollHeight;
+
     try {
-      await fetch("/api/dashboard/command", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text }),
-      });
-      await loadSnapshot();
+      if (attached) {
+        const reply = await window.__jarvisSendVision(attached.base64, promptText);
+        tempRow.querySelector(".activity-reply").className = "activity-reply";
+        tempRow.querySelector(".activity-reply").textContent = reply || "Done.";
+        activityFeed.scrollTop = activityFeed.scrollHeight;
+        if (window.__jarvisSpeakReply && reply) window.__jarvisSpeakReply(reply);
+      } else {
+        const resp = await fetch("/api/dashboard/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: promptText, session_id: "dashboard" }),
+        });
+        if (!resp.ok) {
+          throw new Error(`Server responded ${resp.status}`);
+        }
+        const data = await resp.json().catch(() => ({}));
+        await loadSnapshot();
+        tempRow.remove();
+        activityFeed.scrollTop = activityFeed.scrollHeight;
+        if (window.__jarvisSpeakReply && data && data.assistant_text) {
+          window.__jarvisSpeakReply(data.assistant_text, data.language || "en");
+        }
+      }
+      if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride(null);
     } catch (err) {
-      console.error("Command failed:", err);
+      const msg = err && err.message ? err.message : "Could not reach J.A.R.V.I.S. server.";
+      const replyEl = tempRow.querySelector(".activity-reply");
+      if (replyEl) {
+        replyEl.className = "activity-reply is-error";
+        replyEl.textContent = `Connection error: ${msg}`;
+      }
+      if (window.__jarvisShowError) window.__jarvisShowError(`Disconnected: ${msg}`);
+      if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride("offline", "Not Connected");
     }
   });
 
@@ -1861,6 +1948,10 @@
     if (storeInteractionsToggle) {
       storeInteractionsToggle.checked = s.store_interactions !== false;
     }
+    const askBeforeLockSleepEl = document.getElementById("askBeforeLockSleepToggle");
+    if (askBeforeLockSleepEl) {
+      askBeforeLockSleepEl.checked = s.ask_before_lock_sleep === true;
+    }
     if (experimentalBrowserControlToggle) {
       experimentalBrowserControlToggle.checked = s.experimental_browser_control === true;
     }
@@ -1941,6 +2032,10 @@
     }
     if (storeInteractionsToggle) {
       payload.store_interactions = Boolean(storeInteractionsToggle.checked);
+    }
+    const askBeforeLockSleepEl = document.getElementById("askBeforeLockSleepToggle");
+    if (askBeforeLockSleepEl) {
+      payload.ask_before_lock_sleep = Boolean(askBeforeLockSleepEl.checked);
     }
     if (experimentalBrowserControlToggle) {
       payload.experimental_browser_control = Boolean(experimentalBrowserControlToggle.checked);
@@ -2797,6 +2892,489 @@
     hsRefreshBtn.addEventListener("click", () => loadFlightRecorder());
   }
 
+  // --- JARVIS CORE Holographic HUD Controller (2 iOS Pill Tabs + Wireframe Face + Waveform) ---
+  const tabJarvisMain = document.getElementById("tabJarvisMain");
+  const settingsTabPanel = document.getElementById("settingsTabPanel");
+  const jarvisErrorBanner = document.getElementById("jarvisErrorBanner");
+  const jarvisErrorText = document.getElementById("jarvisErrorText");
+  const jarvisErrorSettingsBtn = document.getElementById("jarvisErrorSettingsBtn");
+  const jarvisOrbBtn = document.getElementById("jarvisOrbBtn");
+  const jarvisOrbCanvas = document.getElementById("jarvisOrbCanvas");
+  const jarvisWaveformCanvas = document.getElementById("jarvisWaveformCanvas");
+  const hudParticlesCanvas = document.getElementById("hudParticlesCanvas");
+  const orbStatusLabel = document.getElementById("orbStatusLabel");
+  const cameraAttachBtn = document.getElementById("cameraAttachBtn");
+  const cameraFileInput = document.getElementById("cameraFileInput");
+  const attachmentPreview = document.getElementById("attachmentPreview");
+  const attachmentThumb = document.getElementById("attachmentThumb");
+  const attachmentName = document.getElementById("attachmentName");
+  const attachmentRemoveBtn = document.getElementById("attachmentRemoveBtn");
+  const micOrSendBtn = document.getElementById("micOrSendBtn");
+  const micIconSvg = document.getElementById("micIconSvg");
+  const sendIconSvg = document.getElementById("sendIconSvg");
+
+  function setHudTab(tab) {
+    const showSettings = tab === "settings";
+    if (overviewView) overviewView.hidden = showSettings;
+    if (settingsTabPanel) settingsTabPanel.hidden = !showSettings;
+    if (settingsView) settingsView.hidden = false;
+    if (tabJarvisMain) {
+      tabJarvisMain.classList.toggle("active", !showSettings);
+      tabJarvisMain.setAttribute("aria-selected", String(!showSettings));
+    }
+    if (tabSettings) {
+      tabSettings.classList.toggle("active", showSettings);
+      tabSettings.setAttribute("aria-selected", String(showSettings));
+    }
+    if (showSettings) {
+      loadAppSettings();
+      loadMcpPlugins();
+      loadPairingQr(true);
+    }
+  }
+
+  if (tabJarvisMain) tabJarvisMain.addEventListener("click", () => setHudTab("jarvis"));
+  if (tabSettings) tabSettings.addEventListener("click", () => setHudTab("settings"));
+  if (tabOverview) tabOverview.addEventListener("click", () => setHudTab("jarvis"));
+  if (tabHealthSpeed) tabHealthSpeed.addEventListener("click", () => {
+    if (healthSpeedView) healthSpeedView.hidden = false;
+    loadFlightRecorder();
+  });
+  if (jarvisErrorSettingsBtn) jarvisErrorSettingsBtn.addEventListener("click", () => setHudTab("settings"));
+  if (stateBadge) stateBadge.addEventListener("click", () => setHudTab("settings"));
+
+  window.__jarvisShowError = (msg) => {
+    if (!jarvisErrorBanner || !jarvisErrorText) return;
+    jarvisErrorText.textContent = msg;
+    jarvisErrorBanner.hidden = false;
+  };
+  window.__jarvisHideError = () => {
+    if (jarvisErrorBanner) jarvisErrorBanner.hidden = true;
+  };
+
+  function syncMicOrSendIcon() {
+    const hasText = Boolean(commandInput && commandInput.value.trim().length > 0);
+    const hasImg = Boolean(window.__jarvisAttachedImage);
+    const showSend = hasText || hasImg;
+    if (micIconSvg) {
+      micIconSvg.hidden = showSend;
+      micIconSvg.style.display = showSend ? "none" : "block";
+      if (showSend) micIconSvg.setAttribute("hidden", "");
+      else micIconSvg.removeAttribute("hidden");
+    }
+    if (sendIconSvg) {
+      sendIconSvg.hidden = !showSend;
+      sendIconSvg.style.display = showSend ? "block" : "none";
+      if (showSend) sendIconSvg.removeAttribute("hidden");
+      else sendIconSvg.setAttribute("hidden", "");
+    }
+  }
+  if (commandInput) commandInput.addEventListener("input", syncMicOrSendIcon);
+
+  window.__jarvisAttachedImage = null;
+  window.__jarvisClearAttachment = () => {
+    window.__jarvisAttachedImage = null;
+    if (attachmentPreview) attachmentPreview.hidden = true;
+    if (cameraFileInput) cameraFileInput.value = "";
+    syncMicOrSendIcon();
+  };
+
+  if (cameraAttachBtn && cameraFileInput) {
+    cameraAttachBtn.addEventListener("click", () => cameraFileInput.click());
+    cameraFileInput.addEventListener("change", () => {
+      const file = cameraFileInput.files && cameraFileInput.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = String(reader.result || "");
+        const commaIdx = dataUrl.indexOf(",");
+        const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        window.__jarvisAttachedImage = { name: file.name, base64, dataUrl };
+        if (attachmentThumb) attachmentThumb.src = dataUrl;
+        if (attachmentName) attachmentName.textContent = file.name || "Photo attached";
+        if (attachmentPreview) attachmentPreview.hidden = false;
+        syncMicOrSendIcon();
+        if (commandInput) commandInput.focus();
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+  if (attachmentRemoveBtn) attachmentRemoveBtn.addEventListener("click", () => window.__jarvisClearAttachment());
+
+  window.__jarvisSendVision = (base64, promptText) => new Promise((resolve, reject) => {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${proto}://${location.host}/ws/vision`);
+    const timer = setTimeout(() => { try { ws.close(); } catch (_) {} reject(new Error("Vision request timed out.")); }, 30000);
+    ws.onopen = () => ws.send(JSON.stringify({ image_base64: base64, question: promptText, prompt: promptText }));
+    ws.onmessage = (ev) => {
+      clearTimeout(timer);
+      try {
+        const obj = JSON.parse(ev.data);
+        if (obj.type === "error") reject(new Error(obj.error || "Vision error"));
+        else resolve(obj.text || obj.reply || obj.description || String(ev.data));
+      } catch (err) { reject(err); }
+      finally { try { ws.close(1000, "Done"); } catch (_) {} }
+    };
+    ws.onerror = () => { clearTimeout(timer); reject(new Error("Vision WebSocket unavailable.")); };
+  });
+
+  // Gentle floating obsidian-cyan particles
+  if (hudParticlesCanvas && hudParticlesCanvas.getContext) {
+    const pctx = hudParticlesCanvas.getContext("2d");
+    const resizeParticles = () => {
+      hudParticlesCanvas.width = window.innerWidth;
+      hudParticlesCanvas.height = window.innerHeight;
+    };
+    resizeParticles();
+    window.addEventListener("resize", resizeParticles);
+    const dots = Array.from({ length: 36 }, () => ({
+      x: Math.random() * window.innerWidth,
+      y: Math.random() * window.innerHeight,
+      r: 0.7 + Math.random() * 1.5,
+      vx: (Math.random() - 0.5) * 0.22,
+      vy: -0.08 - Math.random() * 0.22,
+      a: 0.14 + Math.random() * 0.34,
+    }));
+    const drawParticles = () => {
+      pctx.clearRect(0, 0, hudParticlesCanvas.width, hudParticlesCanvas.height);
+      for (const d of dots) {
+        d.x += d.vx; d.y += d.vy;
+        if (d.y < -10) { d.y = hudParticlesCanvas.height + 10; d.x = Math.random() * hudParticlesCanvas.width; }
+        if (d.x < -10) d.x = hudParticlesCanvas.width + 10;
+        if (d.x > hudParticlesCanvas.width + 10) d.x = -10;
+        pctx.beginPath();
+        pctx.fillStyle = `rgba(0,217,255,${d.a.toFixed(2)})`;
+        pctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+        pctx.fill();
+      }
+      requestAnimationFrame(drawParticles);
+    };
+    requestAnimationFrame(drawParticles);
+  }
+
+  // Holographic Wireframe Face + Rotating Orbital Rings + Audio Equalizer Waveform
+  let orbOverride = null;
+  let orbOverrideCustom = null;
+  let orbPhase = 0;
+  let lastOrbMode = null;
+
+  function computeEffectiveOrbState() {
+    if (orbOverride) return orbOverride;
+    if (approvalSection && !approvalSection.hidden) return "approval";
+    const s = (stateBadge ? stateBadge.textContent : "").toLowerCase();
+    if (s.includes("listen")) return "listening";
+    if (s.includes("think")) return "thinking";
+    if (s.includes("speak")) return "speaking";
+    if (s.includes("offline") || s.includes("not connected")) return "offline";
+    return "idle";
+  }
+
+  function updateOrbStatusText(mode, custom) {
+    if (!orbStatusLabel) return;
+    if (custom) { orbStatusLabel.textContent = custom; return; }
+    orbStatusLabel.textContent =
+      mode === "listening" ? "LISTENING..." :
+      mode === "thinking" ? "THINKING..." :
+      mode === "speaking" ? "SPEAKING..." :
+      mode === "approval" ? "APPROVAL REQUIRED" :
+      mode === "offline" ? "NOT CONNECTED" :
+      "STANDBY / AWAITING INPUT";
+  }
+
+  window.__jarvisSetOrbOverride = (mode, label) => {
+    orbOverride = mode || null;
+    orbOverrideCustom = label || null;
+    const eff = computeEffectiveOrbState();
+    lastOrbMode = eff;
+    if (jarvisOrbBtn) jarvisOrbBtn.setAttribute("data-orb-state", eff);
+    updateOrbStatusText(eff, orbOverrideCustom);
+  };
+
+  if (jarvisOrbCanvas && jarvisOrbCanvas.getContext) {
+    const ctx = jarvisOrbCanvas.getContext("2d");
+    const wctx = jarvisWaveformCanvas && jarvisWaveformCanvas.getContext ? jarvisWaveformCanvas.getContext("2d") : null;
+
+    const renderCore = () => {
+      const mode = computeEffectiveOrbState();
+      if (jarvisOrbBtn) jarvisOrbBtn.setAttribute("data-orb-state", mode);
+      if (mode !== lastOrbMode && !orbOverrideCustom) {
+        lastOrbMode = mode;
+        updateOrbStatusText(mode);
+      }
+      const speed =
+        mode === "listening" ? 0.085 :
+        mode === "thinking" ? 0.115 :
+        mode === "speaking" ? 0.095 :
+        mode === "approval" ? 0.06 :
+        mode === "offline" ? 0.015 : 0.032;
+      orbPhase += speed;
+
+      const rgb = mode === "offline" ? "255,77,106" : (mode === "approval" ? "255,176,32" : "0,217,255");
+      const breathe = 1 + Math.sin(orbPhase * 1.1) * (mode === "listening" ? 0.038 : 0.016);
+
+      const W = jarvisOrbCanvas.width;
+      const H = jarvisOrbCanvas.height;
+      const cx = W / 2;
+      const cy = H / 2;
+      ctx.clearRect(0, 0, W, H);
+
+      const grad = ctx.createRadialGradient(cx, cy, 14, cx, cy, 146 * breathe);
+      grad.addColorStop(0, `rgba(${rgb},${mode === "listening" ? "0.28" : "0.16"})`);
+      grad.addColorStop(0.55, `rgba(${rgb},0.05)`);
+      grad.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 148 * breathe, 0, Math.PI * 2);
+      ctx.fill();
+
+      const drawArcRing = (r, angle, segs, lw, alpha) => {
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(angle);
+        ctx.strokeStyle = `rgba(${rgb},${alpha})`;
+        ctx.lineWidth = lw;
+        ctx.lineCap = "round";
+        for (let i = 0; i < segs; i++) {
+          const s = (i / segs) * Math.PI * 2 + 0.14;
+          const e = ((i + 1) / segs) * Math.PI * 2 - 0.22;
+          ctx.beginPath();
+          ctx.arc(0, 0, r, s, e);
+          ctx.stroke();
+        }
+        ctx.restore();
+      };
+      drawArcRing(142, orbPhase * 0.22, 4, 1.4, 0.34);
+      drawArcRing(126, -orbPhase * 0.36, 3, 2.2, 0.56);
+      drawArcRing(110, orbPhase * 0.52, 6, 1.3, 0.42);
+      drawArcRing(95, -orbPhase * 0.28, 2, 1.8, 0.65);
+
+      // Glowing cyan holographic wireframe face
+      ctx.save();
+      ctx.translate(cx, cy - 2);
+      ctx.scale(breathe, breathe);
+      ctx.strokeStyle = `rgba(${rgb},0.74)`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(0, -68);
+      ctx.bezierCurveTo(38, -68, 56, -40, 52, -4);
+      ctx.bezierCurveTo(49, 26, 34, 52, 16, 66);
+      ctx.lineTo(0, 74);
+      ctx.lineTo(-16, 66);
+      ctx.bezierCurveTo(-34, 52, -49, 26, -52, -4);
+      ctx.bezierCurveTo(-56, -40, -38, -68, 0, -68);
+      ctx.closePath();
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(${rgb},0.28)`;
+      ctx.lineWidth = 1;
+      const lines = [
+        [[-46, -24], [46, -24]],
+        [[-50, -6], [50, -6]],
+        [[-40, 20], [40, 20]],
+        [[-26, 44], [26, 44]],
+        [[0, -68], [0, 74]],
+        [[-22, -60], [-14, 60]],
+        [[22, -60], [14, 60]],
+        [[-46, -24], [0, 18]],
+        [[46, -24], [0, 18]],
+        [[-40, 20], [0, -24]],
+        [[40, 20], [0, -24]],
+      ];
+      for (const [[x1, y1], [x2, y2]] of lines) {
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+      }
+
+      const eyeGlow = 0.72 + 0.28 * Math.sin(orbPhase * 2.4);
+      const drawEye = (ex) => {
+        ctx.save();
+        ctx.shadowColor = `rgba(${rgb},0.95)`;
+        ctx.shadowBlur = mode === "listening" ? 20 : 12;
+        ctx.fillStyle = `rgba(${rgb},${eyeGlow.toFixed(2)})`;
+        ctx.beginPath();
+        ctx.moveTo(ex - 15, -11);
+        ctx.lineTo(ex + 15, -11);
+        ctx.lineTo(ex + 10, -4);
+        ctx.lineTo(ex - 10, -4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      };
+      drawEye(-21);
+      drawEye(21);
+
+      const mouthAmp = mode === "speaking" ? 5 + Math.abs(Math.sin(orbPhase * 3.8)) * 7 : (mode === "listening" ? 3.5 : 1.2);
+      ctx.strokeStyle = `rgba(${rgb},0.85)`;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-16, 36);
+      ctx.quadraticCurveTo(0, 36 + mouthAmp, 16, 36);
+      ctx.stroke();
+      ctx.restore();
+
+      // Equalizer waveform bar underneath
+      if (wctx) {
+        const ww = jarvisWaveformCanvas.width;
+        const wh = jarvisWaveformCanvas.height;
+        wctx.clearRect(0, 0, ww, wh);
+        const bars = 28;
+        const gap = ww / bars;
+        for (let i = 0; i < bars; i++) {
+          const centerFade = 1 - Math.abs((i - (bars - 1) / 2) / (bars / 2));
+          const wave = Math.abs(Math.sin(orbPhase * 2.6 + i * 0.45));
+          const ampScale =
+            mode === "speaking" ? 0.95 :
+            mode === "listening" ? 0.85 :
+            mode === "thinking" ? 0.55 : 0.2;
+          const bh = Math.max(3, (4 + wave * 20 * ampScale) * (0.35 + centerFade * 0.65));
+          const bx = i * gap + 2;
+          const by = (wh - bh) / 2;
+          wctx.fillStyle = `rgba(${rgb},${(0.32 + centerFade * 0.62).toFixed(2)})`;
+          wctx.fillRect(bx, by, gap - 4, bh);
+        }
+      }
+      requestAnimationFrame(renderCore);
+    };
+    requestAnimationFrame(renderCore);
+  }
+
+  let activeRecognition = null;
+  function toggleVoiceListen() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (activeRecognition) {
+      try { activeRecognition.stop(); } catch (_) {}
+      activeRecognition = null;
+      window.__jarvisSetOrbOverride(null);
+      return;
+    }
+    if (!SpeechRec) {
+      if (commandInput) {
+        commandInput.focus();
+        commandInput.placeholder = "Voice unavailable here — type your command...";
+      }
+      return;
+    }
+    const rec = new SpeechRec();
+    activeRecognition = rec;
+    rec.continuous = false;
+    rec.interimResults = true;
+    rec.lang = "en-IN";
+    window.__jarvisSetOrbOverride("listening", "LISTENING...");
+    let finalTranscript = "";
+    rec.onresult = (ev) => {
+      let interim = "";
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const piece = ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) finalTranscript += piece;
+        else interim += piece;
+      }
+      if (commandInput) commandInput.value = (finalTranscript + interim).trim();
+      syncMicOrSendIcon();
+    };
+    rec.onerror = (ev) => {
+      activeRecognition = null;
+      window.__jarvisSetOrbOverride(null, ev.error ? `MIC: ${ev.error.toUpperCase()}` : undefined);
+    };
+    rec.onend = () => {
+      activeRecognition = null;
+      const text = (finalTranscript || (commandInput ? commandInput.value : "")).trim();
+      window.__jarvisSetOrbOverride(null);
+      if (text && commandForm) {
+        if (commandInput) commandInput.value = text;
+        syncMicOrSendIcon();
+        commandForm.requestSubmit();
+      }
+    };
+    try { rec.start(); } catch (_) { activeRecognition = null; window.__jarvisSetOrbOverride(null); }
+  }
+
+  if (jarvisOrbBtn) jarvisOrbBtn.addEventListener("click", toggleVoiceListen);
+  if (micOrSendBtn) {
+    micOrSendBtn.addEventListener("click", () => {
+      const hasText = Boolean(commandInput && commandInput.value.trim().length > 0);
+      const hasImg = Boolean(window.__jarvisAttachedImage);
+      if (hasText || hasImg) {
+        if (commandForm) commandForm.requestSubmit();
+      } else {
+        toggleVoiceListen();
+      }
+    });
+  }
+
+  const reconnectPcAgentBtn = document.getElementById("reconnectPcAgentBtn");
+  const pcAgentReconnectHint = document.getElementById("pcAgentReconnectHint");
+  if (reconnectPcAgentBtn) {
+    reconnectPcAgentBtn.addEventListener("click", async () => {
+      reconnectPcAgentBtn.disabled = true;
+      if (pcAgentReconnectHint) {
+        pcAgentReconnectHint.hidden = false;
+        pcAgentReconnectHint.textContent = "Reconnecting local PC Agent…";
+      }
+      try {
+        const resp = await fetch("/api/dashboard/pc-agent/reconnect", { method: "POST" });
+        const data = await resp.json().catch(() => ({}));
+        if (pcAgentReconnectHint) {
+          pcAgentReconnectHint.hidden = false;
+          pcAgentReconnectHint.textContent = data.message || "Reconnect requested.";
+        }
+        setTimeout(() => { loadSnapshot(); }, 1200);
+      } catch (err) {
+        if (pcAgentReconnectHint) {
+          pcAgentReconnectHint.hidden = false;
+          pcAgentReconnectHint.textContent = "Reconnect request failed. Check Brain server logs.";
+        }
+      } finally {
+        reconnectPcAgentBtn.disabled = false;
+      }
+    });
+  }
+
+  // Compact header Mute/Unmute toggle (default Unmuted) + Web Speech API fallback + speaking animation
+  let jarvisMuted = false;
+  const muteToggleBtn = document.getElementById("muteToggleBtn");
+  const speakerOnSvg = document.getElementById("speakerOnSvg");
+  const speakerOffSvg = document.getElementById("speakerOffSvg");
+  function syncMuteIcon() {
+    if (speakerOnSvg) speakerOnSvg.hidden = jarvisMuted;
+    if (speakerOffSvg) speakerOffSvg.hidden = !jarvisMuted;
+    if (muteToggleBtn) {
+      muteToggleBtn.setAttribute("aria-pressed", jarvisMuted ? "true" : "false");
+      muteToggleBtn.title = jarvisMuted ? "Voice replies MUTED — click to Unmute" : "Voice replies ON — click to Mute";
+      muteToggleBtn.style.opacity = jarvisMuted ? "0.55" : "1";
+    }
+  }
+  if (muteToggleBtn) {
+    muteToggleBtn.addEventListener("click", () => {
+      jarvisMuted = !jarvisMuted;
+      syncMuteIcon();
+      if (jarvisMuted && "speechSynthesis" in window) {
+        try { window.speechSynthesis.cancel(); } catch (_) {}
+      }
+      fetch("/api/dashboard/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ quiet_mode: jarvisMuted }),
+      }).catch(() => {});
+    });
+    syncMuteIcon();
+  }
+  window.__jarvisSpeakReply = (text, lang) => {
+    const clean = String(text || "").trim();
+    if (!clean || jarvisMuted) return;
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(clean);
+        const l = String(lang || "").toLowerCase();
+        utter.lang = l === "mr" ? "mr-IN" : (l === "hi" ? "hi-IN" : "en-IN");
+        utter.onstart = () => { if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride("speaking", "SPEAKING..."); };
+        utter.onend = () => { if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride(null); };
+        utter.onerror = () => { if (window.__jarvisSetOrbOverride) window.__jarvisSetOrbOverride(null); };
+        window.speechSynthesis.speak(utter);
+      } catch (_) {}
+    }
+  };
+
+  syncMicOrSendIcon();
   loadSnapshot();
   loadPairingQr(false);
   connectWebSocket();

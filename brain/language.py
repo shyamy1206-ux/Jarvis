@@ -8,6 +8,13 @@ from shared.protocol import LanguageCode
 
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _LATIN_RE = re.compile(r"[A-Za-z]")
+_CURRENT_TIME_RE = re.compile(
+    r"\b(?:what(?:'s| is)?(?: the)?(?: current)? time(?: is it)?|"
+    r"current time|time now|what is the time|"
+    r"aaj(?:cha| cha)? time kay ahe|"
+    r"(?:atta|sadhya) kiti vajle|kiti vajle|time kay ahe)\b",
+    re.IGNORECASE,
+)
 
 # High-signal Marathi Devanagari markers
 _MARATHI_DEV_MARKERS = {
@@ -119,6 +126,12 @@ def detect_language(text: str, sarvam_language_code: str | None = None) -> Langu
         return LanguageCode.HINGLISH
 
     return LanguageCode.EN
+
+
+def is_current_time_query(text: str) -> bool:
+    """Recognize simple current-time questions that can be answered locally."""
+    normalized = re.sub(r"\s+", " ", (text or "").strip())
+    return bool(normalized and _CURRENT_TIME_RE.search(normalized))
 
 
 def _hint_to_language(code: str | None) -> LanguageCode:

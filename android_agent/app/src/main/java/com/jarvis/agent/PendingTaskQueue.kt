@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-const val STATUS_QUEUED_PC_ASLEEP = "Queued — will run when PC wakes"
+const val STATUS_QUEUED_PC_ASLEEP = "PC offline — will run when your laptop wakes up"
 
 data class PendingTaskItem(
     val id: Long,
@@ -214,10 +214,86 @@ class PendingTaskQueueManager(
             "http 504"
         )
 
+        private val PC_CONTROL_VERBS = listOf(
+            "open ", "launch ", "start ", "close ", "quit ", "kill ",
+            "lock", "sleep", "hibernate", "shutdown", "shut down", "restart", "reboot",
+            "type ", "press ", "click ", "scroll ", "screenshot", "screen shot",
+            "volume", "mute", "unmute", "brightness", "run ", "execute ",
+            "notepad", "vs code", "vscode", "chrome", "terminal", "powershell", "cmd",
+            "explorer", "file manager", "calculator", "spotify", "task manager"
+        )
+
+        private val PC_TARGET_HINTS = listOf(
+            "laptop", "pc", "computer", "desktop", "windows", "notepad",
+            "vs code", "vscode", "powershell", "cmd", "task manager",
+            "lock", "sleep", "hibernate", "shutdown", "shut down", "restart", "reboot",
+            "screenshot", "screen shot"
+        )
+
+        private val NO_PC_AGENT_HINTS = listOf(
+            "no pc agent",
+            "pc agent is offline",
+            "pc agent offline",
+            "pc is offline",
+            "pc is asleep",
+            "laptop is offline",
+            "laptop is asleep",
+            "no desktop agent",
+            "device 'pc' is not connected",
+            "device pc is not connected"
+        )
+
         fun isPcUnreachableError(error: String?): Boolean {
             val lowered = error?.trim()?.lowercase().orEmpty()
             if (lowered.isBlank()) return false
             return OFFLINE_ERROR_HINTS.any { lowered.contains(it) }
+        }
+
+        /**
+         * Returns true only for explicit PC-control requests (never for greetings or general chat).
+         */
+        fun isExplicitPcControlCommand(text: String?): Boolean {
+            val lowered = text?.trim()?.lowercase().orEmpty()
+            if (lowered.isBlank()) return false
+            val hasVerb = PC_CONTROL_VERBS.any { lowered.contains(it) }
+            val hasPcTarget = PC_TARGET_HINTS.any { lowered.contains(it) }
+            return hasVerb && hasPcTarget
+        }
+
+        /**
+         * Returns true when the Brain responded successfully but reported no PC agent online.
+         */
+        fun isNoPcAgentOnlineReply(text: String?): Boolean {
+            val lowered = text?.trim()?.lowercase().orEmpty()
+            if (lowered.isBlank()) return false
+            return NO_PC_AGENT_HINTS.any { lowered.contains(it) }
+        }
+
+        /**
+         * Converts raw OkHttp / HTTP failure strings into clear plain-English explanations.
+         */
+        fun describeUnreachableReason(error: String?): String {
+            val raw = error?.trim().orEmpty()
+            val lowered = raw.lowercase()
+            return when {
+                lowered.contains("http 401") || lowered.contains("http 403") || lowered.contains("unauthorized") ->
+                    "Wrong Auth Token in Settings"
+                lowered.contains("unable to resolve host") || lowered.contains("unknownhost") ->
+                    "Laptop unreachable — check Server URL & Tailscale"
+                lowered.contains("connection refused") ->
+                    "Laptop refused connection — make sure JARVIS Brain is running"
+                lowered.contains("timeout") || lowered.contains("timed out") ->
+                    "Laptop unreachable (timed out) — check Settings & Tailscale"
+                lowered.contains("failed to connect") || lowered.contains("no route to host") ||
+                    lowered.contains("network") || lowered.contains("socket") || lowered.contains("unreachable") ->
+                    "Laptop unreachable — check Settings & Tailscale"
+                lowered.contains("http 502") || lowered.contains("http 503") || lowered.contains("http 504") ->
+                    "JARVIS Brain is unavailable right now — try again in a moment"
+                raw.isBlank() ->
+                    "Laptop unreachable — check Settings & Tailscale"
+                else ->
+                    "Could not reach laptop: $raw"
+            }
         }
     }
 

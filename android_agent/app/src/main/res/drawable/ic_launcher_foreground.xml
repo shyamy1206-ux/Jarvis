@@ -4,50 +4,65 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Subtle translucent guide ring -->
-    <path
-        android:fillColor="#00000000"
-        android:pathData="M54,28 A26,26 0 1,1 53.99,28 Z"
-        android:strokeAlpha="0.45"
-        android:strokeColor="#DBEAFE"
-        android:strokeWidth="2.0" />
 
-    <!-- Upper orbital arc -->
+    <!-- Subtle outer holographic halo ring -->
     <path
         android:fillColor="#00000000"
-        android:pathData="M31.04,41.78 A26,26 0 0,1 76.96,41.78"
-        android:strokeColor="#FFFFFF"
+        android:pathData="M54,22 A32,32 0 1,1 53.99,22 Z"
+        android:strokeAlpha="0.28"
+        android:strokeColor="#00D9FF"
+        android:strokeWidth="1.8" />
+
+    <!-- Segmented Arc-Reactor outer arcs (cyan) -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M30,36 A30,30 0 0,1 78,36"
+        android:strokeColor="#00D9FF"
         android:strokeLineCap="round"
-        android:strokeWidth="4.6" />
-
-    <!-- Lower orbital arc -->
+        android:strokeWidth="3.6" />
     <path
         android:fillColor="#00000000"
-        android:pathData="M76.96,66.22 A26,26 0 0,1 31.04,66.22"
-        android:strokeColor="#FFFFFF"
+        android:pathData="M78,72 A30,30 0 0,1 30,72"
+        android:strokeColor="#00D9FF"
         android:strokeLineCap="round"
-        android:strokeWidth="4.6" />
+        android:strokeWidth="3.6" />
 
-    <!-- Left and right horizontal nodes -->
+    <!-- Side stabilizer ticks -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M28,54 m-3.0,0 a3.0,3.0 0 1,0 6.0,0 a3.0,3.0 0 1,0 -6.0,0" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M80,54 m-3.0,0 a3.0,3.0 0 1,0 6.0,0 a3.0,3.0 0 1,0 -6.0,0" />
+        android:fillColor="#00000000"
+        android:pathData="M21,54 L29,54 M79,54 L87,54 M54,21 L54,28 M54,80 L54,87"
+        android:strokeColor="#00D9FF"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.8" />
 
-    <!-- Inner white ring -->
+    <!-- Middle precision ring -->
     <path
-        android:fillColor="#FFFFFF"
+        android:fillColor="#00000000"
+        android:pathData="M54,34 A20,20 0 1,1 53.99,34 Z"
+        android:strokeAlpha="0.85"
+        android:strokeColor="#64ECFF"
+        android:strokeWidth="2.6" />
+
+    <!-- Warm-accented subtle inner arc -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43,43 A15.5,15.5 0 0,1 65,43"
+        android:strokeAlpha="0.72"
+        android:strokeColor="#FFB020"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.8" />
+
+    <!-- Glowing cyan core iris -->
+    <path
+        android:fillColor="#00D9FF"
+        android:fillAlpha="0.28"
         android:pathData="M54,54 m-14.5,0 a14.5,14.5 0 1,0 29.0,0 a14.5,14.5 0 1,0 -29.0,0" />
-
-    <!-- Blue core iris -->
     <path
-        android:fillColor="#2563EB"
-        android:pathData="M54,54 m-8.2,0 a8.2,8.2 0 1,0 16.4,0 a8.2,8.2 0 1,0 -16.4,0" />
+        android:fillColor="#00D9FF"
+        android:pathData="M54,54 m-9.0,0 a9.0,9.0 0 1,0 18.0,0 a9.0,9.0 0 1,0 -18.0,0" />
 
-    <!-- Center white core dot -->
+    <!-- Bright white-cyan reactor heart -->
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,54 m-3.6,0 a3.6,3.6 0 1,0 7.2,0 a3.6,3.6 0 1,0 -7.2,0" />
+        android:fillColor="#E8FCFF"
+        android:pathData="M54,54 m-4.8,0 a4.8,4.8 0 1,0 9.6,0 a4.8,4.8 0 1,0 -9.6,0" />
 </vector>

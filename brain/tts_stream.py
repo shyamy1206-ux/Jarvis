@@ -15,7 +15,7 @@ from shared.protocol import LanguageCode
 logger = logging.getLogger(__name__)
 
 SARVAM_STREAM_MODEL = "bulbul:v4-flash"
-DEFAULT_V4_FLASH_SPEAKER = "shubh_enhi_ads"
+DEFAULT_V4_FLASH_SPEAKER = "roopa_hi_companion"
 
 # Legacy short speaker names valid only on older v2/v3 endpoints — NEVER send these to bulbul:v4-flash.
 LEGACY_V2_V3_SPEAKERS: frozenset[str] = frozenset(
@@ -75,7 +75,7 @@ def is_valid_v4_flash_speaker(speaker: str | None) -> bool:
         return False
     if cleaned in LEGACY_V2_V3_SPEAKERS:
         return False
-    # v4-flash persona IDs use descriptive underscore-qualified identifiers (e.g. shubh_enhi_ads)
+    # v4-flash persona IDs use descriptive underscore-qualified identifiers (e.g. roopa_hi_companion)
     return "_" in cleaned and len(cleaned) >= 6
 
 
@@ -85,7 +85,7 @@ def resolve_v4_flash_speaker(
     default: str = DEFAULT_V4_FLASH_SPEAKER,
 ) -> str:
     """Return a safe ``bulbul:v4-flash`` persona speaker ID, rejecting legacy short names."""
-    candidate = (speaker or "").strip()
+    candidate = (speaker or "").strip().lower()
     if is_valid_v4_flash_speaker(candidate):
         return candidate
     if candidate:

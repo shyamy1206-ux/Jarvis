@@ -1,6 +1,7 @@
 package com.jarvis.agent
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -8,6 +9,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -16,61 +18,62 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCodeScanner
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Send
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,55 +81,77 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
-enum class JarvisTab(val label: String, val icon: ImageVector) {
-    HOME("Voice", Icons.Rounded.GraphicEq),
-    APPROVALS("Approvals", Icons.Rounded.CheckCircle),
-    CAMERA("Camera", Icons.Rounded.CameraAlt),
-    SETTINGS("Settings", Icons.Rounded.Settings)
-}
+// Kept for launch-intent compatibility with MainActivity
+enum class JarvisTab { HOME, APPROVALS, CAMERA, SETTINGS }
 
 enum class VoiceOrbMode { IDLE, LISTENING, THINKING, SPEAKING, PAUSED }
 
-private val JarvisBluePrimary = Color(0xFF2563EB)
-private val JarvisBlueDark = Color(0xFF1D4ED8)
-private val JarvisBlueLight = Color(0xFF60A5FA)
-private val JarvisBlueSoft = Color(0xFFEFF6FF)
-private val JarvisBg = Color(0xFFF4F7FB)
-private val JarvisTextDark = Color(0xFF0F172A)
-private val JarvisTextMuted = Color(0xFF64748B)
-private val JarvisSuccess = Color(0xFF16A34A)
-private val JarvisDanger = Color(0xFFDC2626)
+// JARVIS CORE Obsidian & iOS Frosted-Glass Palette
+private val HudBg = Color(0xFF040812)
+private val HudGlass = Color(0xB80A1428)
+private val HudGlassStrong = Color(0xDD0B162C)
+private val HudHairline = Color(0x1EFFFFFF)
+private val HudCyan = Color(0xFF00D9FF)
+private val HudCyanSoft = Color(0x2200D9FF)
+private val HudCyanBorder = Color(0x4D00D9FF)
+private val HudAmber = Color(0xFFFFB020)
+private val HudAmberBorder = Color(0x73FFB020)
+private val HudGreen = Color(0xFF22E58B)
+private val HudDanger = Color(0xFFFF4D6A)
+private val HudText = Color(0xFFEAF4FF)
+private val HudMuted = Color(0xFF8AA3C4)
 
-private val JarvisColorScheme = lightColorScheme(
-    primary = JarvisBluePrimary,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFDBEAFE),
-    onPrimaryContainer = JarvisBlueDark,
-    secondary = Color(0xFF3B82F6),
-    onSecondary = Color.White,
-    background = JarvisBg,
-    onBackground = JarvisTextDark,
-    surface = Color.White,
-    onSurface = JarvisTextDark,
-    surfaceVariant = Color(0xFFF8FAFC),
-    onSurfaceVariant = JarvisTextMuted,
-    outline = Color(0xFFCBD5E1)
+private val JarvisColorScheme = darkColorScheme(
+    primary = HudCyan,
+    onPrimary = Color(0xFF031122),
+    primaryContainer = Color(0xFF0A2A4A),
+    onPrimaryContainer = HudCyan,
+    secondary = HudAmber,
+    onSecondary = Color(0xFF1F1200),
+    background = HudBg,
+    onBackground = HudText,
+    surface = HudGlass,
+    onSurface = HudText,
+    surfaceVariant = Color(0xFF0D1B36),
+    onSurfaceVariant = HudMuted,
+    outline = HudCyanBorder,
+    error = HudDanger
+)
+
+private val JarvisTypography = Typography(
+    displayLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.Bold),
+    headlineMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold, fontSize = 20.sp),
+    titleMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold, fontSize = 15.sp),
+    bodyLarge = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 15.sp, lineHeight = 22.sp),
+    bodyMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 14.sp, lineHeight = 20.sp),
+    bodySmall = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 12.sp, lineHeight = 16.sp),
+    labelMedium = TextStyle(fontFamily = FontFamily.SansSerif, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
 )
 
 data class ChatMessage(
@@ -166,11 +191,140 @@ data class JarvisMainUiState(
     val accessibilityEnabled: Boolean = false,
     val notificationShieldEnabled: Boolean = false,
     val offlineBrainPreferred: Boolean = false,
+    val alwaysSpeakReplies: Boolean = true,
+    val quietMode: Boolean = false,
+    val askBeforeLockSleep: Boolean = false,
     val isTestingConnection: Boolean = false,
     val connectionTestStatus: String? = null,
     val connectionTestOk: Boolean? = null,
-    val showQrScanner: Boolean = false
+    val showQrScanner: Boolean = false,
+    val pptShareState: PptShareCardState? = null
 )
+
+@Composable
+private fun PptReadyToShareOverlay(
+    ppt: PptShareCardState,
+    onShare: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val accentBlue = Color(0xFF0B57D0)
+    val darkNavy = Color(0xFF0A2540)
+    val mutedSlate = Color(0xFF475569)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0x99020814))
+            .clickable(onClick = onCancel)
+            .padding(horizontal = 24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 400.dp)
+                .clickable(enabled = false) {},
+            shape = RoundedCornerShape(20.dp),
+            color = Color.White,
+            shadowElevation = 12.dp
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .background(accentBlue)
+                )
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Text(
+                        text = "READY TO SHARE",
+                        color = accentBlue,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.2.sp
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = ppt.title,
+                        color = darkNavy,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    val metaParts = buildList {
+                        if (ppt.slideCount != null && ppt.slideCount > 0) {
+                            add("${ppt.slideCount} slides")
+                        }
+                        add("PowerPoint (.pptx)")
+                        if (!ppt.recipientHint.isNullOrBlank()) {
+                            add("For ${ppt.recipientHint}")
+                        }
+                    }
+                    Text(
+                        text = metaParts.joinToString(" • "),
+                        color = mutedSlate,
+                        fontSize = 13.sp
+                    )
+
+                    if (ppt.isDownloading) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = accentBlue,
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                text = "Downloading deck over Tailscale…",
+                                color = mutedSlate,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+
+                    if (!ppt.error.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = ppt.error,
+                            color = Color(0xFFB91C1C),
+                            fontSize = 13.sp
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onCancel,
+                            modifier = Modifier.weight(1f),
+                            border = BorderStroke(1.dp, Color(0xFFCBD5E1))
+                        ) {
+                            Text(text = "Cancel", color = darkNavy)
+                        }
+                        Button(
+                            onClick = onShare,
+                            enabled = !ppt.isDownloading && ppt.localFile != null,
+                            modifier = Modifier.weight(1.4f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = accentBlue,
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Text(text = "Share to WhatsApp", maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun JarvisCompanionApp(
@@ -185,6 +339,8 @@ fun JarvisCompanionApp(
     onToggleMeetingScribe: () -> Unit,
     onSystemCheck: () -> Unit,
     onShowJarvisCapture: () -> Unit,
+    onPickPhoto: () -> Unit = {},
+    onClearCapturedPhoto: () -> Unit = {},
     onVisionQuestionChange: (String) -> Unit,
     onAskVision: () -> Unit,
     onToggleLiveCoach: () -> Unit = {},
@@ -205,12 +361,35 @@ fun JarvisCompanionApp(
     onOpenAccessibilitySettings: () -> Unit,
     onOpenNotificationSettings: () -> Unit,
     onToggleOfflineBrain: (Boolean) -> Unit,
+    onToggleAlwaysSpeak: (Boolean) -> Unit = {},
+    onToggleQuietMode: (Boolean) -> Unit = {},
+    onToggleAskBeforeLockSleep: (Boolean) -> Unit = {},
     onLoadLocalModel: () -> Unit,
     onRefreshHybridMode: () -> Unit,
     onSyncNotes: () -> Unit,
-    onOpenHudSimulator: () -> Unit
+    onOpenHudSimulator: () -> Unit,
+    onSharePptToWhatsApp: () -> Unit = {},
+    onDismissPptShare: () -> Unit = {}
 ) {
-    MaterialTheme(colorScheme = JarvisColorScheme) {
+    // Strictly 2 tabs: 0 = JARVIS, 1 = Settings
+    var activeTab by remember { mutableStateOf(0) }
+
+    val isConnected = state.connectionState.isConnected || (state.connectionTestOk == true)
+    val isWakingCloud = state.isTestingConnection && state.connectionTestOk == null
+    val statusText = when {
+        isConnected -> "Core Online"
+        isWakingCloud -> "Waking…"
+        state.offlineBrainPreferred -> "Offline Mode"
+        else -> "Not Connected"
+    }
+    val statusColor = when {
+        isConnected -> HudGreen
+        isWakingCloud -> HudCyan
+        state.offlineBrainPreferred -> HudAmber
+        else -> HudDanger
+    }
+
+    MaterialTheme(colorScheme = JarvisColorScheme, typography = JarvisTypography) {
         if (state.showQrScanner) {
             PairingQrScannerScreen(
                 onQrDecoded = onQrDecoded,
@@ -219,89 +398,163 @@ fun JarvisCompanionApp(
             return@MaterialTheme
         }
 
-        Scaffold(
-            containerColor = JarvisBg,
-            contentWindowInsets = WindowInsets.safeDrawing,
-            bottomBar = {
-                NavigationBar(containerColor = Color.White, tonalElevation = 2.dp) {
-                    JarvisTab.entries.forEach { tab ->
-                        val selected = state.selectedTab == tab
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { onSelectTab(tab) },
-                            icon = { Icon(tab.icon, contentDescription = tab.label) },
-                            label = {
-                                val badge = if (tab == JarvisTab.APPROVALS && state.pendingApprovals.isNotEmpty()) {
-                                    " (${state.pendingApprovals.size})"
-                                } else ""
-                                Text(tab.label + badge, fontSize = 11.sp)
-                            },
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = JarvisBluePrimary,
-                                selectedTextColor = JarvisBluePrimary,
-                                indicatorColor = Color(0xFFDBEAFE),
-                                unselectedIconColor = JarvisTextMuted,
-                                unselectedTextColor = JarvisTextMuted
-                            )
-                        )
-                    }
-                }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color(0xFF061124), HudBg, Color(0xFF02050C))
+                    )
+                )
+        ) {
+            FloatingParticlesLayer()
+
+            state.pptShareState?.let { ppt ->
+                PptReadyToShareOverlay(
+                    ppt = ppt,
+                    onShare = onSharePptToWhatsApp,
+                    onCancel = onDismissPptShare
+                )
             }
-        ) { innerPadding ->
-            Box(
+
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding)
+                    .safeDrawingPadding()
+                    .imePadding()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
             ) {
-                when (state.selectedTab) {
-                    JarvisTab.HOME -> HomeVoiceTab(
+                // 1. Minimal Top Header (Diamond + JARVIS CORE | iOS Frosted Status Pill)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .rotate(45f)
+                                .background(HudCyan, RoundedCornerShape(2.dp))
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = "JARVIS CORE",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 3.5.sp
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (state.quietMode) HudDanger.copy(alpha = 0.14f) else HudCyanSoft,
+                            border = BorderStroke(1.dp, if (state.quietMode) HudDanger.copy(alpha = 0.42f) else HudCyanBorder),
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .clickable { onToggleQuietMode(!state.quietMode) }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (state.quietMode) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                                    contentDescription = if (state.quietMode) "Unmute voice replies" else "Mute voice replies",
+                                    tint = if (state.quietMode) HudDanger else HudCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = statusColor.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, statusColor.copy(alpha = 0.42f)),
+                            modifier = Modifier.clickable {
+                                if (!isConnected) activeTab = 1
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(statusColor)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = statusText,
+                                    color = statusColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 2. Floating iOS 2-Pill Tab Switcher (ONLY JARVIS and Settings)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = HudGlass,
+                        border = BorderStroke(1.dp, HudHairline)
+                    ) {
+                        Row(modifier = Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            IosPillTab(label = "JARVIS", selected = activeTab == 0) { activeTab = 0 }
+                            IosPillTab(label = "Settings", selected = activeTab == 1) { activeTab = 1 }
+                        }
+                    }
+                }
+
+                if (activeTab == 0) {
+                    JarvisCoreMainTab(
                         state = state,
+                        isConnected = isConnected,
+                        onOpenSettings = { activeTab = 1 },
                         onPushToTalk = onPushToTalk,
                         onSendPrompt = onSendPrompt,
-                        onTogglePauseService = onTogglePauseService,
-                        onOpenSetup = { onSelectTab(JarvisTab.SETTINGS) },
-                        onReplayPendingTasks = onReplayPendingTasks,
-                        onRemovePendingTask = onRemovePendingTask,
-                        onClearPendingTasks = onClearPendingTasks
-                    )
-                    JarvisTab.APPROVALS -> ApprovalsActionsTab(
-                        state = state,
-                        onRefreshApprovals = onRefreshApprovals,
                         onResolveApproval = onResolveApproval,
+                        onCapturePhoto = onShowJarvisCapture,
+                        onPickPhoto = onPickPhoto,
+                        onClearCapturedPhoto = onClearCapturedPhoto,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else {
+                    JarvisIosSettingsTab(
+                        state = state,
+                        isConnected = isConnected,
+                        onOpenQrScanner = onOpenQrScanner,
+                        onUpdateConnectionConfig = onUpdateConnectionConfig,
+                        onConnectService = onConnectService,
+                        onDisconnectService = onDisconnectService,
+                        onTestConnection = onTestConnection,
+                        onToggleOfflineBrain = onToggleOfflineBrain,
+                        onToggleAlwaysSpeak = onToggleAlwaysSpeak,
+                        onToggleQuietMode = onToggleQuietMode,
+                        onToggleAskBeforeLockSleep = onToggleAskBeforeLockSleep,
+                        onLoadLocalModel = onLoadLocalModel,
+                        onRefreshHybridMode = onRefreshHybridMode,
+                        onSyncNotes = onSyncNotes,
                         onWakeLaptop = onWakeLaptop,
                         onToggleMeetingScribe = onToggleMeetingScribe,
                         onSystemCheck = onSystemCheck,
                         onReplayPendingTasks = onReplayPendingTasks,
-                        onRemovePendingTask = onRemovePendingTask,
-                        onClearPendingTasks = onClearPendingTasks
-                    )
-                    JarvisTab.CAMERA -> CameraEyesTab(
-                        state = state,
-                        onOpenSetup = { onSelectTab(JarvisTab.SETTINGS) },
-                        onCapturePhoto = onShowJarvisCapture,
-                        onQuestionChange = onVisionQuestionChange,
-                        onAskVision = onAskVision,
-                        onToggleLiveCoach = onToggleLiveCoach,
-                        onLiveCoachFrame = onLiveCoachFrame,
-                        onLiveCoachBargeIn = onLiveCoachBargeIn
-                    )
-                    JarvisTab.SETTINGS -> SettingsPairingTab(
-                        state = state,
-                        onOpenQrScanner = onOpenQrScanner,
-                        onSaveConfig = onUpdateConnectionConfig,
-                        onUpdateLiveModel = onUpdateLiveModel,
-                        onConnect = onConnectService,
-                        onDisconnect = onDisconnectService,
-                        onTestConnection = onTestConnection,
-                        onOpenAccessibility = onOpenAccessibilitySettings,
-                        onOpenNotifications = onOpenNotificationSettings,
-                        onToggleOfflineBrain = onToggleOfflineBrain,
-                        onLoadLocalModel = onLoadLocalModel,
-                        onRefreshHybridMode = onRefreshHybridMode,
-                        onSyncNotes = onSyncNotes,
-                        onSendPrompt = onSendPrompt,
-                        onCancelReply = onCancelReply,
-                        onOpenHudSimulator = onOpenHudSimulator
+                        onClearPendingTasks = onClearPendingTasks,
+                        onOpenHudSimulator = onOpenHudSimulator,
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
@@ -310,362 +563,397 @@ fun JarvisCompanionApp(
 }
 
 @Composable
-private fun NotConnectedBanner(onClick: () -> Unit) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFFFEF2F2))
-            .border(1.dp, Color(0xFFFECACA), RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+private fun IosPillTab(label: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) Color(0x3800D9FF) else Color.Transparent,
+        border = if (selected) BorderStroke(1.dp, HudCyanBorder) else null,
+        modifier = Modifier.clickable(onClick = onClick)
     ) {
-        Icon(
-            imageVector = Icons.Rounded.LinkOff,
-            contentDescription = null,
-            tint = JarvisDanger,
-            modifier = Modifier.size(18.dp)
-        )
         Text(
-            text = "Not connected to laptop — Tap to set up",
+            text = label,
+            color = if (selected) Color.White else HudMuted,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
-            color = Color(0xFF991B1B),
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.padding(horizontal = 28.dp, vertical = 7.dp),
+            maxLines = 1
         )
-    }
-}
-
-private fun formatLanguageBadge(rawCode: String): String {
-    return when (rawCode.trim().lowercase()) {
-        "mr", "mr-in", "marathi" -> "MR • मराठी"
-        "hi", "hi-in", "hindi" -> "HI • हिंदी"
-        "en", "en-in", "en-us", "english" -> "EN"
-        "hinglish", "en-hi", "hi-en" -> "HI • EN"
-        "marathish", "en-mr", "mr-en" -> "MR • EN"
-        "" -> "EN • MR • HI"
-        else -> rawCode.trim().uppercase()
     }
 }
 
 @Composable
-private fun HomeVoiceTab(
+private fun FloatingParticlesLayer() {
+    val inf = rememberInfiniteTransition(label = "particles")
+    val phase by inf.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(18000, easing = LinearEasing)),
+        label = "pPhase"
+    )
+    val seeds = remember {
+        List(26) { i ->
+            Triple(((i * 73) % 100) / 100f, ((i * 41) % 100) / 100f, 1.4f + (i % 3) * 0.9f)
+        }
+    }
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        seeds.forEachIndexed { idx, (sx, sy, r) ->
+            val x = sx * size.width + sin((phase * 2 * PI + idx).toDouble()).toFloat() * 14f
+            val y = ((sy - phase + 1f) % 1f) * size.height
+            drawCircle(
+                color = HudCyan.copy(alpha = 0.16f + (idx % 4) * 0.05f),
+                radius = r,
+                center = Offset(x, y)
+            )
+        }
+    }
+}
+
+@Composable
+private fun JarvisCoreMainTab(
     state: JarvisMainUiState,
+    isConnected: Boolean,
+    onOpenSettings: () -> Unit,
     onPushToTalk: () -> Unit,
     onSendPrompt: (String) -> Unit,
-    onTogglePauseService: () -> Unit,
-    onOpenSetup: () -> Unit,
-    onReplayPendingTasks: () -> Unit,
-    onRemovePendingTask: (Long) -> Unit,
-    onClearPendingTasks: () -> Unit
+    onResolveApproval: (String, Boolean) -> Unit,
+    onCapturePhoto: () -> Unit,
+    onPickPhoto: () -> Unit,
+    onClearCapturedPhoto: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    var typedPrompt by remember { mutableStateOf("") }
-    val pcLinked = state.connectionState.isConnected || state.hybridState.isOnline
-    val isPaired = state.serverUrl.isNotBlank() && state.authToken.isNotBlank()
-    val badgeLabel = when {
-        state.connectionState.isPaused -> "Paused"
-        state.offlineBrainPreferred && state.activeModelPath != null -> "Offline Brain"
-        pcLinked -> "Connected"
-        else -> "Not Connected"
-    }
-    val badgeBg = when {
-        state.connectionState.isPaused -> Color(0xFFF1F5F9)
-        state.offlineBrainPreferred && state.activeModelPath != null -> Color(0xFFDBEAFE)
-        pcLinked -> Color(0xFFDCFCE7)
-        else -> Color(0xFFFEE2E2)
-    }
-    val badgeDot = when {
-        state.connectionState.isPaused -> Color(0xFF94A3B8)
-        state.offlineBrainPreferred && state.activeModelPath != null -> JarvisBluePrimary
-        pcLinked -> JarvisSuccess
-        else -> JarvisDanger
-    }
-    val badgeFg = when {
-        state.connectionState.isPaused -> Color(0xFF475569)
-        state.offlineBrainPreferred && state.activeModelPath != null -> JarvisBlueDark
-        pcLinked -> Color(0xFF166534)
-        else -> Color(0xFF991B1B)
+    var draftText by remember { mutableStateOf("") }
+    var showPhotoMenu by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    val effectiveMode = when {
+        state.pendingApprovals.isNotEmpty() -> VoiceOrbMode.SPEAKING
+        state.isSendingPrompt || state.isVisionLoading -> VoiceOrbMode.THINKING
+        else -> state.orbMode
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .statusBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        // Header row with title + clear connection pill
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column {
-                Text("JARVIS", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = JarvisTextDark)
-                Text("Personal Companion", fontSize = 12.sp, color = JarvisTextMuted)
-            }
-            Row(
+    LaunchedEffect(state.chatMessages.size, state.isSendingPrompt) {
+        if (state.chatMessages.isNotEmpty()) {
+            listState.animateScrollToItem(state.chatMessages.lastIndex)
+        }
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        AnimatedVisibility(visible = !state.localUiError.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = HudDanger.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, HudDanger.copy(alpha = 0.45f)),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .background(badgeBg)
-                    .clickable(onClick = onTogglePauseService)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp)
+                    .clickable { onOpenSettings() }
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(badgeDot)
+                Text(
+                    text = state.localUiError.orEmpty(),
+                    color = Color(0xFFFFC4CF),
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                 )
-                Text(badgeLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = badgeFg)
             }
         }
 
-        if (!isPaired || !pcLinked) {
-            Spacer(modifier = Modifier.height(12.dp))
-            NotConnectedBanner(onClick = onOpenSetup)
-        }
-
-        Spacer(modifier = Modifier.height(20.dp))
-
-        // Large animated blue-and-white Voice Orb
-        AnimatedVoiceOrb(
-            mode = state.orbMode,
-            onClick = onPushToTalk
-        )
-
-        Spacer(modifier = Modifier.height(14.dp))
-        Text(
-            text = when (state.orbMode) {
-                VoiceOrbMode.LISTENING -> "Listening…"
-                VoiceOrbMode.THINKING -> "Thinking…"
-                VoiceOrbMode.SPEAKING -> "Speaking…"
-                VoiceOrbMode.PAUSED -> "Paused — tap pill to resume"
-                VoiceOrbMode.IDLE -> "Tap the orb or Push to Talk"
-            },
-            fontSize = 14.sp,
-            color = JarvisTextMuted,
-            fontWeight = FontWeight.Medium
-        )
-
-        Spacer(modifier = Modifier.height(18.dp))
-
-        // Prominent Push-to-Talk button
-        Button(
-            onClick = onPushToTalk,
+        // Centerpiece: Wireframe Holographic Face + Orbital Rings + Equalizer Waveform
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(52.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = JarvisBluePrimary)
+                .padding(top = 2.dp, bottom = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Icon(Icons.Rounded.Mic, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Push to Talk  (EN • MR • HI)", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Compact text fallback bar right beneath Push to Talk
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = typedPrompt,
-                onValueChange = { typedPrompt = it },
-                modifier = Modifier.weight(1f),
-                placeholder = { Text("Ask in English, मराठी, or हिंदी…", fontSize = 13.sp) },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp)
+            HolographicWireframeFaceCore(
+                mode = effectiveMode,
+                isDisconnected = !isConnected && !state.offlineBrainPreferred,
+                onClick = onPushToTalk
             )
-            IconButton(
-                onClick = {
-                    val clean = typedPrompt.trim()
-                    if (clean.isNotEmpty()) {
-                        onSendPrompt(clean)
-                        typedPrompt = ""
-                    }
+            Spacer(modifier = Modifier.height(2.dp))
+            CyanEqualizerWaveform(mode = effectiveMode)
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = when {
+                    effectiveMode == VoiceOrbMode.LISTENING -> "LISTENING..."
+                    effectiveMode == VoiceOrbMode.THINKING -> "THINKING..."
+                    state.pendingApprovals.isNotEmpty() -> "APPROVAL REQUIRED"
+                    effectiveMode == VoiceOrbMode.SPEAKING -> "SPEAKING..."
+                    else -> "STANDBY / AWAITING INPUT"
                 },
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .background(JarvisBluePrimary)
-            ) {
-                Icon(Icons.Rounded.Send, contentDescription = "Send", tint = Color.White)
-            }
+                color = if (state.pendingApprovals.isNotEmpty()) HudAmber else HudCyan,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 2.sp
+            )
         }
 
-        Spacer(modifier = Modifier.height(16.dp))
-
-        // Live transcript card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        // Clean Conversation Overlay (scrollable dark-glass chat bubbles)
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = Color(0x88071022),
+            border = BorderStroke(1.dp, HudHairline),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(vertical = 6.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            if (state.chatMessages.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(18.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text("Conversation", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisTextDark)
                     Text(
-                        text = formatLanguageBadge(state.lastLanguage),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = JarvisBlueDark,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(JarvisBlueSoft)
-                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                        text = if (!isConnected && !state.offlineBrainPreferred) {
+                            "Not connected yet.\nTap Not Connected or Settings to scan your laptop QR code."
+                        } else {
+                            "Standing by.\nTap the face to speak or type in English, मराठी, or हिंदी."
+                        },
+                        color = HudMuted,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center
                     )
                 }
-
-                if (state.chatMessages.isEmpty() && !state.isSendingPrompt) {
-                    Text(
-                        text = "Ready whenever you are. Ask in English, मराठी, or हिंदी.",
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = JarvisTextMuted
-                    )
-                } else {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        state.chatMessages.takeLast(8).forEach { msg ->
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(state.chatMessages) { msg ->
+                        GlassChatBubble(message = msg)
+                    }
+                    if (state.isSendingPrompt || state.isVisionLoading) {
+                        item {
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = if (msg.isUser) Arrangement.End else Arrangement.Start
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Color(0xFF0E1D3A))
+                                    .border(1.dp, HudCyanBorder.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(
-                                            RoundedCornerShape(
-                                                topStart = 14.dp,
-                                                topEnd = 14.dp,
-                                                bottomStart = if (msg.isUser) 14.dp else 4.dp,
-                                                bottomEnd = if (msg.isUser) 4.dp else 14.dp
-                                            )
-                                        )
-                                        .background(if (msg.isUser) JarvisBluePrimary else Color(0xFFF1F5F9))
-                                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                                ) {
-                                    Text(
-                                        text = msg.text,
-                                        fontSize = 14.sp,
-                                        lineHeight = 20.sp,
-                                        color = if (msg.isUser) Color.White else JarvisTextDark
-                                    )
-                                }
+                                CircularProgressIndicator(modifier = Modifier.size(13.dp), color = HudCyan, strokeWidth = 2.dp)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (state.isVisionLoading) "Analyzing photo..." else "Thinking...",
+                                    color = HudCyan,
+                                    fontSize = 13.sp
+                                )
                             }
                         }
                     }
                 }
-
-                if (state.isSendingPrompt) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = JarvisBluePrimary)
-                        Text("Jarvis is thinking…", fontSize = 13.sp, color = JarvisBlueDark)
-                    }
-                }
-
-                state.localUiError?.let { err ->
-                    Text(err, fontSize = 12.sp, color = JarvisDanger)
-                }
             }
         }
 
-        Spacer(modifier = Modifier.height(10.dp))
-        if (state.pendingLaptopTasks.isNotEmpty()) {
-            PendingLaptopTasksCard(
-                tasks = state.pendingLaptopTasks,
-                onReplayAll = onReplayPendingTasks,
-                onRemove = onRemovePendingTask,
-                onClearAll = onClearPendingTasks
-            )
-            Spacer(modifier = Modifier.height(10.dp))
-        }
-    }
-}
-
-@Composable
-private fun PendingLaptopTasksCard(
-    tasks: List<PendingTaskItem>,
-    onReplayAll: () -> Unit,
-    onRemove: (Long) -> Unit,
-    onClearAll: () -> Unit
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        "Pending Laptop Tasks (${tasks.size})",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
-                        color = JarvisTextDark
-                    )
-                    Text(
-                        STATUS_QUEUED_PC_ASLEEP,
-                        fontSize = 11.sp,
-                        color = JarvisBlueDark
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = onReplayAll, shape = RoundedCornerShape(10.dp)) {
-                        Text("Run Now", fontSize = 11.sp)
-                    }
-                    OutlinedButton(onClick = onClearAll, shape = RoundedCornerShape(10.dp)) {
-                        Text("Clear", fontSize = 11.sp)
-                    }
-                }
-            }
-            tasks.forEach { task ->
-                Row(
+        // Inline frosted-glass Approval Card (slides up above composer on CONFIRM_REQUIRED)
+        AnimatedVisibility(visible = state.pendingApprovals.isNotEmpty()) {
+            state.pendingApprovals.firstOrNull()?.let { item ->
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xCC0D1B36),
+                    border = BorderStroke(1.dp, HudAmberBorder),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(JarvisBlueSoft)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                        .padding(bottom = 6.dp)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(
+                            text = if (state.pendingApprovals.size > 1) {
+                                "APPROVAL REQUIRED (${state.pendingApprovals.size})"
+                            } else {
+                                "APPROVAL REQUIRED"
+                            },
+                            color = HudAmber,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.6.sp
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = item.title.ifBlank { item.kind },
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (item.description.isNotBlank()) {
+                            Text(
+                                text = item.description,
+                                color = HudText.copy(alpha = 0.88f),
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Tap Allow / Deny, or reply yes / no.",
+                            color = HudMuted,
+                            fontSize = 11.sp
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(
+                                onClick = { onResolveApproval(item.approvalId, true) },
+                                colors = ButtonDefaults.buttonColors(containerColor = HudGreen, contentColor = Color(0xFF031A10)),
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(vertical = 8.dp)
+                            ) {
+                                Text("Allow", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                            Button(
+                                onClick = { onResolveApproval(item.approvalId, false) },
+                                colors = ButtonDefaults.buttonColors(containerColor = HudDanger, contentColor = Color.White),
+                                shape = RoundedCornerShape(999.dp),
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(vertical = 8.dp)
+                            ) {
+                                Text("Deny", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Attached photo thumbnail pill
+        AnimatedVisibility(visible = state.capturedBitmap != null) {
+            state.capturedBitmap?.let { bmp ->
+                Row(
+                    modifier = Modifier
+                        .padding(bottom = 6.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(HudCyanSoft)
+                        .border(1.dp, HudCyanBorder, RoundedCornerShape(999.dp))
+                        .padding(start = 5.dp, end = 9.dp, top = 3.dp, bottom = 3.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(task.commandText, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = JarvisTextDark)
-                        Text(
-                            task.status + if (task.attempts > 0) " • ${task.attempts} retry" else "",
-                            fontSize = 10.sp,
-                            color = JarvisTextMuted
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Attached photo",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(24.dp).clip(CircleShape)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Photo attached", color = HudText, fontSize = 12.sp)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Remove photo",
+                        tint = HudMuted,
+                        modifier = Modifier.size(15.dp).clickable { onClearCapturedPhoto() }
+                    )
+                }
+            }
+        }
+
+        // Bottom iOS Manual Input Pill (Camera + Input + Mic/Send)
+        val hasContent = draftText.trim().isNotEmpty() || state.capturedBitmap != null
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = HudGlassStrong,
+            border = BorderStroke(1.dp, HudHairline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box {
+                    IconButton(
+                        onClick = { showPhotoMenu = true },
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Color(0x14FFFFFF))
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CameraAlt,
+                            contentDescription = "Camera",
+                            tint = HudCyan,
+                            modifier = Modifier.size(19.dp)
                         )
                     }
-                    OutlinedButton(onClick = { onRemove(task.id) }, shape = RoundedCornerShape(8.dp)) {
-                        Text("Drop", fontSize = 10.sp)
+                    DropdownMenu(
+                        expanded = showPhotoMenu,
+                        onDismissRequest = { showPhotoMenu = false },
+                        containerColor = Color(0xFF0C1830)
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Take Photo", color = HudText) },
+                            leadingIcon = { Icon(Icons.Rounded.CameraAlt, contentDescription = null, tint = HudCyan) },
+                            onClick = { showPhotoMenu = false; onCapturePhoto() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Pick from Gallery", color = HudText) },
+                            leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, tint = HudCyan) },
+                            onClick = { showPhotoMenu = false; onPickPhoto() }
+                        )
                     }
+                }
+
+                OutlinedTextField(
+                    value = draftText,
+                    onValueChange = { draftText = it },
+                    placeholder = {
+                        Text(
+                            "Ask J.A.R.V.I.S. in English, Marathi, or Hindi...",
+                            color = Color(0xFF6B84A6),
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Color.Transparent,
+                        unfocusedBorderColor = Color.Transparent,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        cursorColor = HudCyan
+                    ),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            if (hasContent) {
+                                val t = draftText.trim()
+                                draftText = ""
+                                onSendPrompt(t)
+                            }
+                        }
+                    ),
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp)
+                )
+
+                IconButton(
+                    onClick = {
+                        if (hasContent) {
+                            val t = draftText.trim()
+                            draftText = ""
+                            onSendPrompt(t)
+                        } else {
+                            onPushToTalk()
+                        }
+                    },
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(Brush.linearGradient(listOf(HudCyan, Color(0xFF0088FF))))
+                ) {
+                    Icon(
+                        imageVector = if (hasContent) Icons.Rounded.Send else Icons.Rounded.Mic,
+                        contentDescription = if (hasContent) "Send" else "Speak",
+                        tint = Color(0xFF03101F),
+                        modifier = Modifier.size(19.dp)
+                    )
                 }
             }
         }
@@ -673,797 +961,468 @@ private fun PendingLaptopTasksCard(
 }
 
 @Composable
-private fun AnimatedVoiceOrb(
+private fun HolographicWireframeFaceCore(
     mode: VoiceOrbMode,
+    isDisconnected: Boolean,
     onClick: () -> Unit
 ) {
-    val transition = rememberInfiniteTransition(label = "jarvis_orb")
-    val pulse by transition.animateFloat(
-        initialValue = 0.92f,
-        targetValue = if (mode == VoiceOrbMode.LISTENING) 1.15f else 1.04f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = if (mode == VoiceOrbMode.LISTENING) 650 else 1800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulse"
+    val transition = rememberInfiniteTransition(label = "jarvisFace")
+    val spinFast by transition.animateFloat(
+        initialValue = 0f, targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(4200, easing = LinearEasing)), label = "spinFast"
     )
-    val spin by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "spin"
+    val spinSlow by transition.animateFloat(
+        initialValue = 360f, targetValue = 0f,
+        animationSpec = infiniteRepeatable(tween(14000, easing = LinearEasing)), label = "spinSlow"
+    )
+    val breathe by transition.animateFloat(
+        initialValue = 0.96f, targetValue = 1.04f,
+        animationSpec = infiniteRepeatable(tween(2200, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "breathe"
     )
 
-    val coreColor = if (mode == VoiceOrbMode.PAUSED) Color(0xFF94A3B8) else JarvisBluePrimary
-    val haloColor = if (mode == VoiceOrbMode.PAUSED) Color(0xFFCBD5E1) else JarvisBlueLight
+    val accent = when {
+        isDisconnected -> HudDanger
+        mode == VoiceOrbMode.SPEAKING -> HudAmber
+        else -> HudCyan
+    }
 
     Box(
-        contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(196.dp)
-            .clickable(onClick = onClick)
+            .size(182.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val baseR = size.minDimension * 0.34f
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val s = (size.minDimension / 240f) * breathe
 
-            // Soft outer halo ring
+            // Soft holographic radial glow
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(haloColor.copy(alpha = 0.28f), Color.Transparent),
-                    center = center,
-                    radius = baseR * 1.48f * pulse
+                    colors = listOf(accent.copy(alpha = if (mode == VoiceOrbMode.LISTENING) 0.30f else 0.16f), Color.Transparent),
+                    center = Offset(cx, cy),
+                    radius = size.minDimension * 0.52f
                 ),
-                radius = baseR * 1.48f * pulse,
-                center = center
+                radius = size.minDimension * 0.52f,
+                center = Offset(cx, cy)
             )
 
-            // Segmented orbital arcs
-            val arcR = baseR * 1.16f
-            val arcTopLeft = Offset(center.x - arcR, center.y - arcR)
-            val arcSize = Size(arcR * 2f, arcR * 2f)
-            val startOffset = if (mode == VoiceOrbMode.THINKING) spin else 0f
-            drawArc(
-                color = coreColor,
-                startAngle = 210f + startOffset,
-                sweepAngle = 120f,
-                useCenter = false,
-                topLeft = arcTopLeft,
-                size = arcSize,
-                style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
-            )
-            drawArc(
-                color = haloColor,
-                startAngle = 30f + startOffset,
-                sweepAngle = 120f,
-                useCenter = false,
-                topLeft = arcTopLeft,
-                size = arcSize,
-                style = Stroke(width = 7.dp.toPx(), cap = StrokeCap.Round)
-            )
+            // Multi-layered rotating orbital rings
+            val angleA = if (mode == VoiceOrbMode.LISTENING || mode == VoiceOrbMode.THINKING) spinFast else spinSlow
+            val ringRadii = listOf(0.47f, 0.41f, 0.35f)
+            ringRadii.forEachIndexed { idx, frac ->
+                val r = size.minDimension * frac
+                val startBase = if (idx % 2 == 0) angleA else -angleA * 1.25f
+                val segs = if (idx == 0) 4 else if (idx == 1) 3 else 5
+                for (i in 0 until segs) {
+                    drawArc(
+                        color = accent.copy(alpha = 0.32f + idx * 0.16f),
+                        startAngle = startBase + i * (360f / segs) + 10f,
+                        sweepAngle = (360f / segs) - 24f,
+                        useCenter = false,
+                        topLeft = Offset(cx - r, cy - r),
+                        size = Size(r * 2f, r * 2f),
+                        style = Stroke(width = if (idx == 1) 3.2f else 2f, cap = StrokeCap.Round)
+                    )
+                }
+            }
 
-            // Solid blue sphere with inner white core
-            drawCircle(color = coreColor, radius = baseR * 0.88f, center = center)
-            drawCircle(color = Color.White.copy(alpha = 0.94f), radius = baseR * 0.46f, center = center)
-            drawCircle(color = coreColor, radius = baseR * 0.25f, center = center)
-            drawCircle(color = Color.White, radius = baseR * 0.11f, center = center)
+            // Wireframe face contour
+            val facePath = Path().apply {
+                moveTo(cx, cy - 66f * s)
+                cubicTo(cx + 38f * s, cy - 66f * s, cx + 54f * s, cy - 38f * s, cx + 50f * s, cy - 4f * s)
+                cubicTo(cx + 46f * s, cy + 26f * s, cx + 32f * s, cy + 50f * s, cx + 15f * s, cy + 63f * s)
+                lineTo(cx, cy + 71f * s)
+                lineTo(cx - 15f * s, cy + 63f * s)
+                cubicTo(cx - 32f * s, cy + 50f * s, cx - 46f * s, cy + 26f * s, cx - 50f * s, cy - 4f * s)
+                cubicTo(cx - 54f * s, cy - 38f * s, cx - 38f * s, cy - 66f * s, cx, cy - 66f * s)
+                close()
+            }
+            drawPath(facePath, color = accent.copy(alpha = 0.78f), style = Stroke(width = 2.2f))
+
+            // Wireframe mesh lines
+            val mesh = listOf(
+                Pair(Offset(cx - 44f * s, cy - 22f * s), Offset(cx + 44f * s, cy - 22f * s)),
+                Pair(Offset(cx - 48f * s, cy - 5f * s), Offset(cx + 48f * s, cy - 5f * s)),
+                Pair(Offset(cx - 38f * s, cy + 20f * s), Offset(cx + 38f * s, cy + 20f * s)),
+                Pair(Offset(cx, cy - 66f * s), Offset(cx, cy + 71f * s)),
+                Pair(Offset(cx - 44f * s, cy - 22f * s), Offset(cx, cy + 18f * s)),
+                Pair(Offset(cx + 44f * s, cy - 22f * s), Offset(cx, cy + 18f * s))
+            )
+            mesh.forEach { (a, b) ->
+                drawLine(color = accent.copy(alpha = 0.28f), start = a, end = b, strokeWidth = 1.2f)
+            }
+
+            // Glowing cyan holographic eyes
+            val eyeAlpha = if (mode == VoiceOrbMode.LISTENING) 1f else (0.72f + 0.26f * ((sin(spinFast * 0.05) + 1.0) / 2.0).toFloat())
+            listOf(-20f, 20f).forEach { dx ->
+                val eye = Path().apply {
+                    moveTo(cx + (dx - 13f) * s, cy - 11f * s)
+                    lineTo(cx + (dx + 13f) * s, cy - 11f * s)
+                    lineTo(cx + (dx + 9f) * s, cy - 4f * s)
+                    lineTo(cx + (dx - 9f) * s, cy - 4f * s)
+                    close()
+                }
+                drawPath(eye, color = accent.copy(alpha = eyeAlpha))
+            }
+
+            // Reactive voice mouth arc
+            val mouthDrop = when (mode) {
+                VoiceOrbMode.SPEAKING -> 10f + abs(sin(spinFast * 0.08)).toFloat() * 8f
+                VoiceOrbMode.LISTENING -> 6f
+                else -> 2f
+            }
+            val mouth = Path().apply {
+                moveTo(cx - 15f * s, cy + 35f * s)
+                quadraticTo(cx, cy + (35f + mouthDrop) * s, cx + 15f * s, cy + 35f * s)
+            }
+            drawPath(mouth, color = accent.copy(alpha = 0.9f), style = Stroke(width = 2.6f, cap = StrokeCap.Round))
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ApprovalsActionsTab(
+private fun CyanEqualizerWaveform(mode: VoiceOrbMode) {
+    val inf = rememberInfiniteTransition(label = "eq")
+    val phase by inf.animateFloat(
+        initialValue = 0f, targetValue = (2 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(tween(1100, easing = LinearEasing)), label = "eqPhase"
+    )
+    Canvas(modifier = Modifier.width(196.dp).height(20.dp)) {
+        val bars = 24
+        val step = size.width / bars
+        val ampScale = when (mode) {
+            VoiceOrbMode.SPEAKING -> 0.95f
+            VoiceOrbMode.LISTENING -> 0.85f
+            VoiceOrbMode.THINKING -> 0.55f
+            else -> 0.22f
+        }
+        val color = if (mode == VoiceOrbMode.SPEAKING) HudAmber else HudCyan
+        for (i in 0 until bars) {
+            val centerFade = 1f - abs((i - (bars - 1) / 2f) / (bars / 2f))
+            val w = abs(sin(phase + i * 0.52f))
+            val h = maxOf(3f, (4f + w * size.height * ampScale) * (0.35f + centerFade * 0.65f))
+            drawRoundRect(
+                color = color.copy(alpha = 0.3f + centerFade * 0.65f),
+                topLeft = Offset(i * step + 1.5f, (size.height - h) / 2f),
+                size = Size(step - 3f, h),
+                cornerRadius = CornerRadius(3f, 3f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun GlassChatBubble(message: ChatMessage) {
+    val align = if (message.isUser) Alignment.End else Alignment.Start
+    val bg = if (message.isUser) Color(0x2B00D9FF) else Color(0xCC0F1D38)
+    val border = if (message.isUser) HudCyanBorder else HudHairline
+    val shape = RoundedCornerShape(
+        topStart = 16.dp, topEnd = 16.dp,
+        bottomStart = if (message.isUser) 16.dp else 5.dp,
+        bottomEnd = if (message.isUser) 5.dp else 16.dp
+    )
+    Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = align) {
+        Surface(shape = shape, color = bg, border = BorderStroke(1.dp, border), modifier = Modifier.widthIn(max = 300.dp)) {
+            Text(
+                text = message.text,
+                color = if (message.isUser) Color.White else HudText,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun JarvisIosSettingsTab(
     state: JarvisMainUiState,
-    onRefreshApprovals: () -> Unit,
-    onResolveApproval: (String, Boolean) -> Unit,
+    isConnected: Boolean,
+    onOpenQrScanner: () -> Unit,
+    onUpdateConnectionConfig: (String, String, String, String) -> Unit,
+    onConnectService: () -> Unit,
+    onDisconnectService: () -> Unit,
+    onTestConnection: (String, String) -> Unit,
+    onToggleOfflineBrain: (Boolean) -> Unit,
+    onToggleAlwaysSpeak: (Boolean) -> Unit,
+    onToggleQuietMode: (Boolean) -> Unit,
+    onToggleAskBeforeLockSleep: (Boolean) -> Unit = {},
+    onLoadLocalModel: () -> Unit,
+    onRefreshHybridMode: () -> Unit,
+    onSyncNotes: () -> Unit,
     onWakeLaptop: () -> Unit,
     onToggleMeetingScribe: () -> Unit,
     onSystemCheck: () -> Unit,
     onReplayPendingTasks: () -> Unit,
-    onRemovePendingTask: (Long) -> Unit,
-    onClearPendingTasks: () -> Unit
+    onClearPendingTasks: () -> Unit,
+    onOpenHudSimulator: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .statusBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column {
-                Text("Approvals & Actions", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = JarvisTextDark)
-                Text("Review CONFIRM_REQUIRED requests from your PC", fontSize = 12.sp, color = JarvisTextMuted)
-            }
-            IconButton(onClick = onRefreshApprovals) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = JarvisBluePrimary)
-            }
-        }
-
-        // Quick Action Chips
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Quick Actions", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = JarvisTextDark)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    AssistChip(
-                        onClick = onWakeLaptop,
-                        label = { Text("Wake Laptop") },
-                        leadingIcon = { Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        colors = AssistChipDefaults.assistChipColors(containerColor = JarvisBlueSoft, labelColor = JarvisBlueDark)
-                    )
-                    AssistChip(
-                        onClick = onToggleMeetingScribe,
-                        label = { Text("Meeting Scribe") },
-                        leadingIcon = { Icon(Icons.Rounded.Mic, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        colors = AssistChipDefaults.assistChipColors(containerColor = JarvisBlueSoft, labelColor = JarvisBlueDark)
-                    )
-                    AssistChip(
-                        onClick = onSystemCheck,
-                        label = { Text("System Check") },
-                        leadingIcon = { Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                        colors = AssistChipDefaults.assistChipColors(containerColor = JarvisBlueSoft, labelColor = JarvisBlueDark)
-                    )
-                }
-            }
-        }
-
-        state.actionFeedback?.let { msg ->
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(JarvisBlueSoft)
-                    .padding(12.dp)
-            ) {
-                Text(msg, fontSize = 13.sp, color = JarvisBlueDark)
-            }
-        }
-
-        if (state.pendingLaptopTasks.isNotEmpty()) {
-            PendingLaptopTasksCard(
-                tasks = state.pendingLaptopTasks,
-                onReplayAll = onReplayPendingTasks,
-                onRemove = onRemovePendingTask,
-                onClearAll = onClearPendingTasks
-            )
-        }
-
-        if (state.approvalsLoading) {
-            Box(modifier = Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = JarvisBluePrimary)
-            }
-        } else if (state.pendingApprovals.isEmpty()) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White)
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = JarvisBlueLight, modifier = Modifier.size(36.dp))
-                    Text("No Pending Approvals", fontWeight = FontWeight.SemiBold, color = JarvisTextDark)
-                    Text(
-                        "Any risky action on Windows or Android will appear here for your tap.",
-                        fontSize = 12.sp,
-                        color = JarvisTextMuted,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-        } else {
-            state.pendingApprovals.forEach { item ->
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color.White),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(item.title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = JarvisTextDark)
-                            Text(
-                                text = "CONFIRM_REQUIRED",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = JarvisDanger,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Color(0xFFFEE2E2))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                        if (item.description.isNotBlank()) {
-                            Text(item.description, fontSize = 13.sp, color = JarvisTextMuted)
-                        }
-                        Text("From: ${item.requester}  •  Target: ${item.targetDevice}", fontSize = 11.sp, color = JarvisTextMuted)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = { onResolveApproval(item.approvalId, false) },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = JarvisDanger)
-                            ) {
-                                Text("Deny")
-                            }
-                            Button(
-                                onClick = { onResolveApproval(item.approvalId, true) },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = JarvisBluePrimary)
-                            ) {
-                                Text("Allow")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun CameraEyesTab(
-    state: JarvisMainUiState,
-    onOpenSetup: () -> Unit,
-    onCapturePhoto: () -> Unit,
-    onQuestionChange: (String) -> Unit,
-    onAskVision: () -> Unit,
-    onToggleLiveCoach: () -> Unit,
-    onLiveCoachFrame: (ByteArray) -> Unit,
-    onLiveCoachBargeIn: () -> Unit
-) {
-    val live = state.liveCoachState
-    val isPaired = state.serverUrl.isNotBlank() && state.authToken.isNotBlank()
-    val pcLinked = state.connectionState.isConnected || state.hybridState.isOnline
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .statusBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
-        Text("Camera Eyes", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = JarvisTextDark)
-        Text("Use single-photo Snap & Ask, or toggle Live Coach (1 FPS + voice barge-in).", fontSize = 12.sp, color = JarvisTextMuted)
-
-        if (!isPaired || !pcLinked) {
-            NotConnectedBanner(onClick = onOpenSetup)
-        }
-
-        // Wave 3: Live Coach Mode Card (gemini-live-1, 16 kHz PCM in / 1 FPS JPEG / 24 kHz PCM out)
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Live Coach (1 FPS)", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = JarvisTextDark)
-                        Text(
-                            "${state.geminiLiveModel} • 16kHz mic • 24kHz reply • barge-in",
-                            fontSize = 11.sp,
-                            color = JarvisTextMuted
-                        )
-                    }
-                    Switch(
-                        checked = live.isActive,
-                        onCheckedChange = { onToggleLiveCoach() },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = JarvisDanger
-                        )
-                    )
-                }
-
-                if (live.isActive) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(JarvisDanger)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("CAMERA LIVE • ${live.framesSent} frames", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                    LiveCoachCameraPreview(onJpegFrame = onLiveCoachFrame)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = onLiveCoachBargeIn,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Text("Interrupt Jarvis")
-                        }
-                        Button(
-                            onClick = onToggleLiveCoach,
-                            modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = JarvisDanger)
-                        ) {
-                            Text("Stop Live Coach")
-                        }
-                    }
-                }
-
-                Text(live.statusText, fontSize = 12.sp, color = JarvisBlueDark)
-                if (live.lastTranscript.isNotBlank()) {
-                    Text(live.lastTranscript, fontSize = 13.sp, color = JarvisTextDark)
-                }
-                live.error?.let { err ->
-                    Text(err, fontSize = 11.sp, color = JarvisDanger)
-                }
-            }
-        }
-
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(220.dp),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
-        ) {
-            val bmp = state.capturedBitmap
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = "Captured photo for Jarvis",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(Icons.Rounded.CameraAlt, contentDescription = null, tint = JarvisBlueLight, modifier = Modifier.size(44.dp))
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text("No photo captured yet", fontWeight = FontWeight.Medium, color = JarvisTextMuted)
-                }
-            }
-        }
-
-        Button(
-            onClick = onCapturePhoto,
-            modifier = Modifier.fillMaxWidth().height(50.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = JarvisBluePrimary)
-        ) {
-            Icon(Icons.Rounded.CameraAlt, contentDescription = null)
-            Spacer(modifier = Modifier.width(8.dp))
-            Text("Show Jarvis (Take Photo)", fontWeight = FontWeight.SemiBold)
-        }
-
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf(
-                "Check this circuit for wiring issues",
-                "Summarize this whiteboard cleanly",
-                "Explain these handwritten notes"
-            ).forEach { chipPrompt ->
-                AssistChip(
-                    onClick = { onQuestionChange(chipPrompt) },
-                    label = { Text(chipPrompt, fontSize = 11.sp) },
-                    colors = AssistChipDefaults.assistChipColors(containerColor = JarvisBlueSoft, labelColor = JarvisBlueDark)
-                )
-            }
-        }
-
-        OutlinedTextField(
-            value = state.visionQuestion,
-            onValueChange = onQuestionChange,
-            label = { Text("Question for Jarvis") },
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(14.dp)
-        )
-
-        Button(
-            onClick = onAskVision,
-            enabled = state.capturedBitmap != null && !state.isVisionLoading,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = JarvisBlueDark)
-        ) {
-            if (state.isVisionLoading) {
-                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Analyzing photo…")
-            } else {
-                Text("Ask Jarvis About Photo")
-            }
-        }
-
-        if (state.visionReply.isNotBlank()) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White)
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Jarvis Sees", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisBlueDark)
-                    Text(state.visionReply, fontSize = 14.sp, lineHeight = 20.sp, color = JarvisTextDark)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SettingsPairingTab(
-    state: JarvisMainUiState,
-    onOpenQrScanner: () -> Unit,
-    onSaveConfig: (String, String, String, String) -> Unit,
-    onUpdateLiveModel: (String) -> Unit,
-    onConnect: () -> Unit,
-    onDisconnect: () -> Unit,
-    onTestConnection: (String, String) -> Unit,
-    onOpenAccessibility: () -> Unit,
-    onOpenNotifications: () -> Unit,
-    onToggleOfflineBrain: (Boolean) -> Unit,
-    onLoadLocalModel: () -> Unit,
-    onRefreshHybridMode: () -> Unit,
-    onSyncNotes: () -> Unit,
-    onSendPrompt: (String) -> Unit,
-    onCancelReply: () -> Unit,
-    onOpenHudSimulator: () -> Unit
-) {
-    var serverUrlDraft by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
-    var tokenDraft by remember(state.authToken) { mutableStateOf(state.authToken) }
-    var deviceIdDraft by remember(state.deviceId) { mutableStateOf(state.deviceId) }
-    var macDraft by remember(state.pcMacAddress) { mutableStateOf(state.pcMacAddress) }
-    var liveModelDraft by remember(state.geminiLiveModel) { mutableStateOf(state.geminiLiveModel) }
-    var revealToken by remember { mutableStateOf(false) }
-    var showAdvanced by remember { mutableStateOf(false) }
-
-    val isConnected = state.connectionState.isConnected || state.hybridState.isOnline
+    var serverUrl by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
+    var authToken by remember(state.authToken) { mutableStateOf(state.authToken) }
+    var deviceId by remember(state.deviceId) { mutableStateOf(state.deviceId) }
+    var pcMac by remember(state.pcMacAddress) { mutableStateOf(state.pcMacAddress) }
+    var showToken by remember { mutableStateOf(false) }
+    var advancedExpanded by remember { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier
-            .fillMaxSize()
+        modifier = modifier
+            .fillMaxWidth()
             .verticalScroll(rememberScrollState())
-            .statusBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .padding(top = 6.dp, bottom = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text("Settings", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = JarvisTextDark)
-
-        // Single clean Connect to Laptop card at the very top
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White),
-            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
-        ) {
+        // Grouped iOS Card 1: Connect to Laptop
+        Surface(shape = RoundedCornerShape(20.dp), color = HudGlass, border = BorderStroke(1.dp, HudHairline)) {
             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Connect to Laptop", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = JarvisTextDark)
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(if (isConnected) Color(0xFFDCFCE7) else Color(0xFFFEE2E2))
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(8.dp)
-                                .clip(CircleShape)
-                                .background(if (isConnected) JarvisSuccess else JarvisDanger)
-                        )
-                        Text(
-                            text = if (isConnected) "Connected" else "Not Connected",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (isConnected) Color(0xFF166534) else Color(0xFF991B1B)
-                        )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Text("Connect to Laptop", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val badgeColor = when {
+                            isConnected -> HudGreen
+                            state.isTestingConnection -> HudCyan
+                            else -> HudDanger
+                        }
+                        val badgeText = when {
+                            isConnected -> "Online"
+                            state.isTestingConnection -> "Waking…"
+                            else -> "Offline"
+                        }
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(badgeColor))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(badgeText, color = badgeColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
                 Button(
                     onClick = onOpenQrScanner,
-                    modifier = Modifier.fillMaxWidth().height(50.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = JarvisBluePrimary)
+                    colors = ButtonDefaults.buttonColors(containerColor = HudCyan, contentColor = Color(0xFF031122)),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null)
+                    Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Scan QR Code", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text("Scan QR Code", fontWeight = FontWeight.Bold, maxLines = 1)
                 }
 
                 OutlinedTextField(
-                    value = serverUrlDraft,
-                    onValueChange = { serverUrlDraft = it },
-                    label = { Text("Server URL") },
-                    placeholder = { Text("http://192.168.1.42:8000") },
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("Server URL", color = HudMuted) },
+                    placeholder = { Text("https://your-jarvis.onrender.com", color = Color(0xFF5D7696)) },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = HudCyan, unfocusedBorderColor = HudHairline,
+                        focusedTextColor = Color.White, unfocusedTextColor = Color.White
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 )
 
                 OutlinedTextField(
-                    value = tokenDraft,
-                    onValueChange = { tokenDraft = it },
-                    label = { Text("Token (JARVIS_AUTH_TOKEN)") },
+                    value = authToken,
+                    onValueChange = { authToken = it },
+                    label = { Text("Auth Token", color = HudMuted) },
                     singleLine = true,
-                    visualTransformation = if (revealToken) VisualTransformation.None else PasswordVisualTransformation(),
+                    shape = RoundedCornerShape(14.dp),
+                    visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
-                        IconButton(onClick = { revealToken = !revealToken }) {
-                            Icon(
-                                if (revealToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = "Toggle token visibility"
-                            )
+                        IconButton(onClick = { showToken = !showToken }) {
+                            Icon(if (showToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, contentDescription = null, tint = HudMuted)
                         }
                     },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = HudCyan, unfocusedBorderColor = HudHairline,
+                        focusedTextColor = Color.White, unfocusedTextColor = Color.White
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(
+                        onClick = {
+                            onUpdateConnectionConfig(serverUrl, authToken, deviceId, pcMac)
+                            onTestConnection(serverUrl, authToken)
+                        },
+                        border = BorderStroke(1.dp, HudCyanBorder),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.weight(1f),
+                        enabled = !state.isTestingConnection
+                    ) {
+                        Text(if (state.isTestingConnection) "Testing..." else "Test Connection", color = HudCyan, maxLines = 1, fontSize = 13.sp)
+                    }
                     Button(
                         onClick = {
-                            onSaveConfig(serverUrlDraft, tokenDraft, deviceIdDraft, macDraft)
-                            onUpdateLiveModel(liveModelDraft)
-                            onConnect()
+                            onUpdateConnectionConfig(serverUrl, authToken, deviceId, pcMac)
+                            onConnectService()
+                            onTestConnection(serverUrl, authToken)
                         },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
+                        colors = ButtonDefaults.buttonColors(containerColor = HudGreen, contentColor = Color(0xFF031A10)),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.weight(0.65f)
                     ) {
-                        Text("Save & Connect")
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            onSaveConfig(serverUrlDraft, tokenDraft, deviceIdDraft, macDraft)
-                            onTestConnection(serverUrlDraft, tokenDraft)
-                        },
-                        enabled = !state.isTestingConnection,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        if (state.isTestingConnection) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        } else {
-                            Text("Test Connection")
-                        }
+                        Text("Save", fontWeight = FontWeight.Bold, maxLines = 1, fontSize = 13.sp)
                     }
                 }
 
-                if (isConnected) {
-                    OutlinedButton(
-                        onClick = onDisconnect,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Disconnect")
-                    }
-                }
-
-                state.connectionTestStatus?.let { msg ->
+                if (!state.connectionTestStatus.isNullOrBlank()) {
                     Text(
-                        text = msg,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = if (state.connectionTestOk == true) JarvisSuccess else JarvisDanger
+                        text = state.connectionTestStatus,
+                        color = when (state.connectionTestOk) { true -> HudGreen; false -> HudDanger; null -> HudCyan },
+                        fontSize = 12.sp
                     )
                 }
-
-                Text(
-                    text = "Service: ${state.connectionState.statusText}",
-                    fontSize = 11.sp,
-                    color = JarvisTextMuted
-                )
             }
         }
 
-        // Essential Android permissions
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Permissions", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = JarvisTextDark)
-                Spacer(modifier = Modifier.height(6.dp))
-
-                SettingToggleRow(
-                    title = "Accessibility Service",
-                    subtitle = if (state.accessibilityEnabled) "Enabled for approved screen actions" else "Tap to enable in Android Settings",
-                    checked = state.accessibilityEnabled,
-                    onCheckedChange = { onOpenAccessibility() }
-                )
-                HorizontalDivider(color = Color(0xFFE2E8F0))
-                SettingToggleRow(
-                    title = "Smart Notification Shield",
-                    subtitle = if (state.notificationShieldEnabled) "Listening & filtering safely" else "Tap to enable notification access",
-                    checked = state.notificationShieldEnabled,
-                    onCheckedChange = { onOpenNotifications() }
-                )
+        // Grouped iOS Card 2: Voice & Language
+        Surface(shape = RoundedCornerShape(20.dp), color = HudGlass, border = BorderStroke(1.dp, HudHairline)) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Voice & Language", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("Auto-detects English, मराठी (Marathi), and हिंदी (Hindi) when you speak or type.", color = HudMuted, fontSize = 12.sp)
+                HorizontalDivider(color = HudHairline)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Always Speak Replies", color = HudText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Speak every reply out loud (voice, text, or tap)", color = HudMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = state.alwaysSpeakReplies,
+                        onCheckedChange = onToggleAlwaysSpeak,
+                        colors = SwitchDefaults.colors(checkedTrackColor = HudCyan, checkedThumbColor = Color.White)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Mute / Quiet Mode", color = HudText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("Silence spoken replies temporarily", color = HudMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = state.quietMode,
+                        onCheckedChange = onToggleQuietMode,
+                        colors = SwitchDefaults.colors(checkedTrackColor = HudDanger, checkedThumbColor = Color.White)
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Ask before Lock/Sleep", color = HudText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        Text("OFF by default — Lock and Sleep run immediately", color = HudMuted, fontSize = 11.sp)
+                    }
+                    Switch(
+                        checked = state.askBeforeLockSleep,
+                        onCheckedChange = onToggleAskBeforeLockSleep,
+                        colors = SwitchDefaults.colors(checkedTrackColor = HudCyan, checkedThumbColor = Color.White)
+                    )
+                }
             }
         }
 
-        // Collapsed Advanced / Experimental section at the bottom of Settings
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
-        ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // ONE Collapsed iOS-Style Expandable Row: "Advanced"
+        Surface(shape = RoundedCornerShape(20.dp), color = HudGlass, border = BorderStroke(1.dp, HudHairline)) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { showAdvanced = !showAdvanced }
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .clickable { advancedExpanded = !advancedExpanded }
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            "Advanced / Experimental",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            color = JarvisTextDark
-                        )
-                        Text(
-                            "Offline Phone Brain (.litertlm), Safe Offline Intents, Glasses HUD Simulator",
-                            fontSize = 11.sp,
-                            color = JarvisTextMuted
-                        )
-                    }
-                    Icon(
-                        imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = if (showAdvanced) "Collapse" else "Expand",
-                        tint = JarvisTextMuted
-                    )
+                    Text("Advanced", color = HudCyan, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Icon(if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore, contentDescription = null, tint = HudMuted)
                 }
 
-                if (showAdvanced) {
-                    HorizontalDivider(color = Color(0xFFE2E8F0))
-
-                    OutlinedTextField(
-                        value = deviceIdDraft,
-                        onValueChange = { deviceIdDraft = it },
-                        label = { Text("Phone Device ID") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-
-                    OutlinedTextField(
-                        value = macDraft,
-                        onValueChange = { macDraft = it },
-                        label = { Text("PC MAC Address (for Wake Laptop)") },
-                        placeholder = { Text("AA:BB:CC:DD:EE:FF") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-
-                    OutlinedTextField(
-                        value = liveModelDraft,
-                        onValueChange = { liveModelDraft = it },
-                        label = { Text("Gemini Live Coach Model") },
-                        placeholder = { Text("gemini-live-1") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    )
-
-                    SettingToggleRow(
-                        title = "Offline Phone Brain Mode",
-                        subtitle = if (state.activeModelPath != null) {
-                            "Prefer local .litertlm model when away from Wi-Fi"
-                        } else {
-                            "Off by default — no .litertlm model loaded"
-                        },
-                        checked = state.offlineBrainPreferred,
-                        onCheckedChange = onToggleOfflineBrain
-                    )
-
-                    OfflineBrainPanel(
-                        hybridState = state.hybridState,
-                        engineState = state.engineState,
-                        activeModelPath = state.activeModelPath,
-                        activeBackend = state.activeBackend,
-                        lastError = state.localUiError,
-                        replyText = state.lastAssistantReply,
-                        isStreaming = state.isSendingPrompt,
-                        onLoadModel = onLoadLocalModel,
-                        onRefreshMode = onRefreshHybridMode,
-                        onSyncNotes = onSyncNotes,
-                        onSendPrompt = onSendPrompt,
-                        onCancelReply = onCancelReply,
-                        onQuickAction = onSendPrompt
-                    )
-
-                    OutlinedButton(
-                        onClick = onOpenHudSimulator,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
+                AnimatedVisibility(visible = advancedExpanded) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Text("Open Glasses HUD Simulator", fontSize = 13.sp)
+                        HorizontalDivider(color = HudHairline)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Offline Phone Brain Mode", color = HudText, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                Text("OFF by default — uses .litertlm model", color = HudMuted, fontSize = 11.sp)
+                            }
+                            Switch(
+                                checked = state.offlineBrainPreferred,
+                                onCheckedChange = onToggleOfflineBrain,
+                                colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = HudCyan)
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = onLoadLocalModel, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudCyanBorder)) {
+                                Text("Load Model", color = HudCyan, fontSize = 12.sp, maxLines = 1)
+                            }
+                            OutlinedButton(onClick = onSyncNotes, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudCyanBorder)) {
+                                Text("Sync Notes", color = HudCyan, fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = deviceId, onValueChange = { deviceId = it },
+                            label = { Text("Device ID", color = HudMuted) }, singleLine = true,
+                            shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = pcMac, onValueChange = { pcMac = it },
+                            label = { Text("PC MAC Address", color = HudMuted) }, singleLine = true,
+                            shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(onClick = onWakeLaptop, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudHairline), modifier = Modifier.weight(1f)) {
+                                Text("Wake PC", color = HudText, fontSize = 12.sp, maxLines = 1)
+                            }
+                            OutlinedButton(onClick = onSystemCheck, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudHairline), modifier = Modifier.weight(1f)) {
+                                Text("Self-Test", color = HudText, fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(onClick = onToggleMeetingScribe, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudHairline), modifier = Modifier.weight(1f)) {
+                                Text("Meeting Scribe", color = HudText, fontSize = 12.sp, maxLines = 1)
+                            }
+                            OutlinedButton(onClick = onOpenHudSimulator, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudAmberBorder), modifier = Modifier.weight(1f)) {
+                                Text("Glasses HUD", color = HudAmber, fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+                        if (state.pendingLaptopTasks.isNotEmpty()) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Queued tasks: ${state.pendingLaptopTasks.size}", color = HudAmber, fontSize = 12.sp)
+                                Row {
+                                    TextButton(onClick = onReplayPendingTasks) { Text("Run", color = HudCyan, fontSize = 12.sp) }
+                                    TextButton(onClick = onClearPendingTasks) { Text("Clear", color = HudDanger, fontSize = 12.sp) }
+                                }
+                            }
+                        }
+                        if (state.connectionState.isRunning) {
+                            OutlinedButton(onClick = onDisconnectService, shape = RoundedCornerShape(999.dp), border = BorderStroke(1.dp, HudDanger.copy(alpha = 0.6f)), modifier = Modifier.fillMaxWidth()) {
+                                Text("Disconnect Service", color = Color(0xFFFFB0BE), fontSize = 12.sp)
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun SettingToggleRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { onCheckedChange(!checked) }
-            .padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(title, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = JarvisTextDark)
-            Text(subtitle, fontSize = 11.sp, color = JarvisTextMuted)
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = JarvisBluePrimary
-            )
-        )
     }
 }

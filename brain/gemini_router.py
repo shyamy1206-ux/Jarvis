@@ -10,11 +10,14 @@ from brain.device_hub import DeviceHub
 from brain.language import (
     build_confirmation_prompt,
     detect_language,
+    is_current_time_query,
     parse_confirmation_utterance,
     sanitize_spoken_reply,
 )
 from brain.memory import MemoryStore
+from brain.resilience import call_with_timeout_and_retry, summarize_cloud_error
 from brain.tools_registry import to_gemini_function_declarations
+from brain.time_utils import format_current_time_reply, get_current_time
 from shared.protocol import (
     CommandResponse,
     ConfirmationRecord,
@@ -58,6 +61,7 @@ class GeminiRouter:
         self.safety_gate = safety_gate
         self.device_hub = device_hub
         self._client = genai_client
+        self.ntfy_bridge: Any | None = None
         self._tool_specs = {s.name: s for s in safety_gate.list_tools()}
 
     def _get_client(self) -> Any:
@@ -121,7 +125,9 @@ class GeminiRouter:
         spec = self._tool_specs.get(tool_name)
         target = spec.target if spec else "unknown"
 
-        if target == "brain":
+        if target == "brain" and tool_name == "generate_presentation":
+            result = await self._execute_generate_presentation(arguments)
+        elif target == "brain":
             result = self._execute_brain_tool(tool_name, arguments)
         elif target in {"pc", "android"}:
             result = await self.device_hub.dispatch_tool(
@@ -153,6 +159,14 @@ class GeminiRouter:
 
     def _execute_brain_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolExecutionResult:
         try:
+            if tool_name == "get_current_time":
+                return ToolExecutionResult(
+                    request_id="brain",
+                    tool_name=tool_name,
+                    ok=True,
+                    output=get_current_time(),
+                    device_id="brain",
+                )
             if tool_name == "memory_save_fact":
                 key = str(arguments["key"])
                 value = str(arguments["value"])
@@ -206,6 +220,49 @@ class GeminiRouter:
                 tool_name=tool_name,
                 ok=False,
                 error=f"Brain tool error: {exc}",
+                device_id="brain",
+            )
+
+    async def _execute_generate_presentation(self, arguments: dict[str, Any]) -> ToolExecutionResult:
+        """Generate a .pptx deck in a worker thread and ping ntfy with the private deep link."""
+        import asyncio
+        from brain.ppt_routes import build_ppt_share_deep_link, send_ppt_ready_notification
+        from brain.ppt_service import generate_pptx_deck
+
+        try:
+            topic = str(arguments.get("topic") or "").strip()
+            num_slides = int(arguments.get("num_slides") or 6)
+            recipient_hint = str(arguments.get("recipient_hint") or "").strip()
+            deck = await asyncio.to_thread(
+                generate_pptx_deck,
+                topic,
+                num_slides,
+                api_key=self.settings.gemini_api_key or None,
+                model_id=self.settings.gemini_model or None,
+            )
+            ntfy_res = await send_ppt_ready_notification(
+                self.ntfy_bridge,
+                result=deck,
+                recipient_hint=recipient_hint,
+            )
+            return ToolExecutionResult(
+                request_id="brain",
+                tool_name="generate_presentation",
+                ok=True,
+                output={
+                    **deck,
+                    "recipient_hint": recipient_hint or None,
+                    "deep_link": build_ppt_share_deep_link(deck["filename"], recipient_hint),
+                    "ntfy": ntfy_res,
+                },
+                device_id="brain",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return ToolExecutionResult(
+                request_id="brain",
+                tool_name="generate_presentation",
+                ok=False,
+                error=f"PPT generation error: {exc}",
                 device_id="brain",
             )
 
@@ -326,6 +383,30 @@ class GeminiRouter:
 
         self.memory.add_message(session_id, "user", text, lang)
 
+        if self._client is None and is_current_time_query(text):
+            result = await self.execute_tool(
+                session_id=session_id,
+                tool_name="get_current_time",
+                arguments={},
+                safety_level=SafetyLevel.SAFE,
+                confirmed=False,
+            )
+            output = result.output if isinstance(result.output, dict) else {}
+            reply = (
+                format_current_time_reply(lang, output)
+                if result.ok
+                else self._format_tool_reply(lang, "get_current_time", result)
+            )
+            self.memory.add_message(session_id, "assistant", reply, lang)
+            return CommandResponse(
+                session_id=session_id,
+                language=lang,
+                reply_text=sanitize_spoken_reply(reply),
+                status="completed" if result.ok else "error",
+                tool_calls=[result.model_dump(mode="json")],
+                error=result.error,
+            )
+
         try:
             client = self._get_client()
         except RuntimeError as exc:
@@ -346,14 +427,20 @@ class GeminiRouter:
         }
 
         try:
-            response = client.models.generate_content(
-                model=self.settings.gemini_model,
-                contents=contents,
-                config=config,
+            response = await call_with_timeout_and_retry(
+                lambda: client.models.generate_content(
+                    model=self.settings.gemini_model,
+                    contents=contents,
+                    config=config,
+                ),
+                timeout_seconds=float(getattr(self.settings, "cloud_timeout_seconds", 8.0)),
+                max_retries=0,
+                should_retry=lambda _exc: False,
+                label="gemini.router.generate_content",
             )
         except Exception as exc:  # noqa: BLE001
-            err = f"Gemini routing error: {exc}"
-            logger.exception("Gemini call failed")
+            err = f"Gemini routing error: {summarize_cloud_error(exc)}"
+            logger.warning("Gemini call failed: %s", summarize_cloud_error(exc))
             return CommandResponse(
                 session_id=session_id,
                 language=lang,

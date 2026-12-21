@@ -15,6 +15,13 @@ def build_default_tool_specs() -> dict[str, ToolSpec]:
         build_look_at_screen_tool_spec(),
         # ---------------- Brain Memory Tools ----------------
         ToolSpec(
+            name="get_current_time",
+            description="Get the current local time and date in IST and UTC.",
+            target="brain",
+            safety_level=SafetyLevel.SAFE,
+            parameters_schema={"type": "object", "properties": {}, "required": []},
+        ),
+        ToolSpec(
             name="memory_save_fact",
             description="Save a user preference, name, or persistent fact in SQLite memory.",
             target="brain",
@@ -76,6 +83,32 @@ def build_default_tool_specs() -> dict[str, ToolSpec]:
                     },
                 },
                 "required": ["message"],
+            },
+        ),
+        ToolSpec(
+            name="generate_presentation",
+            description=(
+                "Generate a PowerPoint (.pptx) presentation deck on the laptop in the background "
+                "and notify the phone via ntfy with a private deep link to download over Tailscale "
+                "and share on WhatsApp. Use this for requests like 'make a presentation/deck/slides "
+                "on <topic> and send it to <name> on WhatsApp'."
+            ),
+            target="brain",
+            safety_level=SafetyLevel.SAFE,
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string", "description": "Presentation topic."},
+                    "num_slides": {
+                        "type": "integer",
+                        "description": "Total slide count including the title slide (3 to 12, default 6).",
+                    },
+                    "recipient_hint": {
+                        "type": "string",
+                        "description": "Optional recipient name to show on the phone share card (e.g. 'Rahul').",
+                    },
+                },
+                "required": ["topic"],
             },
         ),
         ToolSpec(

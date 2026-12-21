@@ -6,7 +6,6 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -25,6 +24,7 @@ from brain.meeting_scribe import MeetingScribe
 from brain.language import (
     build_confirmation_prompt,
     detect_language,
+    is_current_time_query,
     sanitize_spoken_reply,
     to_sarvam_tts_language,
 )
@@ -68,6 +68,7 @@ from brain.skills_manager import SkillsManager
 from brain.study_coach import StudyCoach
 from brain.telemetry import estimate_tokens, redact_secrets
 from brain.time_travel import TimeTravelWorkflowEngine
+from brain.time_utils import format_current_time_reply, get_current_time
 from brain.workers import BackgroundJobManager
 from pc_agent.session import LOCKED_USER_MESSAGE, is_tool_blocked_while_locked, is_windows_locked
 from shared.protocol import LanguageCode
@@ -82,30 +83,16 @@ from shared.safety import (
 
 logger = logging.getLogger(__name__)
 
-IST = timezone(timedelta(hours=5, minutes=30))
-
 VOICE_SYSTEM_INSTRUCTION = """You are JARVIS, a sharp, concise multilingual voice assistant controlling a Windows PC.
 
 Rules:
-1. Detect and match the user's spoken language/code-mix exactly: English, Marathi, Hindi, Hinglish, or Minglish.
+1. Detect and match the user's spoken language/code-mix exactly: English, Marathi, Hindi, Hinglish, or Minglish. When replying in Hindi/Hinglish or Marathi/Minglish, keep Hindi/Marathi words in Devanagari script and English words in English letters so TTS pronounces mixed sentences naturally.
 2. Keep spoken answers crisp and under 2 to 3 short sentences unless the user explicitly asks for detail.
 3. Never use markdown symbols (*, _, #, `, bullets, links, or code blocks) in spoken responses.
 4. Use structured tool calls whenever a time check, web search, or Windows PC action is requested.
 5. High-risk CONFIRM_REQUIRED tools are gated by the server ConfirmationManager. Never pretend they ran before confirmation.
 6. Never invent tool outputs; if a tool returns an error or the PC agent is offline, report it briefly and honestly in the user's language.
 """
-
-
-def get_current_time() -> dict[str, str]:
-    """Return the real current IST and UTC time and date."""
-    now_utc = datetime.now(timezone.utc)
-    now_ist = now_utc.astimezone(IST)
-    return {
-        "ist_time": now_ist.strftime("%I:%M %p"),
-        "ist_date": now_ist.strftime("%A, %d %B %Y"),
-        "ist_iso": now_ist.isoformat(),
-        "utc_iso": now_utc.isoformat(),
-    }
 
 
 def web_search_summary(query: str, *, http_client: httpx.Client | None = None, timeout: float = 10.0) -> dict[str, Any]:
@@ -208,6 +195,32 @@ STARTER_TOOL_SPECS: dict[str, ToolSpec] = {
             "required": ["message"],
         },
     ),
+    "generate_presentation": ToolSpec(
+        name="generate_presentation",
+        description=(
+            "Generate a PowerPoint (.pptx) presentation deck on the laptop in the background "
+            "and notify the phone via ntfy with a private deep link to download over Tailscale "
+            "and share on WhatsApp. Use for casual requests like 'make a 6-slide presentation "
+            "on cybersecurity basics and send it to Rahul on WhatsApp'."
+        ),
+        target="brain",
+        safety_level=ToolTier.SAFE,
+        parameters_schema={
+            "type": "object",
+            "properties": {
+                "topic": {"type": "string", "description": "Presentation topic."},
+                "num_slides": {
+                    "type": "integer",
+                    "description": "Total slide count including the title slide (3 to 12, default 6).",
+                },
+                "recipient_hint": {
+                    "type": "string",
+                    "description": "Optional recipient name for the phone share card (e.g. 'Rahul').",
+                },
+            },
+            "required": ["topic"],
+        },
+    ),
 }
 
 PC_TOOL_SPECS: dict[str, ToolSpec] = {
@@ -295,7 +308,7 @@ PC_TOOL_SPECS: dict[str, ToolSpec] = {
     ),
     "lock_or_shutdown": ToolSpec(
         name="lock_or_shutdown",
-        description="Lock, sleep, restart, or shut down the Windows PC.",
+        description="Lock or sleep the Windows PC immediately (SAFE), or restart/shut down with confirmation (CONFIRM_REQUIRED).",
         target="pc",
         safety_level=ToolTier.CONFIRM_REQUIRED,
         parameters_schema={
@@ -1422,6 +1435,8 @@ class VoiceLLMAgent:
         self.cloud_max_retries = cloud_max_retries
         self.max_tool_steps = max(1, int(max_tool_steps))
         self._session_interaction_ids: dict[str, str] = {}
+        self._session_history: dict[str, list[dict[str, str]]] = {}
+        self._max_history_messages = 20
         self.hass = hass_controller or HomeAssistantTVController(self.settings)
         self.scheduler = scheduler
         self.scene_runner = scene_runner or SceneRunner()
@@ -1545,6 +1560,31 @@ class VoiceLLMAgent:
                         tags=arguments.get("tags") if isinstance(arguments.get("tags"), list) else ["robot"],
                         markdown=True,
                     )
+                elif tool_name == "generate_presentation":
+                    from brain.ppt_routes import build_ppt_share_deep_link, send_ppt_ready_notification
+                    from brain.ppt_service import generate_pptx_deck
+
+                    topic = str(arguments.get("topic") or "").strip()
+                    num_slides = int(arguments.get("num_slides") or 6)
+                    recipient_hint = str(arguments.get("recipient_hint") or "").strip()
+                    deck = await asyncio.to_thread(
+                        generate_pptx_deck,
+                        topic,
+                        num_slides,
+                        api_key=self.api_key or None,
+                        model_id=self.model or None,
+                    )
+                    ntfy_res = await send_ppt_ready_notification(
+                        self.ntfy_bridge,
+                        result=deck,
+                        recipient_hint=recipient_hint,
+                    )
+                    output = {
+                        **deck,
+                        "recipient_hint": recipient_hint or None,
+                        "deep_link": build_ppt_share_deep_link(deck["filename"], recipient_hint),
+                        "ntfy": ntfy_res,
+                    }
                 elif tool_name == "web_search_summary":
                     output = web_search_summary(
                         str(arguments.get("query", "")),
@@ -2050,18 +2090,7 @@ class VoiceLLMAgent:
                 continue
             out = item["output"] or {}
             if item["name"] == "get_current_time":
-                t_str = out.get("ist_time", "")
-                d_str = out.get("ist_date", "")
-                if lang == LanguageCode.HI:
-                    parts.append(f"अभी {t_str} बजे हैं, तारीख {d_str} है।")
-                elif lang == LanguageCode.MR:
-                    parts.append(f"सध्या {t_str} वाजले आहेत, तारीख {d_str} आहे.")
-                elif lang == LanguageCode.HINGLISH:
-                    parts.append(f"Abhi {t_str} baje hain, aaj {d_str} hai.")
-                elif lang == LanguageCode.MINGLISH:
-                    parts.append(f"Aata {t_str} vajle aahet, aaj {d_str} aahe.")
-                else:
-                    parts.append(f"It is {t_str} IST on {d_str}.")
+                parts.append(format_current_time_reply(lang, out))
             elif item["name"] == "web_search_summary":
                 parts.append(sanitize_spoken_reply(str(out.get("summary", ""))))
             else:
@@ -2092,6 +2121,32 @@ class VoiceLLMAgent:
                 return bool(app_data.store_interactions)
         return bool(getattr(self.settings, "gemini_store_interactions", True))
 
+    def _record_session_turn(self, session_id: str, user_text: str, assistant_text: str) -> None:
+        """Keep the last N messages per session so short replies ('yes'/'no'/'open that') stay in context."""
+        sid = session_id or "default"
+        u = (user_text or "").strip()
+        a = (assistant_text or "").strip()
+        buf = self._session_history.setdefault(sid, [])
+        if u:
+            buf.append({"role": "user", "text": u})
+        if a:
+            buf.append({"role": "model", "text": a})
+        if len(buf) > self._max_history_messages:
+            del buf[: len(buf) - self._max_history_messages]
+
+    def _get_session_history(self, session_id: str) -> list[dict[str, str]]:
+        return list(self._session_history.get(session_id or "default", []))
+
+    def _format_recent_history(self, session_id: str) -> str:
+        turns = self._get_session_history(session_id)
+        if not turns:
+            return ""
+        lines = []
+        for item in turns[-self._max_history_messages :]:
+            speaker = "User" if item.get("role") == "user" else "JARVIS"
+            lines.append(f"{speaker}: {item.get('text', '')}")
+        return "Recent conversation:\n" + "\n".join(lines)
+
     def _invoke_gemini_turn(
         self,
         *,
@@ -2105,15 +2160,20 @@ class VoiceLLMAgent:
     ) -> tuple[Any, str | None]:
         """Prefer Gemini Interactions API (previous_interaction_id) when enabled & supported.
 
-        Falls back automatically to stateless ``models.generate_content`` when
-        ``store=False`` or if the session chain resets / client lacks Interactions API.
+        Falls back automatically to stateless ``models.generate_content`` with recent
+        session history when ``store=False`` or if the session chain resets / client lacks Interactions API.
         """
-        if store and self._supports_interactions_api(client):
+        history = self._get_session_history(session_id)
+        has_sdk_tools = any(not isinstance(t, dict) for t in (config.get("tools") or []))
+        if store and not has_sdk_tools and self._supports_interactions_api(client):
             prev_id = self._session_interaction_ids.get(session_id)
+            effective_sys = system_instruction
+            if not prev_id and history:
+                effective_sys = f"{system_instruction}\n\n{self._format_recent_history(session_id)}"
             kwargs: dict[str, Any] = {
                 "model": model,
                 "input": user_text,
-                "system_instruction": system_instruction,
+                "system_instruction": effective_sys,
                 "store": True,
             }
             if prev_id:
@@ -2131,6 +2191,8 @@ class VoiceLLMAgent:
                     logger.info("Resetting stale interaction chain for session '%s'.", session_id)
                     self._session_interaction_ids.pop(session_id, None)
                     kwargs.pop("previous_interaction_id", None)
+                    if history:
+                        kwargs["system_instruction"] = f"{system_instruction}\n\n{self._format_recent_history(session_id)}"
                     resp = client.interactions.create(**kwargs)
                     new_id = getattr(resp, "id", None) or getattr(resp, "interaction_id", None)
                     if new_id:
@@ -2140,9 +2202,15 @@ class VoiceLLMAgent:
                     raise
                 logger.warning("Interactions API failed (%s); falling back to stateless generate_content.", exc)
 
+        contents: list[dict[str, Any]] = [
+            {"role": item["role"], "parts": [{"text": item["text"]}]}
+            for item in history
+            if item.get("text")
+        ]
+        contents.append({"role": "user", "parts": [{"text": user_text}]})
         resp = client.models.generate_content(
             model=model,
-            contents=[{"role": "user", "parts": [{"text": user_text}]}],
+            contents=contents,
             config=config,
         )
         return resp, None
@@ -2402,16 +2470,20 @@ class VoiceLLMAgent:
         status, pending_action = self.confirmations.consume_decision(session_id, user_text)
         if status == "expired" and pending_action is not None:
             lang = LanguageCode(pending_action.language)
+            reply = self._format_cancelled_reply(lang, reason="expired")
+            self._record_session_turn(session_id, user_text, reply)
             return VoiceLLMResult(
-                assistant_text=self._format_cancelled_reply(lang, reason="expired"),
+                assistant_text=reply,
                 detected_language=lang,
                 language_code=to_sarvam_tts_language(lang),
                 tool_calls=[],
             )
         if status == "cancelled" and pending_action is not None:
             lang = LanguageCode(pending_action.language)
+            reply = self._format_cancelled_reply(lang, reason="cancelled")
+            self._record_session_turn(session_id, user_text, reply)
             return VoiceLLMResult(
-                assistant_text=self._format_cancelled_reply(lang, reason="cancelled"),
+                assistant_text=reply,
                 detected_language=lang,
                 language_code=to_sarvam_tts_language(lang),
                 tool_calls=[],
@@ -2426,6 +2498,7 @@ class VoiceLLMAgent:
             )
             tool_ms = round((time.perf_counter() - tool_t0) * 1000.0, 2)
             summary = self._format_fallback_tool_summary(lang, [res])
+            self._record_session_turn(session_id, user_text, summary)
             return VoiceLLMResult(
                 assistant_text=summary,
                 detected_language=lang,
@@ -2435,6 +2508,29 @@ class VoiceLLMAgent:
                 tool_ms=tool_ms,
                 provider="confirmation",
                 estimated_tokens=estimate_tokens(user_text, summary),
+            )
+
+        # Answer simple clock questions locally. This avoids a network/LLM round trip
+        # and keeps the most common voice command fast and dependable.
+        if self._client is None and is_current_time_query(user_text):
+            tool_t0 = time.perf_counter()
+            result = await self.execute_tool("get_current_time", {}, confirmed=False)
+            tool_ms = round((time.perf_counter() - tool_t0) * 1000.0, 2)
+            output = result.get("output") if isinstance(result.get("output"), dict) else {}
+            reply = (
+                format_current_time_reply(detected, output)
+                if result.get("ok")
+                else self._format_fallback_tool_summary(detected, [result])
+            )
+            return VoiceLLMResult(
+                assistant_text=sanitize_spoken_reply(reply),
+                detected_language=detected,
+                language_code=tts_lang,
+                tool_calls=[result],
+                error=result.get("error") if not result.get("ok") else None,
+                tool_ms=tool_ms,
+                provider="local_time",
+                estimated_tokens=estimate_tokens(user_text, reply),
             )
 
         # 2. Multi-step Whole Job Mode ("Plan and do..." or clearly multi-step request)
@@ -2548,10 +2644,13 @@ class VoiceLLMAgent:
                     user_text=user_text,
                     detected=detected,
                     tts_lang=tts_lang,
-                    memory_context=memory_context,
+                    memory_context="\n\n".join(
+                        part for part in (memory_context, self._format_recent_history(session_id)) if part
+                    ),
                 )
                 if not fallback_res.assistant_text:
                     fallback_res.assistant_text = status_entry.notice
+                self._record_session_turn(session_id, user_text, fallback_res.assistant_text)
                 return fallback_res
             err = f"Gemini error: {summarize_cloud_error(exc)}"
             logger.warning("Gemini generate_content failed: %s", redact_secrets(str(exc)))
@@ -2586,6 +2685,7 @@ class VoiceLLMAgent:
                     interaction_id=interaction_id,
                     estimated_tokens=estimate_tokens(system_instruction, user_text),
                 )
+            self._record_session_turn(session_id, user_text, reply)
             return VoiceLLMResult(
                 assistant_text=reply,
                 detail_text=detail,
@@ -2780,6 +2880,20 @@ class VoiceLLMAgent:
                     estimated_tokens=estimate_tokens(system_instruction, user_text, prompt),
                 )
 
+            # Speak a short action confirmation right before executing everyday safe actions.
+            try:
+                from brain.tts_queue import build_action_confirmation_phrase, speak_reply
+
+                confirm_phrase = build_action_confirmation_phrase(name, args, detected.value)
+                if confirm_phrase and getattr(self.settings, "always_speak_replies", True) and not getattr(self.settings, "quiet_mode", False):
+                    must_wait = (
+                        name in {"lock_or_shutdown", "pc_lock_or_shutdown"}
+                        and str(args.get("action") or args.get("mode") or "").strip().lower() == "sleep"
+                    )
+                    speak_reply(confirm_phrase, language=tts_lang, wait=must_wait, timeout=10.0)
+            except Exception as tts_exc:  # noqa: BLE001
+                logger.warning("[TTS] Pre-action confirmation speech failed: %s", tts_exc)
+
             tool_t0 = time.perf_counter()
             res = await self.execute_tool(name, args, confirmed=False)
             tool_elapsed_ms += (time.perf_counter() - tool_t0) * 1000.0
@@ -2818,6 +2932,7 @@ class VoiceLLMAgent:
         if not final_text:
             final_text = self._format_fallback_tool_summary(detected, tool_results)
 
+        self._record_session_turn(session_id, user_text, final_text)
         first_err = next((item["error"] for item in tool_results if not item["ok"]), None)
         return VoiceLLMResult(
             assistant_text=final_text,

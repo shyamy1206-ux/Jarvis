@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
-# Default alias map (Chrome, VS Code, Spotify, Notepad, File Explorer, Calculator, etc.)
+# Default alias map (Chrome, VS Code, Office, Spotify, Notepad, File Explorer, Calculator, etc.)
 APP_CONFIG_MAP: dict[str, list[str]] = {
     "chrome": ["chrome.exe"],
     "google chrome": ["chrome.exe"],
-    "vscode": ["code.cmd"],
-    "vs code": ["code.cmd"],
-    "code": ["code.cmd"],
+    "vscode": ["code.cmd", "code.exe", "Code.exe"],
+    "vs code": ["code.cmd", "code.exe", "Code.exe"],
+    "visual studio code": ["code.cmd", "code.exe", "Code.exe"],
+    "code": ["code.cmd", "code.exe", "Code.exe"],
     "spotify": ["spotify.exe"],
     "notepad": ["notepad.exe"],
     "explorer": ["explorer.exe"],
@@ -21,10 +26,200 @@ APP_CONFIG_MAP: dict[str, list[str]] = {
     "calc": ["calc.exe"],
     "paint": ["mspaint.exe"],
     "edge": ["msedge.exe"],
+    "microsoft edge": ["msedge.exe"],
     "terminal": ["wt.exe"],
+    "windows terminal": ["wt.exe"],
     "cmd": ["cmd.exe"],
+    "command prompt": ["cmd.exe"],
     "powershell": ["powershell.exe"],
+    "word": ["WINWORD.EXE"],
+    "microsoft word": ["WINWORD.EXE"],
+    "ms word": ["WINWORD.EXE"],
+    "winword": ["WINWORD.EXE"],
+    "excel": ["EXCEL.EXE"],
+    "microsoft excel": ["EXCEL.EXE"],
+    "ms excel": ["EXCEL.EXE"],
+    "powerpoint": ["POWERPNT.EXE"],
+    "microsoft powerpoint": ["POWERPNT.EXE"],
+    "ms powerpoint": ["POWERPNT.EXE"],
+    "outlook": ["OUTLOOK.EXE"],
+    "onenote": ["ONENOTE.EXE"],
 }
+
+# Well-known Windows installation paths checked if PATH and App Paths registry miss.
+_KNOWN_INSTALL_PATHS: dict[str, list[str]] = {
+    "word": [
+        r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+    ],
+    "microsoft word": [
+        r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+    ],
+    "ms word": [
+        r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\WINWORD.EXE",
+    ],
+    "excel": [
+        r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\EXCEL.EXE",
+    ],
+    "microsoft excel": [
+        r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\EXCEL.EXE",
+    ],
+    "powerpoint": [
+        r"C:\Program Files\Microsoft Office\root\Office16\POWERPNT.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\POWERPNT.EXE",
+    ],
+    "microsoft powerpoint": [
+        r"C:\Program Files\Microsoft Office\root\Office16\POWERPNT.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\POWERPNT.EXE",
+    ],
+    "outlook": [
+        r"C:\Program Files\Microsoft Office\root\Office16\OUTLOOK.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\OUTLOOK.EXE",
+    ],
+    "onenote": [
+        r"C:\Program Files\Microsoft Office\root\Office16\ONENOTE.EXE",
+        r"C:\Program Files (x86)\Microsoft Office\root\Office16\ONENOTE.EXE",
+    ],
+    "chrome": [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ],
+    "google chrome": [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ],
+    "edge": [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ],
+    "vscode": [
+        os.path.expandvars(r"%LocalAppData%\Programs\Microsoft VS Code\Code.exe"),
+        r"C:\Program Files\Microsoft VS Code\Code.exe",
+    ],
+    "vs code": [
+        os.path.expandvars(r"%LocalAppData%\Programs\Microsoft VS Code\Code.exe"),
+        r"C:\Program Files\Microsoft VS Code\Code.exe",
+    ],
+    "code": [
+        os.path.expandvars(r"%LocalAppData%\Programs\Microsoft VS Code\Code.exe"),
+        r"C:\Program Files\Microsoft VS Code\Code.exe",
+    ],
+}
+
+
+def _lookup_windows_app_path(exe_name: str) -> str | None:
+    """Query HKCU/HKLM App Paths registry for an executable path."""
+    if sys.platform != "win32" or not exe_name:
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+
+    candidates = [exe_name]
+    if not exe_name.lower().endswith(".exe"):
+        candidates.append(f"{exe_name}.exe")
+
+    for name in candidates:
+        subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{name}"
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    val, _ = winreg.QueryValueEx(key, None)
+                    if val:
+                        cleaned = str(val).strip().strip('"')
+                        if os.path.isfile(cleaned):
+                            return cleaned
+            except OSError:
+                continue
+    return None
+
+
+def _lookup_start_menu_shortcut(query: str) -> str | None:
+    """Search Windows Start Menu .lnk shortcuts matching ``query``."""
+    if sys.platform != "win32":
+        return None
+    target = query.strip().lower()
+    if not target:
+        return None
+
+    roots = [
+        Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+    ]
+    exact_match: str | None = None
+    partial_match: str | None = None
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for lnk in root.rglob("*.lnk"):
+                stem = lnk.stem.strip().lower()
+                if stem == target:
+                    exact_match = str(lnk)
+                    break
+                if partial_match is None and target in stem:
+                    partial_match = str(lnk)
+        except OSError:
+            continue
+        if exact_match:
+            return exact_match
+    return partial_match
+
+
+def resolve_windows_app(
+    app_name: str,
+    *,
+    custom_map: dict[str, list[str]] | None = None,
+) -> tuple[str, list[str] | None]:
+    """Resolve an app name to a launchable target path/executable.
+
+    Returns ``(target, cmd_list)``. When ``cmd_list`` is None, launch via ``os.startfile(target)``.
+    """
+    cleaned = (app_name or "").strip()
+    lowered = cleaned.lower()
+
+    # 1. Explicit existing file path
+    if os.path.isfile(cleaned):
+        if cleaned.lower().endswith(".lnk"):
+            return cleaned, None
+        return cleaned, [cleaned]
+
+    merged: dict[str, list[str]] = dict(APP_CONFIG_MAP)
+    if custom_map:
+        for k, v in custom_map.items():
+            merged[k.strip().lower()] = v
+
+    candidates = merged.get(lowered, [cleaned])
+
+    # 2. Check PATH via shutil.which
+    for cand in candidates:
+        found = shutil.which(cand)
+        if found:
+            return found, [found]
+
+    # 3. Check Windows App Paths registry
+    for cand in candidates:
+        reg_path = _lookup_windows_app_path(cand)
+        if reg_path:
+            return reg_path, [reg_path]
+
+    # 4. Check well-known Office 16 / Program Files paths
+    for known in _KNOWN_INSTALL_PATHS.get(lowered, []):
+        if known and os.path.isfile(known):
+            return known, [known]
+
+    # 5. Check Start Menu .lnk shortcuts
+    shortcut = _lookup_start_menu_shortcut(cleaned)
+    if shortcut:
+        return shortcut, None
+
+    # 6. Default fallback to first candidate
+    return candidates[0], [candidates[0]]
 
 
 def open_application(
@@ -32,19 +227,23 @@ def open_application(
     *,
     custom_map: dict[str, list[str]] | None = None,
 ) -> dict[str, Any]:
-    """Launch a Windows desktop application by friendly alias or executable path."""
+    """Launch a Windows desktop application by friendly alias, registry, Start Menu, or path."""
     cleaned = (app_name or "").strip()
     if not cleaned:
         raise ValueError("Missing required 'app_name' argument.")
 
-    merged: dict[str, list[str]] = dict(APP_CONFIG_MAP)
-    if custom_map:
-        for k, v in custom_map.items():
-            merged[k.strip().lower()] = v
-
-    cmd = merged.get(cleaned.lower(), [cleaned])
-    subprocess.Popen(cmd, shell=False)
-    return {"app_name": cleaned, "launched": cmd[0]}
+    target, cmd = resolve_windows_app(cleaned, custom_map=custom_map)
+    try:
+        if cmd is None and hasattr(os, "startfile"):
+            os.startfile(target)  # type: ignore[attr-defined]
+        else:
+            launch_cmd = cmd if cmd is not None else [target]
+            subprocess.Popen(launch_cmd, shell=False)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"'{cleaned}' does not appear to be installed on this PC (tried '{target}')."
+        ) from exc
+    return {"app_name": cleaned, "launched": target}
 
 
 def list_running_apps(timeout: int = 15) -> dict[str, Any]:

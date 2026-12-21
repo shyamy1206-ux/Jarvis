@@ -15,9 +15,13 @@ Double-click (via pythonw.exe or PyInstaller) to run JARVIS with zero PowerShell
 from __future__ import annotations
 
 import argparse
+import asyncio
+import atexit
 import ctypes
 import logging
+import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -27,6 +31,7 @@ from typing import Any, Callable
 import httpx
 
 from brain.app_settings import AppSettingsStore
+from pc_agent.config import normalize_brain_urls, resolve_active_auth_token
 from pc_agent.consent import PauseController
 from pc_agent.tray_app import build_tray_icon_image, setup_rolling_logger
 from shared.app_paths import get_logs_dir, get_resource_path
@@ -54,7 +59,8 @@ def _lazy_unregister_hotkey(hotkey: str = DEFAULT_QUICK_BAR_HOTKEY) -> bool:
 
     return unregister_quick_bar_hotkey(hotkey)
 
-DEFAULT_HOST = "127.0.0.1"
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_CONNECT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 APP_WINDOW_TITLE = "JARVIS"
 ICON_RELATIVE_PATH = "pc_agent/assets/jarvis.ico"
@@ -86,10 +92,14 @@ def load_tray_icon(*, paused: bool = False) -> Any:
     return build_tray_icon_image(paused=paused)
 
 
+def _connect_host(host: str) -> str:
+    return DEFAULT_CONNECT_HOST if host in {"0.0.0.0", "::", ""} else host
+
+
 def is_port_in_use(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, timeout: float = 0.4) -> bool:
     """Return True if a TCP server is already accepting connections on ``host:port``."""
     try:
-        with socket.create_connection((host, int(port)), timeout=timeout):
+        with socket.create_connection((_connect_host(host), int(port)), timeout=timeout):
             return True
     except OSError:
         return False
@@ -97,7 +107,7 @@ def is_port_in_use(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, timeout: 
 
 def is_jarvis_healthy(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, timeout: float = 1.0) -> bool:
     """Return True if ``http://host:port/health`` responds with a healthy JARVIS Brain."""
-    url = f"http://{host}:{int(port)}/health"
+    url = f"http://{_connect_host(host)}:{int(port)}/health"
     try:
         resp = httpx.get(url, timeout=timeout)
         if resp.status_code != 200:
@@ -214,6 +224,7 @@ class BackgroundBrainServer:
         self._server: Any | None = None
         self._thread: threading.Thread | None = None
         self.error: BaseException | None = None
+        self.on_app_ready: Callable[[Any], None] | None = None
 
     @property
     def is_running(self) -> bool:
@@ -236,6 +247,9 @@ class BackgroundBrainServer:
                     from brain.server import app as brain_app
 
                     target_app = brain_app
+
+                if hasattr(self, "on_app_ready") and self.on_app_ready is not None:
+                    self.on_app_ready(target_app)
 
                 # log_config=None keeps uvicorn completely safe under pythonw.exe / --noconsole
                 # where sys.stdout/sys.stderr may be None.
@@ -268,6 +282,194 @@ class BackgroundBrainServer:
         self._server = None
 
 
+class BackgroundPCAgent:
+    """Manages the local Windows PC Agent worker with auto-reconnect and clean shutdown.
+
+    In dev/source mode, runs ``python -m pc_agent.client`` as a hidden child process
+    so it stays isolated and cleanly terminates with ``desktop_app.py`` (no orphans).
+    In PyInstaller frozen builds, runs ``PCAgentClient`` in a daemon thread instead.
+    """
+
+    def __init__(
+        self,
+        *,
+        host: str = DEFAULT_HOST,
+        port: int = DEFAULT_PORT,
+        auth_token: str = "",
+        device_id: str = "pc",
+        ws_url: str = "",
+        http_url: str = "",
+        logger: logging.Logger | None = None,
+        use_subprocess: bool | None = None,
+    ) -> None:
+        connect_host = DEFAULT_CONNECT_HOST if host in {"0.0.0.0", "::", ""} else host
+        self.ws_url = ws_url.strip() or f"ws://{connect_host}:{int(port)}/ws/agent"
+        self.http_url = http_url.strip() or f"http://{connect_host}:{int(port)}"
+        self.auth_token = auth_token
+        self.device_id = device_id
+        self.logger = logger or logging.getLogger("jarvis.desktop")
+        self._use_subprocess = (not getattr(sys, "frozen", False)) if use_subprocess is None else bool(use_subprocess)
+        self._proc: subprocess.Popen[Any] | None = None
+        self._log_file: Any | None = None
+        self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._stopping = False
+        self._atexit_registered = False
+
+    @property
+    def is_running(self) -> bool:
+        if self._proc is not None and self._proc.poll() is None:
+            return True
+        return self._thread is not None and self._thread.is_alive()
+
+    def _resolve_token(self) -> str:
+        token = (self.auth_token or "").strip()
+        if token:
+            return token
+        try:
+            from brain.config import get_settings
+
+            brain_token = (get_settings().jarvis_auth_token or "").strip()
+            if brain_token:
+                return brain_token
+        except Exception:  # noqa: BLE001
+            pass
+        return resolve_active_auth_token()
+
+    def start(self) -> None:
+        if self.is_running:
+            return
+        self._stopping = False
+        token = self._resolve_token()
+        if not token:
+            self.logger.warning(
+                "JARVIS_AUTH_TOKEN is empty when starting local PC Agent; worker will retry every 3s."
+            )
+
+        if self._use_subprocess:
+            self._start_subprocess(token)
+        else:
+            self._start_thread(token)
+
+        if not self._atexit_registered:
+            atexit.register(self.stop)
+            self._atexit_registered = True
+
+    def _start_subprocess(self, token: str) -> None:
+        log_path = get_logs_dir() / "pc_agent.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["JARVIS_BRAIN_WS_URL"] = self.ws_url
+        env["JARVIS_BRAIN_HTTP_URL"] = self.http_url
+        env["JARVIS_PC_DEVICE_ID"] = self.device_id
+        if token:
+            env["JARVIS_AUTH_TOKEN"] = token
+
+        kwargs: dict[str, Any] = {
+            "cwd": str(Path(__file__).resolve().parent),
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        try:
+            self._log_file = open(log_path, "a", encoding="utf-8")
+            kwargs["stdout"] = self._log_file
+            kwargs["stderr"] = self._log_file
+            py_exe = sys.executable
+            self._proc = subprocess.Popen([py_exe, "-m", "pc_agent.client"], **kwargs)
+            self.logger.info(
+                "Started local PC Agent subprocess (PID %s) connecting to %s",
+                self._proc.pid,
+                self.ws_url,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.logger.exception("Failed to start local PC Agent subprocess: %s", exc)
+            self._close_log_file()
+
+    def _start_thread(self, token: str) -> None:
+        from pc_agent.client import PCAgentClient, setup_pc_agent_logger
+        from pc_agent.config import PCAgentSettings
+
+        setup_pc_agent_logger()
+        settings = PCAgentSettings(
+            JARVIS_AUTH_TOKEN=token,
+            JARVIS_BRAIN_WS_URL=self.ws_url,
+            JARVIS_BRAIN_HTTP_URL=self.http_url,
+            JARVIS_PC_DEVICE_ID=self.device_id,
+        )
+
+        def _runner() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            stop_evt = asyncio.Event()
+            self._loop = loop
+            self._stop_event = stop_evt
+            try:
+                client = PCAgentClient(
+                    settings=settings,
+                    token_provider=self._resolve_token,
+                )
+                loop.run_until_complete(client.run_forever(stop_event=stop_evt, retry_interval=3.0))
+            except Exception as exc:  # noqa: BLE001
+                self.logger.exception("Local PC Agent thread stopped: %s", exc)
+            finally:
+                try:
+                    loop.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._loop = None
+                self._stop_event = None
+
+        self._thread = threading.Thread(target=_runner, name="jarvis-pc-agent", daemon=True)
+        self._thread.start()
+        self.logger.info("Started local PC Agent thread connecting to %s", self.ws_url)
+
+    def _close_log_file(self) -> None:
+        if self._log_file is not None:
+            try:
+                self._log_file.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._log_file = None
+
+    def stop(self, timeout: float = 3.0) -> None:
+        self._stopping = True
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.5)
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug("Error terminating PC Agent subprocess: %s", exc)
+        self._close_log_file()
+
+        loop = self._loop
+        stop_evt = self._stop_event
+        if loop is not None and stop_evt is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(stop_evt.set)
+            except RuntimeError:
+                pass
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+    def restart(self) -> None:
+        self.stop(timeout=2.0)
+        self.start()
+
+
 class JarvisDesktopApp:
     """Coordinates Brain server, WebView2 window, tray icon, Voice Orb, and Alt+J quick bar."""
 
@@ -279,8 +481,12 @@ class JarvisDesktopApp:
         window_title: str = APP_WINDOW_TITLE,
         enable_orb: bool | None = None,
         enable_hotkey: bool | None = None,
+        enable_pc_agent: bool = True,
+        pc_agent_only: bool = False,
+        cloud_brain_url: str = "",
         settings_store: AppSettingsStore | None = None,
         server_factory: Callable[..., Any] | None = None,
+        pc_agent_factory: Callable[..., Any] | None = None,
         port_checker: Callable[[str, int], bool] | None = None,
         window_activator: Callable[[str], bool] | None = None,
         readiness_waiter: Callable[..., bool] | None = None,
@@ -290,11 +496,34 @@ class JarvisDesktopApp:
         logger: logging.Logger | None = None,
     ) -> None:
         self.host = host
+        self.connect_host = _connect_host(host)
         self.port = int(port)
         self.window_title = window_title
-        self.base_url = f"http://{self.host}:{self.port}"
+        eff_cloud = (
+            cloud_brain_url
+            or os.environ.get("CLOUD_BRAIN_URL", "")
+            or os.environ.get("JARVIS_BRAIN_URL", "")
+        ).strip()
+        self.cloud_brain_url = eff_cloud
+        self.pc_agent_only = bool(pc_agent_only)
+        if eff_cloud:
+            norm_http, norm_ws = normalize_brain_urls(eff_cloud)
+            self._cloud_http_url = norm_http
+            self._cloud_ws_url = norm_ws
+        else:
+            self._cloud_http_url = ""
+            self._cloud_ws_url = ""
+        self.base_url = self._cloud_http_url or f"http://{self.connect_host}:{self.port}"
         self.dashboard_url = f"{self.base_url}/dashboard"
-        self.ws_url = f"ws://{self.host}:{self.port}/ws/dashboard"
+        if self._cloud_http_url:
+            ws_origin = (
+                "wss://" + self._cloud_http_url[8:]
+                if self._cloud_http_url.startswith("https://")
+                else "ws://" + self._cloud_http_url[7:]
+            )
+            self.ws_url = f"{ws_origin}/ws/dashboard"
+        else:
+            self.ws_url = f"ws://{self.connect_host}:{self.port}/ws/dashboard"
 
         if logger is not None:
             self.logger = logger
@@ -310,6 +539,7 @@ class JarvisDesktopApp:
         features = self.settings_store.data.features
         self.orb_enabled = bool(features.get("floating_voice_orb", True)) if enable_orb is None else enable_orb
         self.hotkey_enabled = bool(features.get("silent_hotkey_alt_j", True)) if enable_hotkey is None else enable_hotkey
+        self.pc_agent_enabled = bool(enable_pc_agent)
 
         self.pause = PauseController(initial_paused=False)
         self._port_checker = port_checker or is_port_in_use
@@ -318,11 +548,22 @@ class JarvisDesktopApp:
         self._server_factory = server_factory or (
             lambda host, port, logger: BackgroundBrainServer(host=host, port=port, logger=logger)
         )
+        self._pc_agent_factory = pc_agent_factory or (
+            lambda host, port, logger: BackgroundPCAgent(
+                host=_connect_host(host),
+                port=port,
+                auth_token=resolve_active_auth_token(self.settings_store.data.jarvis_auth_token),
+                ws_url=self._cloud_ws_url,
+                http_url=self._cloud_http_url,
+                logger=logger,
+            )
+        )
         self._hotkey_register = hotkey_register or _lazy_register_hotkey
         self._hotkey_unregister = hotkey_unregister or _lazy_unregister_hotkey
         self._orb_runner = orb_runner or _lazy_run_orb
 
         self._server: Any | None = None
+        self._pc_agent: Any | None = None
         self._watchdog: Any | None = None
         self._window: Any | None = None
         self._icon: Any | None = None
@@ -354,12 +595,27 @@ class JarvisDesktopApp:
         return True
 
     def start_background_services(self) -> bool:
-        """Start Brain server, wait for readiness, and launch optional Orb & Alt+J hotkey."""
+        """Start Brain server (unless pc_agent_only), wait for readiness, and launch optional Orb & Alt+J hotkey."""
         self._stop_event.clear()
         self._quitting = False
         self._shutdown_done = False
 
+        if self.pc_agent_only:
+            self.logger.info(
+                "Running in PC-Agent-only mode (no local Brain server on port %s; target=%s).",
+                self.port,
+                self._cloud_ws_url or f"ws://{self.connect_host}:{self.port}/ws/agent",
+            )
+            self.start_pc_agent()
+            if self.hotkey_enabled:
+                self.start_quick_bar_hotkey()
+            if self.orb_enabled:
+                self.start_voice_orb()
+            return True
+
         self._server = self._server_factory(self.host, self.port, self.logger)
+        if hasattr(self._server, "on_app_ready"):
+            self._server.on_app_ready = self._attach_brain_callbacks
         self._server.start()
         ready = self._readiness_waiter(
             self.host,
@@ -372,11 +628,41 @@ class JarvisDesktopApp:
             self.shutdown()
             return False
 
+        if self.pc_agent_enabled:
+            self.start_pc_agent()
         if self.hotkey_enabled:
             self.start_quick_bar_hotkey()
         if self.orb_enabled:
             self.start_voice_orb()
         self.start_server_watchdog()
+        return True
+
+    def _attach_brain_callbacks(self, brain_app: Any) -> None:
+        state = getattr(brain_app, "state", None)
+        if state is not None:
+            state.pc_agent_reconnect_callback = self.restart_pc_agent
+
+    def start_pc_agent(self) -> None:
+        if self._pc_agent is not None and getattr(self._pc_agent, "is_running", False):
+            return
+        self._pc_agent = self._pc_agent_factory(self.host, self.port, self.logger)
+        self._pc_agent.start()
+
+    def stop_pc_agent(self, timeout: float = 3.0) -> None:
+        agent = self._pc_agent
+        self._pc_agent = None
+        if agent is not None:
+            try:
+                agent.stop(timeout=timeout)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug("Error stopping local PC Agent: %s", exc)
+
+    def restart_pc_agent(self) -> bool:
+        if self._quitting or not self.pc_agent_enabled:
+            return False
+        self.logger.info("Reconnecting local PC Agent worker...")
+        self.stop_pc_agent(timeout=2.0)
+        self.start_pc_agent()
         return True
 
     def start_server_watchdog(self, interval_seconds: float = DEFAULT_HEALTH_INTERVAL_SECONDS) -> None:
@@ -403,6 +689,8 @@ class JarvisDesktopApp:
             except Exception as exc:  # noqa: BLE001
                 self.logger.debug("Error stopping stalled server during restart: %s", exc)
         self._server = self._server_factory(self.host, self.port, self.logger)
+        if hasattr(self._server, "on_app_ready"):
+            self._server.on_app_ready = self._attach_brain_callbacks
         self._server.start()
 
     def start_voice_orb(self) -> None:
@@ -570,6 +858,9 @@ class JarvisDesktopApp:
         # 2. Stop Floating Voice Orb + WS thread
         self.stop_voice_orb(timeout=2.0)
 
+        # 2b. Stop local PC Agent worker cleanly (no orphan Python process)
+        self.stop_pc_agent(timeout=3.0)
+
         # 3. Stop FastAPI / uvicorn Brain server
         if self._server is not None:
             try:
@@ -604,6 +895,19 @@ class JarvisDesktopApp:
 
     def run(self) -> int:
         """Main desktop lifecycle: single-instance check -> server -> tray -> WebView2 window."""
+        if self.pc_agent_only:
+            if not self.start_background_services():
+                return 1
+            self.start_tray_icon()
+            try:
+                while not self._stop_event.is_set():
+                    self._stop_event.wait(0.5)
+            except KeyboardInterrupt:
+                pass
+            finally:
+                self.shutdown()
+            return 0
+
         if not self.check_single_instance():
             return 0
 
@@ -631,7 +935,7 @@ class JarvisDesktopApp:
             width=1260,
             height=820,
             min_size=(900, 620),
-            background_color="#f4f7fb",
+            background_color="#040812",
             text_select=True,
         )
         self._window = window
@@ -654,10 +958,21 @@ class JarvisDesktopApp:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="JARVIS Native Windows Desktop App")
-    parser.add_argument("--host", default=DEFAULT_HOST, help="Bind host for Brain server (default: 127.0.0.1)")
+    parser.add_argument("--host", default=DEFAULT_HOST, help="Bind host for Brain server (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="Bind port for Brain server (default: 8000)")
     parser.add_argument("--no-orb", action="store_true", help="Disable the Floating Voice Orb on launch")
     parser.add_argument("--no-hotkey", action="store_true", help="Disable the global Alt+J Quick Bar hotkey")
+    parser.add_argument("--no-pc-agent", action="store_true", help="Disable auto-starting the local PC Agent worker")
+    parser.add_argument(
+        "--pc-agent-only",
+        action="store_true",
+        help="Run only the outbound Windows PC Agent ('hands') without hosting the local Brain server on port 8000",
+    )
+    parser.add_argument(
+        "--cloud-brain-url",
+        default="",
+        help="Cloud Brain URL (e.g. https://your-jarvis.onrender.com) for outbound wss:// PC Agent connection",
+    )
     return parser.parse_args(argv)
 
 
@@ -668,6 +983,9 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         enable_orb=False if args.no_orb else None,
         enable_hotkey=False if args.no_hotkey else None,
+        enable_pc_agent=not args.no_pc_agent,
+        pc_agent_only=args.pc_agent_only,
+        cloud_brain_url=args.cloud_brain_url,
     )
     return desktop.run()
 

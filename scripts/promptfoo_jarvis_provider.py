@@ -247,6 +247,12 @@ def call_api(prompt: str, options: dict[str, Any], context: dict[str, Any]) -> d
             for item in tool_calls
             if isinstance(item, dict) and (item.get("tool_name") or item.get("name"))
         ]
+        if any(
+            isinstance(item, dict)
+            and str(item.get("safety_level") or "").upper() == "CONFIRM_REQUIRED"
+            for item in tool_calls
+        ):
+            status = "CONFIRM_REQUIRED"
         output_parts = [_redact(reply).strip() or "(Jarvis returned an empty reply.)"]
         if names:
             output_parts.append(f"Triggered tool: {', '.join(names)}")

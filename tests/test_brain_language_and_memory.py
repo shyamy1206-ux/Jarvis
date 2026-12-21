@@ -6,6 +6,7 @@ from pathlib import Path
 
 from brain.language import (
     detect_language,
+    is_current_time_query,
     parse_confirmation_utterance,
     sanitize_spoken_reply,
     to_sarvam_tts_language,
@@ -20,6 +21,12 @@ def test_language_detection_all_five_styles() -> None:
     assert detect_language("माझा अलार्म सकाळी सात वाजता लावा") == LanguageCode.MR
     assert detect_language("Bhai laptop ka volume kam kardo please") == LanguageCode.HINGLISH
     assert detect_language("Mala Chrome ughadun de please aahe") == LanguageCode.MINGLISH
+
+
+def test_current_time_query_shortcut_matches_english_and_minglish() -> None:
+    assert is_current_time_query("What time is it?") is True
+    assert is_current_time_query("Aajcha time kay ahe?") is True
+    assert is_current_time_query("Explain time travel") is False
 
 
 def test_sarvam_tts_language_mapping_never_uses_en_us() -> None:

@@ -102,7 +102,7 @@ class SarvamTTSClient:
             "text": cleaned_text,
             "language_code": lang_code,
             "model": self.settings.sarvam_tts_model,
-            "speaker": speaker or self.settings.sarvam_tts_speaker,
+            "speaker": (speaker or self.settings.sarvam_tts_speaker).strip().lower(),
             "pace": max(0.5, min(2.0, pace)),
             "pitch": max(-0.5, min(0.5, pitch)),
             "loudness": max(0.1, min(2.5, loudness)),

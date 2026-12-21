@@ -8,7 +8,7 @@ import wave
 from brain.config import Settings, get_settings
 from brain.language import to_sarvam_tts_language
 from brain.sarvam_stt import STTResult, SarvamSTTClient, SarvamSTTError
-from brain.sarvam_tts import SarvamTTSClient, SarvamTTSError
+from brain.sarvam_tts import SUPPORTED_TTS_LANGUAGES, SarvamTTSClient, SarvamTTSError
 from brain.voice_nokey import (
     load_indic_conformer_hook,
     synthesize_speech_nokey,
@@ -105,18 +105,38 @@ async def synthesize_speech(
     codec: str | None = None,
     sample_rate: int | None = None,
 ) -> bytes:
-    """Synthesize speech via Sarvam Bulbul V4 Flash if SARVAM_API_KEY is set, else key-free edge-tts."""
+    """Synthesize speech via Sarvam Bulbul TTS primary, falling back to edge-tts/pyttsx3 on any error."""
+    import logging
+
+    logger = logging.getLogger("jarvis.tts")
     cfg = settings or get_settings()
     if tts_client is None and not cfg.sarvam_api_key:
+        logger.warning(
+            "[TTS] SARVAM_API_KEY is not configured; falling back to key-free edge-tts / offline pyttsx3."
+        )
         audio_bytes, _codec, _engine = await synthesize_speech_nokey(text, language_code)
         return audio_bytes
     client = tts_client or SarvamTTSClient(cfg)
     normalized_lang = normalize_tts_language_code(language_code)
-    result = await client.synthesize(
-        text,
-        language=normalized_lang,
-        speaker=speaker,
-        codec=codec,
-        sample_rate=sample_rate,
-    )
-    return result.audio_bytes
+    if normalized_lang not in SUPPORTED_TTS_LANGUAGES:
+        raise SarvamTTSError(
+            f"Unsupported Sarvam TTS language_code '{normalized_lang}'. "
+            "Use e.g. 'en-IN', 'hi-IN', or 'mr-IN' (en-US is rejected)."
+        )
+    try:
+        result = await client.synthesize(
+            text,
+            language=normalized_lang,
+            speaker=speaker,
+            codec=codec,
+            sample_rate=sample_rate,
+        )
+        return result.audio_bytes
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[TTS] Sarvam AI TTS failed (%s: %s); automatically falling back to edge-tts / offline pyttsx3.",
+            type(exc).__name__,
+            exc,
+        )
+        audio_bytes, _codec, _engine = await synthesize_speech_nokey(text, normalized_lang)
+        return audio_bytes

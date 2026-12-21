@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color as AndroidColor
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkRequest
@@ -14,7 +16,9 @@ import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.util.Base64
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -50,6 +54,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var hybridRouter: HybridRouter
     private lateinit var pendingTaskQueue: PendingTaskQueueManager
     private lateinit var liveCoachClient: LiveCoachClient
+    private lateinit var speechManager: JarvisSpeechManager
     private var lastServiceConnected: Boolean = false
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -108,12 +113,34 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val pickPhotoLauncher = registerForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                contentResolver.openInputStream(uri)?.use { stream ->
+                    val bmp = BitmapFactory.decodeStream(stream)
+                    if (bmp != null) {
+                        uiState = uiState.copy(capturedBitmap = bmp, visionReply = "")
+                    }
+                }
+            } catch (exc: Exception) {
+                uiState = uiState.copy(localUiError = "Could not load selected photo: ${exc.message}")
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
 
         apiClient = JarvisApiClient()
         pendingTaskQueue = PendingTaskQueueManager(SqlitePendingTaskStore(applicationContext))
         liveCoachClient = LiveCoachClient()
+        speechManager = JarvisSpeechManager(applicationContext)
         val prefs = encryptedPrefs()
         val initialServer = prefs.getString("server_url", "")
             ?.ifBlank { JarvisEndpoints.normalizeHttpBase(BuildConfig.DEFAULT_WS_URL).orEmpty() }
@@ -131,6 +158,11 @@ class MainActivity : ComponentActivity() {
         val initialLiveModel = LiveCoachConfig.normalizeModel(
             prefs.getString("gemini_live_model", LiveCoachConfig.DEFAULT_MODEL)
         )
+        val initialAlwaysSpeak = prefs.getBoolean("always_speak_replies", true)
+        val initialQuietMode = prefs.getBoolean("quiet_mode", false)
+        val initialAskBeforeLockSleep = prefs.getBoolean("ask_before_lock_sleep", false)
+        speechManager.alwaysSpeakReplies = initialAlwaysSpeak
+        speechManager.quietMode = initialQuietMode
 
         uiState = uiState.copy(
             serverUrl = initialServer,
@@ -138,7 +170,10 @@ class MainActivity : ComponentActivity() {
             deviceId = initialDeviceId,
             pcMacAddress = initialMac,
             offlineBrainPreferred = initialOfflinePref,
-            geminiLiveModel = initialLiveModel
+            geminiLiveModel = initialLiveModel,
+            alwaysSpeakReplies = initialAlwaysSpeak,
+            quietMode = initialQuietMode,
+            askBeforeLockSleep = initialAskBeforeLockSleep
         )
 
         initHybridRouter()
@@ -154,10 +189,12 @@ class MainActivity : ComponentActivity() {
             val engineError by localBrainManager.lastError.collectAsState()
             val liveCoachState by liveCoachClient.state.collectAsState()
             val pendingTasks by pendingTaskQueue.tasks.collectAsState()
+            val isSpeaking by speechManager.isSpeaking.collectAsState()
 
             val effectiveOrb = when {
                 connState.isPaused -> VoiceOrbMode.PAUSED
                 uiState.isSendingPrompt -> VoiceOrbMode.THINKING
+                isSpeaking -> VoiceOrbMode.SPEAKING
                 else -> uiState.orbMode
             }
 
@@ -191,6 +228,12 @@ class MainActivity : ComponentActivity() {
                     withCameraPermission {
                         capturePhotoLauncher.launch(null)
                     }
+                },
+                onPickPhoto = {
+                    pickPhotoLauncher.launch("image/*")
+                },
+                onClearCapturedPhoto = {
+                    uiState = uiState.copy(capturedBitmap = null, visionReply = "")
                 },
                 onVisionQuestionChange = { q -> uiState = uiState.copy(visionQuestion = q) },
                 onAskVision = { analyzeCapturedPhoto() },
@@ -250,6 +293,20 @@ class MainActivity : ComponentActivity() {
                         uiState = uiState.copy(offlineBrainPreferred = enabled, localUiError = null)
                     }
                 },
+                onToggleAlwaysSpeak = { enabled ->
+                    encryptedPrefs().edit().putBoolean("always_speak_replies", enabled).apply()
+                    speechManager.alwaysSpeakReplies = enabled
+                    uiState = uiState.copy(alwaysSpeakReplies = enabled)
+                },
+                onToggleQuietMode = { enabled ->
+                    encryptedPrefs().edit().putBoolean("quiet_mode", enabled).apply()
+                    speechManager.quietMode = enabled
+                    uiState = uiState.copy(quietMode = enabled)
+                },
+                onToggleAskBeforeLockSleep = { enabled ->
+                    encryptedPrefs().edit().putBoolean("ask_before_lock_sleep", enabled).apply()
+                    uiState = uiState.copy(askBeforeLockSleep = enabled)
+                },
                 onLoadLocalModel = { loadLocalModelFromAppStorage() },
                 onRefreshHybridMode = {
                     lifecycleScope.launch {
@@ -265,6 +322,12 @@ class MainActivity : ComponentActivity() {
                 },
                 onOpenHudSimulator = {
                     startActivity(Intent(this, PhoneHudSimulatorActivity::class.java))
+                },
+                onSharePptToWhatsApp = {
+                    shareCurrentPpt()
+                },
+                onDismissPptShare = {
+                    uiState = uiState.copy(pptShareState = null)
                 }
             )
         }
@@ -287,6 +350,21 @@ class MainActivity : ComponentActivity() {
 
     private fun handleLaunchIntent(launchIntent: Intent?) {
         if (launchIntent == null) return
+        val data = launchIntent.data
+        if (launchIntent.action == Intent.ACTION_VIEW &&
+            data != null &&
+            data.scheme.equals("jarvis", ignoreCase = true) &&
+            data.host.equals("share-ppt", ignoreCase = true)
+        ) {
+            val filename = data.getQueryParameter("file")?.trim().orEmpty()
+            val recipient = data.getQueryParameter("recipient")?.trim().orEmpty().ifBlank { null }
+            val slidesParam = data.getQueryParameter("slides")?.toIntOrNull()
+            launchIntent.data = null
+            if (filename.isNotBlank()) {
+                beginPptDownloadForShare(filename = filename, recipientHint = recipient, slideCount = slidesParam)
+            }
+            return
+        }
         if (launchIntent.getBooleanExtra(EXTRA_WAKE_SERVICE, false)) {
             launchIntent.removeExtra(EXTRA_WAKE_SERVICE)
             JarvisConnectionService.wakeServiceNow(this)
@@ -300,6 +378,62 @@ class MainActivity : ComponentActivity() {
             launchIntent.removeExtra(EXTRA_WAKE_LAPTOP)
             uiState = uiState.copy(selectedTab = JarvisTab.APPROVALS)
             wakeLaptop()
+        }
+    }
+
+    private fun beginPptDownloadForShare(
+        filename: String,
+        recipientHint: String?,
+        slideCount: Int? = null
+    ) {
+        val displayTitle = PptShareHelper.displayTitleFromFilename(filename)
+        uiState = uiState.copy(
+            selectedTab = JarvisTab.HOME,
+            pptShareState = PptShareCardState(
+                filename = filename,
+                title = displayTitle,
+                slideCount = slideCount,
+                recipientHint = recipientHint,
+                isDownloading = true
+            )
+        )
+        lifecycleScope.launch {
+            val res = PptShareHelper.downloadPptFromJarvis(
+                context = applicationContext,
+                rawServerUrl = uiState.serverUrl,
+                authToken = uiState.authToken,
+                filename = filename
+            )
+            res.onSuccess { file ->
+                uiState = uiState.copy(
+                    pptShareState = uiState.pptShareState?.copy(
+                        isDownloading = false,
+                        localFile = file,
+                        error = null
+                    )
+                )
+            }.onFailure { exc ->
+                uiState = uiState.copy(
+                    pptShareState = uiState.pptShareState?.copy(
+                        isDownloading = false,
+                        localFile = null,
+                        error = exc.message ?: "Could not download presentation."
+                    )
+                )
+            }
+        }
+    }
+
+    private fun shareCurrentPpt() {
+        val current = uiState.pptShareState ?: return
+        val file = current.localFile ?: return
+        val res = PptShareHelper.sharePptToWhatsApp(this, file)
+        res.onSuccess {
+            uiState = uiState.copy(pptShareState = null)
+        }.onFailure { exc ->
+            uiState = uiState.copy(
+                pptShareState = current.copy(error = exc.message ?: "Could not open share sheet.")
+            )
         }
     }
 
@@ -317,6 +451,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         networkCallback = null
+        if (::speechManager.isInitialized) {
+            speechManager.shutdown()
+        }
         if (::liveCoachClient.isInitialized) {
             liveCoachClient.stop()
         }
@@ -438,37 +575,115 @@ class MainActivity : ComponentActivity() {
             )
             return
         }
+        val isCloud = cleanUrl.startsWith("https://", ignoreCase = true)
         uiState = uiState.copy(
             isTestingConnection = true,
             connectionTestOk = null,
-            connectionTestStatus = "Testing connection…"
+            connectionTestStatus = if (isCloud) {
+                "Waking up cloud JARVIS (may take ~1 min)..."
+            } else {
+                "Testing connection…"
+            }
         )
         lifecycleScope.launch {
-            val res = apiClient.runSystemCheck(cleanUrl, rawToken.trim())
-            res.onSuccess { summary ->
+            val res = apiClient.checkHealth(cleanUrl, rawToken.trim())
+            res.onSuccess { msg ->
+                saveConnectionConfig(cleanUrl, rawToken.trim(), uiState.deviceId, uiState.pcMacAddress)
                 uiState = uiState.copy(
                     isTestingConnection = false,
                     connectionTestOk = true,
-                    connectionTestStatus = "Connected: $summary"
+                    connectionTestStatus = msg
                 )
+                startConnectionService()
+                refreshApprovals()
             }.onFailure { exc ->
                 uiState = uiState.copy(
                     isTestingConnection = false,
                     connectionTestOk = false,
-                    connectionTestStatus = "Could not connect: ${exc.message ?: "Laptop unreachable"}"
+                    connectionTestStatus = exc.message ?: "Cannot reach laptop — check Wi-Fi or Tailscale"
                 )
             }
         }
     }
 
+    private fun parseConfirmationReply(text: String): Boolean? {
+        return when (text.trim().lowercase().trimEnd('.', '!', '?')) {
+            "yes", "y", "yeah", "yep", "allow", "approve", "approved", "confirm", "confirmed", "ok", "okay", "proceed", "go ahead", "haan", "ha", "ho", "हो", "हां" -> true
+            "no", "n", "nope", "deny", "denied", "cancel", "cancelled", "reject", "stop", "nahi", "नाही", "नहीं" -> false
+            else -> null
+        }
+    }
+
     private fun sendPrompt(prompt: String) {
-        val detectedLang = detectPromptLanguage(prompt)
-        val userBubble = ChatMessage(text = prompt, isUser = true, language = detectedLang)
+        val attachedBitmap = uiState.capturedBitmap
+        val effectivePrompt = prompt.trim().ifBlank {
+            if (attachedBitmap != null) "Explain what you see clearly and concisely." else ""
+        }
+        if (effectivePrompt.isBlank()) return
+
+        if (attachedBitmap != null) {
+            val userBubble = ChatMessage(text = "📷 $effectivePrompt", isUser = true, language = detectPromptLanguage(effectivePrompt))
+            uiState = uiState.copy(
+                capturedBitmap = null,
+                visionQuestion = effectivePrompt,
+                isSendingPrompt = true,
+                isVisionLoading = true,
+                localUiError = null,
+                orbMode = VoiceOrbMode.THINKING,
+                chatMessages = (uiState.chatMessages + userBubble).takeLast(40)
+            )
+            lifecycleScope.launch {
+                try {
+                    val b64 = bitmapToJpegBase64(attachedBitmap)
+                    val res = apiClient.askVision(
+                        rawServerUrl = uiState.serverUrl,
+                        authToken = uiState.authToken,
+                        imageBase64 = b64,
+                        prompt = effectivePrompt
+                    )
+                    res.onSuccess { reply ->
+                        val replyLang = detectPromptLanguage(reply)
+                        uiState = uiState.copy(
+                            lastAssistantReply = reply,
+                            visionReply = reply,
+                            lastLanguage = replyLang,
+                            chatMessages = (uiState.chatMessages + ChatMessage(text = reply, isUser = false, language = replyLang)).takeLast(40)
+                        )
+                        speechManager.enqueueReply(
+                            text = reply,
+                            language = replyLang,
+                            serverUrl = uiState.serverUrl,
+                            authToken = uiState.authToken,
+                            offlinePreferred = uiState.offlineBrainPreferred
+                        )
+                    }.onFailure { exc ->
+                        val err = "Vision error: ${exc.message ?: "could not reach PC Brain"}"
+                        uiState = uiState.copy(
+                            lastAssistantReply = err,
+                            localUiError = err,
+                            chatMessages = (uiState.chatMessages + ChatMessage(text = err, isUser = false)).takeLast(40)
+                        )
+                    }
+                } finally {
+                    uiState = uiState.copy(isSendingPrompt = false, isVisionLoading = false, orbMode = VoiceOrbMode.IDLE)
+                }
+            }
+            return
+        }
+
+        val isCloudTarget = uiState.serverUrl.trim().startsWith("https://", ignoreCase = true)
+        val detectedLang = detectPromptLanguage(effectivePrompt)
+        val userBubble = ChatMessage(text = effectivePrompt, isUser = true, language = detectedLang)
         uiState = uiState.copy(
-            lastUserTranscript = prompt,
+            lastUserTranscript = effectivePrompt,
             lastAssistantReply = "",
             lastLanguage = detectedLang,
-            chatMessages = (uiState.chatMessages + userBubble).takeLast(30),
+            chatMessages = (uiState.chatMessages + userBubble).takeLast(40),
+            actionFeedback = if (isCloudTarget && !uiState.connectionState.isConnected && uiState.connectionTestOk != true) {
+                "Waking up cloud JARVIS (may take ~1 min)..."
+            } else {
+                uiState.actionFeedback
+            },
             localUiError = null,
             isSendingPrompt = true,
             orbMode = VoiceOrbMode.THINKING
@@ -486,6 +701,41 @@ class MainActivity : ComponentActivity() {
                 }
 
                 if (!uiState.offlineBrainPreferred && uiState.serverUrl.isNotBlank()) {
+                    // Handle explicit "yes"/"no" follow-up against the active stored pending confirmation.
+                    val activePending = uiState.pendingApprovals.firstOrNull()
+                    val yesNoDecision = parseConfirmationReply(effectivePrompt)
+                    if (activePending != null && yesNoDecision != null && !activePending.approvalId.startsWith("local-confirm-")) {
+                        val resolveRes = apiClient.resolveApproval(
+                            rawServerUrl = uiState.serverUrl,
+                            authToken = uiState.authToken,
+                            approvalId = activePending.approvalId,
+                            approved = yesNoDecision
+                        )
+                        if (resolveRes.isSuccess) {
+                            val replyText = if (yesNoDecision) {
+                                "Approved: ${activePending.title}"
+                            } else {
+                                "Cancelled: ${activePending.title}"
+                            }
+                            uiState = uiState.copy(
+                                pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == activePending.approvalId },
+                                actionFeedback = replyText,
+                                lastAssistantReply = replyText,
+                                chatMessages = (uiState.chatMessages + ChatMessage(text = replyText, isUser = false, language = detectedLang)).takeLast(30),
+                                localUiError = null
+                            )
+                            return@launch
+                        }
+                        // If approval expired or wasn't registered on dashboard, fall through to sendCommand("yes"/"no")
+                        uiState = uiState.copy(
+                            pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == activePending.approvalId }
+                        )
+                    } else if (activePending != null && yesNoDecision != null) {
+                        uiState = uiState.copy(
+                            pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == activePending.approvalId }
+                        )
+                    }
+
                     val remote = apiClient.sendCommand(
                         rawServerUrl = uiState.serverUrl,
                         authToken = uiState.authToken,
@@ -494,39 +744,73 @@ class MainActivity : ComponentActivity() {
                     )
                     if (remote.ok) {
                         val replyLang = remote.language.ifBlank { detectedLang }
-                        val replyText = remote.replyText.ifBlank { "Done." }
+                        val rawReply = remote.replyText.ifBlank { "Done." }
+                        val isExplicitPcCmd = PendingTaskQueueManager.isExplicitPcControlCommand(effectivePrompt)
+                        val brainSaysNoPc = PendingTaskQueueManager.isNoPcAgentOnlineReply(rawReply) ||
+                            PendingTaskQueueManager.isNoPcAgentOnlineReply(remote.error)
+                        if (isExplicitPcCmd && brainSaysNoPc) {
+                            pendingTaskQueue.enqueue(
+                                commandText = prompt,
+                                sessionId = uiState.deviceId,
+                                lastError = remote.error ?: "No PC agent connected"
+                            )
+                            uiState = uiState.copy(
+                                actionFeedback = STATUS_QUEUED_PC_ASLEEP,
+                                lastAssistantReply = STATUS_QUEUED_PC_ASLEEP,
+                                chatMessages = (uiState.chatMessages + ChatMessage(text = STATUS_QUEUED_PC_ASLEEP, isUser = false, language = replyLang)).takeLast(30),
+                                localUiError = null,
+                                isSendingPrompt = false,
+                                orbMode = VoiceOrbMode.IDLE
+                            )
+                            return@launch
+                        }
+
+                        val needsConfirm = remote.confirmationRequired ||
+                            rawReply.contains("needs confirmation", ignoreCase = true) ||
+                            rawReply.contains("should i proceed", ignoreCase = true)
+                        val nextApprovals = if (needsConfirm) {
+                            val item = remote.pendingConfirmation ?: PendingApprovalItem(
+                                approvalId = "local-confirm-${System.currentTimeMillis()}",
+                                kind = "confirmation",
+                                title = "Confirm: ${effectivePrompt.take(40)}",
+                                description = rawReply,
+                                requester = "JARVIS",
+                                targetDevice = "pc"
+                            )
+                            val deduped = uiState.pendingApprovals.filterNot { it.approvalId == item.approvalId }
+                            listOf(item) + deduped
+                        } else {
+                            uiState.pendingApprovals
+                        }
+
                         uiState = uiState.copy(
-                            lastAssistantReply = replyText,
+                            lastAssistantReply = rawReply,
                             lastLanguage = replyLang,
-                            chatMessages = (uiState.chatMessages + ChatMessage(text = replyText, isUser = false, language = replyLang)).takeLast(30),
+                            pendingApprovals = nextApprovals,
+                            connectionTestOk = true,
+                            chatMessages = (uiState.chatMessages + ChatMessage(text = rawReply, isUser = false, language = replyLang)).takeLast(30),
                             localUiError = remote.error,
                             isSendingPrompt = false,
                             orbMode = VoiceOrbMode.IDLE
                         )
-                        if (remote.confirmationRequired) {
+                        speechManager.enqueueReply(
+                            text = rawReply,
+                            language = replyLang,
+                            serverUrl = uiState.serverUrl,
+                            authToken = uiState.authToken,
+                            offlinePreferred = uiState.offlineBrainPreferred
+                        )
+                        if (needsConfirm) {
                             refreshApprovals()
                         }
                         flushPendingLaptopTasks()
                         return@launch
-                    } else if (PendingTaskQueueManager.isPcUnreachableError(remote.error)) {
-                        pendingTaskQueue.enqueue(
-                            commandText = prompt,
-                            sessionId = uiState.deviceId,
-                            lastError = remote.error
-                        )
-                        uiState = uiState.copy(
-                            actionFeedback = STATUS_QUEUED_PC_ASLEEP,
-                            lastAssistantReply = STATUS_QUEUED_PC_ASLEEP,
-                            chatMessages = (uiState.chatMessages + ChatMessage(text = STATUS_QUEUED_PC_ASLEEP, isUser = false, language = detectedLang)).takeLast(30),
-                            localUiError = null
-                        )
-                        return@launch
                     } else {
-                        val errReply = "Could not reach laptop: ${remote.error ?: "check URL and token in Settings"}"
+                        val friendlyErr = PendingTaskQueueManager.describeUnreachableReason(remote.error)
                         uiState = uiState.copy(
-                            lastAssistantReply = errReply,
-                            chatMessages = (uiState.chatMessages + ChatMessage(text = errReply, isUser = false, language = detectedLang)).takeLast(30),
-                            localUiError = remote.error
+                            lastAssistantReply = friendlyErr,
+                            chatMessages = (uiState.chatMessages + ChatMessage(text = friendlyErr, isUser = false, language = detectedLang)).takeLast(30),
+                            localUiError = friendlyErr
                         )
                         return@launch
                     }
@@ -545,6 +829,13 @@ class MainActivity : ComponentActivity() {
                 val finalReply = outcome.replyText.ifBlank {
                     outcome.error ?: "Offline Phone Brain has no model loaded. Connect to your laptop in Settings."
                 }
+                speechManager.enqueueReply(
+                    text = finalReply,
+                    language = detectedLang,
+                    serverUrl = uiState.serverUrl,
+                    authToken = uiState.authToken,
+                    offlinePreferred = true
+                )
                 uiState = uiState.copy(
                     lastAssistantReply = finalReply,
                     chatMessages = (uiState.chatMessages + ChatMessage(text = finalReply, isUser = false, language = detectedLang)).takeLast(30),
@@ -576,15 +867,30 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun resolveApproval(approvalId: String, approved: Boolean) {
+        val targetItem = uiState.pendingApprovals.firstOrNull { it.approvalId == approvalId }
+        if (approvalId.startsWith("local-confirm-")) {
+            uiState = uiState.copy(
+                pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == approvalId }
+            )
+            sendPrompt(if (approved) "yes" else "no")
+            return
+        }
         lifecycleScope.launch {
             val res = apiClient.resolveApproval(uiState.serverUrl, uiState.authToken, approvalId, approved)
             res.onSuccess { msg ->
+                val label = targetItem?.title?.let { if (approved) "Approved: $it" else "Denied: $it" } ?: msg
                 uiState = uiState.copy(
-                    actionFeedback = msg,
-                    pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == approvalId }
+                    actionFeedback = label,
+                    lastAssistantReply = label,
+                    pendingApprovals = uiState.pendingApprovals.filterNot { it.approvalId == approvalId },
+                    chatMessages = (uiState.chatMessages + ChatMessage(text = label, isUser = false, language = uiState.lastLanguage)).takeLast(30)
                 )
             }.onFailure { exc ->
-                uiState = uiState.copy(actionFeedback = exc.message ?: "Approval update failed.")
+                val errMsg = exc.message ?: "Approval update failed."
+                uiState = uiState.copy(
+                    actionFeedback = errMsg,
+                    localUiError = errMsg
+                )
             }
         }
     }

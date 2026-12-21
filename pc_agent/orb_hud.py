@@ -269,18 +269,25 @@ def run_tkinter_orb(
         base_r = 22
         if st["animation"] == "pulse":
             r = base_r * st["ring_scale"]
-            canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=st["color"], width=4)
+            canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=st["color"], width=3)
         elif st["animation"] == "spin":
             r = 28
-            canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#dbeafe", width=3)
+            canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline="#1e3a5f", width=2)
             canvas.create_arc(
                 cx - r, cy - r, cx + r, cy + r,
-                start=st["angle_deg"], extent=110, style="arc", outline=st["color"], width=4,
+                start=st["angle_deg"], extent=110, style="arc", outline=st["color"], width=3,
             )
         elif st["animation"] == "ripple":
             r = base_r + 12 * st["wave_amp"]
-            canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=st["color"], width=3)
-        canvas.create_oval(cx - 16, cy - 16, cx + 16, cy + 16, fill=st["color"], outline="#ffffff", width=2)
+            canvas.create_oval(cx - r, cy - r, cx + r, cy + r, outline=st["color"], width=2)
+        # Sleek dark-obsidian orb with crisp status ring & centered mic glyph
+        canvas.create_oval(cx - 19, cy - 19, cx + 19, cy + 19, fill="#071426", outline=st["color"], width=2)
+        canvas.create_oval(cx - 15, cy - 15, cx + 15, cy + 15, fill="#0b1f3a", outline="", width=0)
+        # Minimal centered mic icon
+        canvas.create_oval(cx - 3.5, cy - 8, cx + 3.5, cy + 1, fill=st["color"], outline="")
+        canvas.create_arc(cx - 6, cy - 4, cx + 6, cy + 5, start=180, extent=180, style="arc", outline=st["color"], width=1.6)
+        canvas.create_line(cx, cy + 5, cx, cy + 9, fill=st["color"], width=1.6)
+        canvas.create_line(cx - 3.5, cy + 9, cx + 3.5, cy + 9, fill=st["color"], width=1.6)
         if not stop_evt.is_set():
             root.after(50, _render)
         else:

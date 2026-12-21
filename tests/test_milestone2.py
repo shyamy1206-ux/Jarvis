@@ -236,7 +236,7 @@ async def test_expired_and_rejected_confirmations_discarded_cleanly(test_setting
     gemini_1 = _FakeGenAIClient(
         [
             SimpleNamespace(
-                function_calls=[SimpleNamespace(name="lock_or_shutdown", args={"action": "lock"})],
+                function_calls=[SimpleNamespace(name="lock_or_shutdown", args={"action": "shutdown"})],
                 text=None,
             )
         ]
@@ -247,7 +247,7 @@ async def test_expired_and_rejected_confirmations_discarded_cleanly(test_setting
         device_hub=hub,
         confirmation_manager=manager,
     )
-    paused = await agent.generate_reply("Lock my PC", session_id="s-exp")
+    paused = await agent.generate_reply("Shutdown my PC", session_id="s-exp")
     assert paused.confirmation_required is True
     clock.advance(61.0)
     after_ttl = await agent.generate_reply("yes", session_id="s-exp")

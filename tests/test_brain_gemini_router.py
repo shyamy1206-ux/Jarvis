@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 
 from brain.config import Settings
@@ -23,6 +24,55 @@ class _FakeModels:
 class _FakeGenAIClient:
     def __init__(self, responses):
         self.models = _FakeModels(responses)
+
+
+class _HangingModels:
+    def generate_content(self, **_kwargs):
+        time.sleep(2.0)
+        return SimpleNamespace(function_calls=[], text="late")
+
+
+class _HangingGenAIClient:
+    models = _HangingModels()
+
+
+async def test_router_answers_current_time_without_calling_gemini(test_settings: Settings) -> None:
+    memory = MemoryStore(test_settings.jarvis_db_path)
+    router = GeminiRouter(
+        settings=test_settings,
+        memory=memory,
+        safety_gate=create_default_safety_gate(),
+        device_hub=DeviceHub(),
+    )
+    try:
+        result = await router.handle_command(text="What time is it?", session_id="s-time")
+        assert result.status == "completed"
+        assert result.error is None
+        assert result.tool_calls[0]["tool_name"] == "get_current_time"
+        assert "IST" in result.reply_text
+    finally:
+        memory.close()
+
+
+async def test_router_times_out_a_hanging_gemini_call(test_settings: Settings) -> None:
+    memory = MemoryStore(test_settings.jarvis_db_path)
+    settings = test_settings.model_copy(update={"cloud_timeout_seconds": 1.0})
+    router = GeminiRouter(
+        settings=settings,
+        memory=memory,
+        safety_gate=create_default_safety_gate(),
+        device_hub=DeviceHub(),
+        genai_client=_HangingGenAIClient(),
+    )
+    started = time.perf_counter()
+    try:
+        result = await router.handle_command(text="Tell me something", session_id="s-timeout")
+        elapsed = time.perf_counter() - started
+        assert elapsed < 1.8
+        assert result.status == "error"
+        assert "timed out" in (result.error or "").lower()
+    finally:
+        memory.close()
 
 
 async def test_router_executes_safe_brain_tool_and_strips_markdown(test_settings: Settings) -> None:

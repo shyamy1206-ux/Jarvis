@@ -14,6 +14,7 @@ $PromptfooExitCode = $LASTEXITCODE
 Write-Host ""
 if ($PromptfooExitCode -ne 0) {
     Write-Host "Promptfoo failed with exit code $PromptfooExitCode." -ForegroundColor Red
+    Write-Host "Tip: run 'npx promptfoo@latest view' to open the visual scorecard." -ForegroundColor Cyan
     exit $PromptfooExitCode
 }
 

@@ -41,15 +41,23 @@ class Settings(BaseSettings):
     jarvis_host: str = Field(default="0.0.0.0", alias="JARVIS_HOST")
     jarvis_port: int = Field(default=8000, alias="JARVIS_PORT", ge=1, le=65535)
     jarvis_tailscale_ip: str = Field(default="", alias="JARVIS_TAILSCALE_IP")
+    database_url: str = Field(default="", alias="DATABASE_URL")
     jarvis_db_path: str = Field(default_factory=_default_db_path, alias="JARVIS_DB_PATH")
     jarvis_log_level: str = Field(default="INFO", alias="JARVIS_LOG_LEVEL")
     jarvis_confirm_ttl_seconds: int = Field(default=60, alias="JARVIS_CONFIRM_TTL_SECONDS", ge=10, le=3600)
+    ask_before_lock_sleep: bool = Field(default=False, alias="ASK_BEFORE_LOCK_SLEEP")
 
     # Gemini (fast default + deep reasoning model + live model + privacy toggle for server-side history)
     gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
     gemini_deep_model: str = Field(default="gemini-3.6-flash", alias="GEMINI_DEEP_MODEL")
     gemini_live_model: str = Field(default="gemini-live-1", alias="GEMINI_LIVE_MODEL")
     gemini_store_interactions: bool = Field(default=True, alias="GEMINI_STORE_INTERACTIONS")
+    cloud_timeout_seconds: float = Field(
+        default=8.0,
+        alias="CLOUD_TIMEOUT_SECONDS",
+        ge=1.0,
+        le=60.0,
+    )
 
     # Read-Only Screen Eyes & Optional Sandboxed Browser Computer Use
     vision_model: str = Field(default="gemini-3.5-flash-lite", alias="VISION_MODEL")
@@ -205,9 +213,13 @@ class Settings(BaseSettings):
     sarvam_stt_model: str = Field(default="saaras:v4", alias="SARVAM_STT_MODEL")
     sarvam_stt_mode: str = Field(default="codemix", alias="SARVAM_STT_MODE")
     sarvam_tts_model: str = Field(default="bulbul:v4-flash", alias="SARVAM_TTS_MODEL")
-    sarvam_tts_speaker: str = Field(default="shubh_enhi_ads", alias="SARVAM_TTS_SPEAKER")
+    sarvam_tts_speaker: str = Field(default="roopa_hi_companion", alias="SARVAM_TTS_SPEAKER")
     sarvam_tts_sample_rate: int = Field(default=22050, alias="SARVAM_TTS_SAMPLE_RATE")
     sarvam_tts_codec: str = Field(default="wav", alias="SARVAM_TTS_CODEC")
+
+    # Voice Output Preferences (Always Speak ON by default; Mute / Quiet Mode OFF)
+    always_speak_replies: bool = Field(default=True, alias="ALWAYS_SPEAK_REPLIES")
+    quiet_mode: bool = Field(default=False, alias="QUIET_MODE")
 
     # Private ntfy Push Notification & 1-Tap Approval Bridge (OFF by default)
     ntfy_enabled: bool = Field(default=False, alias="NTFY_ENABLED")

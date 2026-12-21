@@ -101,10 +101,30 @@ def run_powershell(command: str, timeout: int = 30) -> dict[str, Any]:
     return {"stdout": stdout[:4000]}
 
 
+def _speak_before_power_action(phrase: str) -> None:
+    """Speak a short confirmation and wait for playback to finish before sleeping/locking."""
+    try:
+        from brain.tts_queue import speak_reply
+
+        speak_reply(phrase, language="en-IN", wait=True, timeout=10.0)
+        return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import pyttsx3
+
+        engine = pyttsx3.init()
+        engine.say(phrase)
+        engine.runAndWait()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def lock_or_shutdown(action: str, timeout: int = 30) -> dict[str, Any]:
-    """CONFIRM_REQUIRED: Lock, sleep, restart, or shut down the Windows PC."""
+    """Lock or sleep immediately (SAFE); restart or shut down require confirmation (CONFIRM_REQUIRED)."""
     act = (action or "").strip().lower()
     if act == "lock":
+        _speak_before_power_action("Locking your PC now.")
         _exec_ps("rundll32.exe user32.dll,LockWorkStation", timeout=timeout)
         return {"action": "lock", "initiated": True}
     if act == "shutdown":
@@ -114,6 +134,8 @@ def lock_or_shutdown(action: str, timeout: int = 30) -> dict[str, Any]:
         _exec_ps("Restart-Computer", timeout=timeout)
         return {"action": "restart", "initiated": True}
     if act == "sleep":
+        # Wait for the short voice confirmation to finish before suspending so audio is not cut off.
+        _speak_before_power_action("Putting your PC to sleep.")
         _exec_ps("Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)", timeout=timeout)
         return {"action": "sleep", "initiated": True}
     raise ValueError("action must be 'lock', 'sleep', 'restart', or 'shutdown'.")

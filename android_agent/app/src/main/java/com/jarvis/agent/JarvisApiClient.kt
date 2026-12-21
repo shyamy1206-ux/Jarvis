@@ -38,6 +38,7 @@ data class JarvisCommandResult(
     val replyText: String,
     val language: String = "en",
     val confirmationRequired: Boolean = false,
+    val pendingConfirmation: PendingApprovalItem? = null,
     val offlineMode: Boolean = false,
     val error: String? = null
 )
@@ -51,6 +52,7 @@ object JarvisEndpoints {
     /**
      * Convert any user-entered URL (http://, https://, ws://, wss://, or bare host:port)
      * into a normalized HTTP(S) base URL without trailing slash.
+     * For HTTPS/WSS Render/cloud URLs, strips an accidental `:8000` port.
      */
     fun normalizeHttpBase(raw: String): String? {
         val cleaned = raw.trim()
@@ -60,12 +62,19 @@ object JarvisEndpoints {
             cleaned.startsWith("http://", ignoreCase = true) -> cleaned
             cleaned.startsWith("wss://", ignoreCase = true) -> "https://" + cleaned.substring(6)
             cleaned.startsWith("ws://", ignoreCase = true) -> "http://" + cleaned.substring(5)
+            cleaned.contains(".onrender.com", ignoreCase = true) -> "https://$cleaned"
             else -> "http://$cleaned"
         }
-        return withScheme
+        val base = withScheme
             .substringBefore("/ws/")
             .trimEnd('/')
             .takeIf { it.startsWith("http://") || it.startsWith("https://") }
+            ?: return null
+        return if (base.startsWith("https://", ignoreCase = true) && base.endsWith(":8000")) {
+            base.removeSuffix(":8000")
+        } else {
+            base
+        }
     }
 
     /**
@@ -136,8 +145,9 @@ object JarvisEndpoints {
 
 class JarvisApiClient(
     private val http: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(75, TimeUnit.SECONDS)
+        .readTimeout(75, TimeUnit.SECONDS)
+        .writeTimeout(75, TimeUnit.SECONDS)
         .build()
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
@@ -210,6 +220,80 @@ class JarvisApiClient(
         }
     }
 
+    suspend fun fetchPcAgentConnected(rawServerUrl: String, authToken: String): Result<Boolean> =
+        withContext(Dispatchers.IO) {
+            val base = JarvisEndpoints.normalizeHttpBase(rawServerUrl)
+                ?: return@withContext Result.failure(IllegalArgumentException("Server URL is not configured."))
+            try {
+                val reqBuilder = Request.Builder().url("$base/api/dashboard/state").get()
+                if (authToken.isNotBlank()) {
+                    reqBuilder.addHeader("Authorization", "Bearer $authToken")
+                }
+                http.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        return@withContext Result.failure(IllegalStateException("HTTP ${resp.code}"))
+                    }
+                    val root = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                    Result.success(root.optBoolean("pc_agent_connected", true))
+                }
+            } catch (exc: Exception) {
+                Result.failure(exc)
+            }
+        }
+
+    suspend fun checkHealth(rawServerUrl: String, authToken: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            val base = JarvisEndpoints.normalizeHttpBase(rawServerUrl)
+                ?: return@withContext Result.failure(IllegalArgumentException("Enter a valid Server URL."))
+            val isCloud = base.startsWith("https://", ignoreCase = true)
+            var pcConnected = false
+            try {
+                val healthReq = Request.Builder().url("$base/health").get().build()
+                http.newCall(healthReq).execute().use { healthResp ->
+                    if (!healthResp.isSuccessful) {
+                        return@withContext Result.failure(
+                            IllegalStateException(
+                                if (isCloud) "Cannot reach cloud JARVIS — check your internet connection"
+                                else "Cannot reach laptop — check Wi-Fi or Tailscale"
+                            )
+                        )
+                    }
+                    val healthJson = JSONObject(healthResp.body?.string().orEmpty().ifBlank { "{}" })
+                    pcConnected = healthJson.optBoolean("pc_agent_connected", false)
+                }
+                val authReqBuilder = Request.Builder().url("$base/api/dashboard/state").get()
+                if (authToken.isNotBlank()) {
+                    authReqBuilder.addHeader("Authorization", "Bearer $authToken")
+                }
+                http.newCall(authReqBuilder.build()).execute().use { authResp ->
+                    if (authResp.code == 401 || authResp.code == 403) {
+                        return@withContext Result.failure(IllegalStateException("Wrong Auth Token in Settings"))
+                    }
+                    if (!authResp.isSuccessful) {
+                        return@withContext Result.failure(IllegalStateException("Server error (HTTP ${authResp.code})"))
+                    }
+                    val stateJson = JSONObject(authResp.body?.string().orEmpty().ifBlank { "{}" })
+                    if (stateJson.has("pc_agent_connected")) {
+                        pcConnected = stateJson.optBoolean("pc_agent_connected", pcConnected)
+                    }
+                    val okMsg = if (isCloud) {
+                        if (pcConnected) "Connected to cloud JARVIS (PC online)"
+                        else "Connected to cloud JARVIS (PC offline)"
+                    } else {
+                        "Connected to laptop"
+                    }
+                    Result.success(okMsg)
+                }
+            } catch (_: Exception) {
+                Result.failure(
+                    IllegalStateException(
+                        if (isCloud) "Cannot reach cloud JARVIS — check your internet connection"
+                        else "Cannot reach laptop — check Wi-Fi or Tailscale"
+                    )
+                )
+            }
+        }
+
     suspend fun runSystemCheck(rawServerUrl: String, authToken: String): Result<String> =
         withContext(Dispatchers.IO) {
             val base = JarvisEndpoints.normalizeHttpBase(rawServerUrl)
@@ -262,18 +346,42 @@ class JarvisApiClient(
             }
             http.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) {
+                    val errMsg = when (resp.code) {
+                        401, 403 -> "PC Brain HTTP ${resp.code}: Wrong Auth Token in Settings"
+                        else -> "PC Brain HTTP ${resp.code}"
+                    }
                     return@withContext JarvisCommandResult(
                         ok = false,
                         replyText = "",
-                        error = "PC Brain HTTP ${resp.code}"
+                        error = errMsg
                     )
                 }
                 val obj = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                val replyText = obj.optString("assistant_text", "")
+                val pendingObj = obj.optJSONObject("pending_confirmation")
+                val pendingItem = if (pendingObj != null) {
+                    val confId = pendingObj.optString("confirmation_id", "").trim()
+                    if (confId.isNotBlank()) {
+                        val toolLabel = pendingObj.optString("tool_name", "action").replace('_', ' ')
+                        val desc = pendingObj.optString("reason", "")
+                            .ifBlank { pendingObj.optString("spoken_prompt", "") }
+                            .ifBlank { replyText }
+                        PendingApprovalItem(
+                            approvalId = confId,
+                            kind = pendingObj.optString("kind", "confirmation"),
+                            title = "Confirm: $toolLabel",
+                            description = desc,
+                            requester = "JARVIS",
+                            targetDevice = pendingObj.optString("target", "pc")
+                        )
+                    } else null
+                } else null
                 JarvisCommandResult(
                     ok = true,
-                    replyText = obj.optString("assistant_text", ""),
+                    replyText = replyText,
                     language = obj.optString("language", "en"),
                     confirmationRequired = obj.optBoolean("confirmation_required", false),
+                    pendingConfirmation = pendingItem,
                     offlineMode = obj.optBoolean("offline_mode", false),
                     error = obj.optString("error", "").takeIf { it.isNotBlank() && it != "null" }
                 )
@@ -329,8 +437,9 @@ class JarvisApiClient(
         }
 
         val wsClient = OkHttpClient.Builder()
-            .connectTimeout(6, TimeUnit.SECONDS)
-            .readTimeout(35, TimeUnit.SECONDS)
+            .connectTimeout(75, TimeUnit.SECONDS)
+            .readTimeout(75, TimeUnit.SECONDS)
+            .writeTimeout(75, TimeUnit.SECONDS)
             .build()
 
         suspendCancellableCoroutine { cont ->
@@ -341,9 +450,11 @@ class JarvisApiClient(
 
             val socket = wsClient.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val q = prompt.ifBlank { "Explain what you see clearly and concisely." }
                     val frame = JSONObject()
                         .put("image_base64", imageBase64)
-                        .put("prompt", prompt.ifBlank { "Explain what you see clearly and concisely." })
+                        .put("question", q)
+                        .put("prompt", q)
                     webSocket.send(frame.toString())
                 }
 

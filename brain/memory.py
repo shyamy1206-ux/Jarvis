@@ -10,20 +10,101 @@ from pathlib import Path
 from typing import Any
 
 from brain.file_index import sanitize_fts5_query
+from brain.postgres_store import PostgresConnection, is_postgres_url
 from shared.protocol import ConfirmationRecord, LanguageCode, utc_now_iso
 
 
 class MemoryStore:
-    """Thread-safe SQLite store for conversations, facts, confirmations, and tool audits."""
+    """Thread-safe SQLite/PostgreSQL store for conversations, facts, confirmations, and tool audits."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, database_url: str | None = None) -> None:
         self.db_path = Path(db_path)
-        if str(self.db_path) != ":memory:" and self.db_path.parent:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.database_url = (database_url or "").strip()
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        self._pg: PostgresConnection | None = None
+        self._conn: sqlite3.Connection | None = None  # type: ignore[assignment]
+        if is_postgres_url(self.database_url):
+            self.backend = "postgres"
+            self._pg = PostgresConnection(self.database_url)
+            self._init_pg_schema()
+        else:
+            self.backend = "sqlite"
+            if str(self.db_path) != ":memory:" and self.db_path.parent:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+
+    def _init_pg_schema(self) -> None:
+        assert self._pg is not None
+        self._pg.execute_script(
+            [
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id BIGSERIAL PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    language TEXT NOT NULL DEFAULT 'en',
+                    created_at TEXT NOT NULL
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)",
+                """
+                CREATE TABLE IF NOT EXISTS facts (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    category TEXT NOT NULL DEFAULT 'general',
+                    scope TEXT NOT NULL DEFAULT 'personal',
+                    owner_name TEXT NOT NULL DEFAULT 'host',
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS reminder_feedback (
+                    reminder_key TEXT PRIMARY KEY,
+                    title TEXT NOT NULL DEFAULT '',
+                    dismiss_count INTEGER NOT NULL DEFAULT 0,
+                    priority_offset INTEGER NOT NULL DEFAULT 0,
+                    priority_level TEXT NOT NULL DEFAULT 'normal',
+                    last_dismissed_at TEXT NOT NULL
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS confirmations (
+                    confirmation_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    risk_tags_json TEXT NOT NULL,
+                    spoken_prompt TEXT NOT NULL,
+                    language TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    resolved_at TEXT
+                )
+                """,
+                "CREATE INDEX IF NOT EXISTS idx_confirm_session ON confirmations(session_id, status)",
+                """
+                CREATE TABLE IF NOT EXISTS tool_audit (
+                    id BIGSERIAL PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    tool_name TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    safety_level TEXT NOT NULL,
+                    arguments_json TEXT NOT NULL,
+                    ok INTEGER NOT NULL,
+                    output_json TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """,
+            ]
+        )
 
     def _init_schema(self) -> None:
         with self._lock, self._conn:
@@ -124,12 +205,23 @@ class MemoryStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if self._pg is not None:
+                self._pg.close()
+                self._pg = None
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     # --- Conversation History ---
 
     def add_message(self, session_id: str, role: str, content: str, language: LanguageCode | str = LanguageCode.EN) -> None:
         lang_val = language.value if isinstance(language, LanguageCode) else str(language)
+        if self._pg is not None:
+            self._pg.execute_commit(
+                "INSERT INTO messages (session_id, role, content, language, created_at) VALUES (%s, %s, %s, %s, %s)",
+                (session_id, role, content, lang_val, utc_now_iso()),
+            )
+            return
         with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO messages (session_id, role, content, language, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -137,6 +229,18 @@ class MemoryStore:
             )
 
     def get_recent_messages(self, session_id: str, limit: int = 12) -> list[dict[str, Any]]:
+        if self._pg is not None:
+            rows = self._pg.fetchall(
+                """
+                SELECT role, content, language, created_at
+                FROM messages
+                WHERE session_id = %s
+                ORDER BY id DESC
+                LIMIT %s
+                """,
+                (session_id, limit),
+            )
+            return list(reversed(rows))
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -165,6 +269,35 @@ class MemoryStore:
         normalized_scope = scope.strip().lower()
         if normalized_scope not in {"personal", "team"}:
             raise ValueError("scope must be 'personal' or 'team'.")
+        if self._pg is not None:
+            if pinned is None:
+                row = self._pg.fetchone("SELECT pinned FROM facts WHERE key = %s", (normalized_key,))
+                pin_val = int(row["pinned"]) if row else 0
+            else:
+                pin_val = 1 if pinned else 0
+            self._pg.execute_commit(
+                """
+                INSERT INTO facts (key, value, category, scope, owner_name, pinned, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    category = excluded.category,
+                    scope = excluded.scope,
+                    owner_name = excluded.owner_name,
+                    pinned = excluded.pinned,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    normalized_key,
+                    value.strip(),
+                    category.strip(),
+                    normalized_scope,
+                    owner_name.strip(),
+                    pin_val,
+                    utc_now_iso(),
+                ),
+            )
+            return
         with self._lock, self._conn:
             if pinned is None:
                 row = self._conn.execute("SELECT pinned FROM facts WHERE key = ?", (normalized_key,)).fetchone()
@@ -202,6 +335,12 @@ class MemoryStore:
     def set_fact_pinned(self, key: str, pinned: bool) -> bool:
         """Mark or unmark a fact as pinned so nightly cleanup never deletes it."""
         normalized_key = key.strip().lower()
+        if self._pg is not None:
+            rc = self._pg.execute_commit(
+                "UPDATE facts SET pinned = %s WHERE key = %s",
+                (1 if pinned else 0, normalized_key),
+            )
+            return rc > 0
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE facts SET pinned = ? WHERE key = ?",
@@ -210,6 +349,16 @@ class MemoryStore:
             return cur.rowcount > 0
 
     def get_fact(self, key: str, *, scope: str | None = None) -> dict[str, Any] | None:
+        if self._pg is not None:
+            if scope is not None:
+                return self._pg.fetchone(
+                    "SELECT key, value, category, scope, owner_name, pinned, updated_at FROM facts WHERE key = %s AND scope = %s",
+                    (key.strip().lower(), scope.strip().lower()),
+                )
+            return self._pg.fetchone(
+                "SELECT key, value, category, scope, owner_name, pinned, updated_at FROM facts WHERE key = %s",
+                (key.strip().lower(),),
+            )
         with self._lock:
             if scope is not None:
                 row = self._conn.execute(
@@ -253,6 +402,8 @@ class MemoryStore:
             f"FROM facts {where_sql} ORDER BY updated_at DESC LIMIT ?"
         )
         params.append(limit)
+        if self._pg is not None:
+            return self._pg.fetchall(sql.replace("?", "%s"), tuple(params))
         with self._lock:
             rows = self._conn.execute(sql, tuple(params)).fetchall()
         return [dict(row) for row in rows]
@@ -265,6 +416,8 @@ class MemoryStore:
         scope: str | None = None,
     ) -> list[dict[str, Any]]:
         """BM25 keyword search over saved facts using sanitized FTS5 queries."""
+        if self._pg is not None:
+            return self.list_facts(query=query, limit=limit, scope=scope)
         safe_q = sanitize_fts5_query(query)
         if not safe_q:
             return self.list_facts(limit=limit, scope=scope)
@@ -301,11 +454,25 @@ class MemoryStore:
                 return self.list_facts(query=query, limit=limit, scope=scope)
 
     def journal_mode(self) -> str:
+        if self._pg is not None:
+            return "postgres"
         with self._lock:
             row = self._conn.execute("PRAGMA journal_mode;").fetchone()
             return str(row[0]).lower() if row else ""
 
     def delete_fact(self, key: str, *, scope: str | None = None) -> bool:
+        if self._pg is not None:
+            if scope is not None:
+                rc = self._pg.execute_commit(
+                    "DELETE FROM facts WHERE key = %s AND scope = %s",
+                    (key.strip().lower(), scope.strip().lower()),
+                )
+            else:
+                rc = self._pg.execute_commit(
+                    "DELETE FROM facts WHERE key = %s",
+                    (key.strip().lower(),),
+                )
+            return rc > 0
         with self._lock, self._conn:
             if scope is not None:
                 cur = self._conn.execute(
@@ -415,6 +582,32 @@ class MemoryStore:
             status="pending",
             expires_at=expires_at,
         )
+        if self._pg is not None:
+            self._pg.execute_commit(
+                """
+                INSERT INTO confirmations (
+                    confirmation_id, session_id, tool_name, target, arguments_json,
+                    reason, risk_tags_json, spoken_prompt, language, status,
+                    created_at, expires_at, resolved_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    record.confirmation_id,
+                    record.session_id,
+                    record.tool_name,
+                    record.target,
+                    json.dumps(record.arguments),
+                    record.reason,
+                    json.dumps(record.risk_tags),
+                    record.spoken_prompt,
+                    record.language.value,
+                    record.status,
+                    record.created_at,
+                    record.expires_at,
+                    None,
+                ),
+            )
+            return record
         with self._lock, self._conn:
             self._conn.execute(
                 """
@@ -447,11 +640,17 @@ class MemoryStore:
         expires_at = datetime.fromisoformat(row["expires_at"])
         if status_val == "pending" and datetime.now(timezone.utc) > expires_at:
             status_val = "expired"
-            with self._lock, self._conn:
-                self._conn.execute(
-                    "UPDATE confirmations SET status = 'expired', resolved_at = ? WHERE confirmation_id = ?",
+            if self._pg is not None:
+                self._pg.execute_commit(
+                    "UPDATE confirmations SET status = 'expired', resolved_at = %s WHERE confirmation_id = %s",
                     (utc_now_iso(), row["confirmation_id"]),
                 )
+            else:
+                with self._lock, self._conn:
+                    self._conn.execute(
+                        "UPDATE confirmations SET status = 'expired', resolved_at = ? WHERE confirmation_id = ?",
+                        (utc_now_iso(), row["confirmation_id"]),
+                    )
         return ConfirmationRecord(
             confirmation_id=row["confirmation_id"],
             session_id=row["session_id"],
@@ -469,6 +668,12 @@ class MemoryStore:
         )
 
     def get_confirmation(self, confirmation_id: str) -> ConfirmationRecord | None:
+        if self._pg is not None:
+            row = self._pg.fetchone(
+                "SELECT * FROM confirmations WHERE confirmation_id = %s",
+                (confirmation_id,),
+            )
+            return self._row_to_confirmation(row) if row else None  # type: ignore[arg-type]
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM confirmations WHERE confirmation_id = ?",
@@ -477,6 +682,20 @@ class MemoryStore:
         return self._row_to_confirmation(row) if row else None
 
     def get_latest_pending_confirmation(self, session_id: str) -> ConfirmationRecord | None:
+        if self._pg is not None:
+            rows = self._pg.fetchall(
+                """
+                SELECT * FROM confirmations
+                WHERE session_id = %s AND status = 'pending'
+                ORDER BY created_at DESC
+                """,
+                (session_id,),
+            )
+            for row in rows:
+                record = self._row_to_confirmation(row)  # type: ignore[arg-type]
+                if record.status == "pending":
+                    return record
+            return None
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -498,6 +717,12 @@ class MemoryStore:
             return current
         new_status = "approved" if approved else "denied"
         resolved_at = utc_now_iso()
+        if self._pg is not None:
+            self._pg.execute_commit(
+                "UPDATE confirmations SET status = %s, resolved_at = %s WHERE confirmation_id = %s",
+                (new_status, resolved_at, confirmation_id),
+            )
+            return self.get_confirmation(confirmation_id)
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE confirmations SET status = ?, resolved_at = ? WHERE confirmation_id = ?",
@@ -519,6 +744,27 @@ class MemoryStore:
         output: Any = None,
         error: str | None = None,
     ) -> None:
+        if self._pg is not None:
+            self._pg.execute_commit(
+                """
+                INSERT INTO tool_audit (
+                    session_id, tool_name, target, safety_level, arguments_json,
+                    ok, output_json, error, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    session_id,
+                    tool_name,
+                    target,
+                    safety_level,
+                    json.dumps(arguments, default=str),
+                    1 if ok else 0,
+                    json.dumps(output, default=str) if output is not None else None,
+                    error,
+                    utc_now_iso(),
+                ),
+            )
+            return
         with self._lock, self._conn:
             self._conn.execute(
                 """
@@ -554,6 +800,44 @@ class MemoryStore:
         if not key:
             raise ValueError("reminder_key cannot be empty.")
         now_iso = utc_now_iso()
+        if self._pg is not None:
+            row = self._pg.fetchone(
+                "SELECT dismiss_count, title FROM reminder_feedback WHERE reminder_key = %s",
+                (key,),
+            )
+            new_count = (int(row["dismiss_count"]) if row else 0) + 1
+            eff_title = title.strip() or (str(row["title"]) if row else key)
+            if new_count >= max(2, threshold * 2):
+                level = "muted"
+                offset = -2
+            elif new_count >= max(1, threshold):
+                level = "low"
+                offset = -1
+            else:
+                level = "normal"
+                offset = 0
+            self._pg.execute_commit(
+                """
+                INSERT INTO reminder_feedback (
+                    reminder_key, title, dismiss_count, priority_offset, priority_level, last_dismissed_at
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT(reminder_key) DO UPDATE SET
+                    title = excluded.title,
+                    dismiss_count = excluded.dismiss_count,
+                    priority_offset = excluded.priority_offset,
+                    priority_level = excluded.priority_level,
+                    last_dismissed_at = excluded.last_dismissed_at
+                """,
+                (key, eff_title, new_count, offset, level, now_iso),
+            )
+            return {
+                "reminder_key": key,
+                "title": eff_title,
+                "dismiss_count": new_count,
+                "priority_offset": offset,
+                "priority_level": level,
+                "last_dismissed_at": now_iso,
+            }
         with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT dismiss_count, title FROM reminder_feedback WHERE reminder_key = ?",
@@ -595,6 +879,8 @@ class MemoryStore:
 
     def get_reminder_priority(self, reminder_key: str) -> dict[str, Any] | None:
         key = (reminder_key or "").strip().lower()
+        if self._pg is not None:
+            return self._pg.fetchone("SELECT * FROM reminder_feedback WHERE reminder_key = %s", (key,))
         with self._lock:
             row = self._conn.execute(
                 "SELECT * FROM reminder_feedback WHERE reminder_key = ?",
@@ -603,6 +889,11 @@ class MemoryStore:
         return dict(row) if row else None
 
     def list_reminder_feedback(self, limit: int = 50) -> list[dict[str, Any]]:
+        if self._pg is not None:
+            return self._pg.fetchall(
+                "SELECT * FROM reminder_feedback ORDER BY dismiss_count DESC, last_dismissed_at DESC LIMIT %s",
+                (limit,),
+            )
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM reminder_feedback ORDER BY dismiss_count DESC, last_dismissed_at DESC LIMIT ?",
@@ -612,6 +903,12 @@ class MemoryStore:
 
     def update_reminder_priority(self, reminder_key: str, *, priority_level: str, priority_offset: int) -> bool:
         key = (reminder_key or "").strip().lower()
+        if self._pg is not None:
+            rc = self._pg.execute_commit(
+                "UPDATE reminder_feedback SET priority_level = %s, priority_offset = %s WHERE reminder_key = %s",
+                (priority_level, priority_offset, key),
+            )
+            return rc > 0
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE reminder_feedback SET priority_level = ?, priority_offset = ? WHERE reminder_key = ?",
@@ -620,6 +917,8 @@ class MemoryStore:
             return cur.rowcount > 0
 
     def get_tool_audit(self, limit: int = 50) -> list[dict[str, Any]]:
+        if self._pg is not None:
+            return self._pg.fetchall("SELECT * FROM tool_audit ORDER BY id DESC LIMIT %s", (limit,))
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM tool_audit ORDER BY id DESC LIMIT ?",
