@@ -12,6 +12,8 @@ from shared.app_paths import is_packaged
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_CLOUD_BRAIN_URL = "https://jarvis-brain-ze5i.onrender.com"
+
 
 class PCAgentSettings(BaseSettings):
     """Settings loaded from .env or environment variables."""
@@ -24,7 +26,7 @@ class PCAgentSettings(BaseSettings):
     )
 
     jarvis_auth_token: str = Field(default="", alias="JARVIS_AUTH_TOKEN")
-    cloud_brain_url: str = Field(default="", alias="CLOUD_BRAIN_URL")
+    cloud_brain_url: str = Field(default=DEFAULT_CLOUD_BRAIN_URL, alias="CLOUD_BRAIN_URL")
     jarvis_brain_url: str = Field(default="", alias="JARVIS_BRAIN_URL")
     jarvis_brain_ws_url: str = Field(default="ws://127.0.0.1:8000/ws/agent", alias="JARVIS_BRAIN_WS_URL")
     jarvis_brain_http_url: str = Field(default="http://127.0.0.1:8000", alias="JARVIS_BRAIN_HTTP_URL")
@@ -57,6 +59,8 @@ def normalize_brain_urls(raw_url: str) -> tuple[str, str]:
     if "/ws/" in http_base:
         http_base = http_base.split("/ws/", 1)[0]
     http_base = http_base.rstrip("/")
+    if http_base.lower().startswith("https://") and http_base.endswith(":8000"):
+        http_base = http_base[:-5]
     ws_base = "wss://" + http_base[8:] if http_base.lower().startswith("https://") else "ws://" + http_base[7:]
     return http_base, f"{ws_base}/ws/agent"
 

@@ -4086,7 +4086,7 @@ def create_app(
             pass
         finally:
             if device_id:
-                await device_hub.unregister(device_id)
+                await device_hub.unregister(device_id, websocket=websocket)
 
     return app
 

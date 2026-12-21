@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
@@ -171,7 +172,8 @@ class MainActivity : ComponentActivity() {
         val prefs = encryptedPrefs()
         val initialServer = prefs.getString("server_url", "")
             ?.ifBlank { JarvisEndpoints.normalizeHttpBase(BuildConfig.DEFAULT_WS_URL).orEmpty() }
-            .orEmpty()
+            ?.ifBlank { JarvisEndpoints.DEFAULT_CLOUD_BRAIN_URL }
+            ?: JarvisEndpoints.DEFAULT_CLOUD_BRAIN_URL
         val initialToken = prefs.getString("auth_token", "").orEmpty()
         val initialDeviceId = prefs.getString("device_id", "android-phone-main").orEmpty()
             .ifBlank { "android-phone-main" }
@@ -781,22 +783,23 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         isActivityForeground = true
         refreshSystemPermissionFlags()
+        registerNetworkCallbackForAutoSync()
+        if (::hybridRouter.isInitialized) {
+            lifecycleScope.launch {
+                hybridRouter.refreshConnectivityAndSync()
+                flushPendingLaptopTasks()
+            }
+        }
     }
 
     override fun onPause() {
         isActivityForeground = false
+        unregisterNetworkCallbackSafe()
         super.onPause()
     }
 
     override fun onDestroy() {
-        networkCallback?.let { cb ->
-            try {
-                connectivityManager?.unregisterNetworkCallback(cb)
-            } catch (_: Exception) {
-                // Already unregistered.
-            }
-        }
-        networkCallback = null
+        unregisterNetworkCallbackSafe()
         if (::speechManager.isInitialized) {
             speechManager.shutdown()
         }
@@ -1646,14 +1649,42 @@ class MainActivity : ComponentActivity() {
             }
     }
 
+    private fun unregisterNetworkCallbackSafe() {
+        networkCallback?.let { cb ->
+            try {
+                connectivityManager?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+                // Already unregistered.
+            }
+        }
+        networkCallback = null
+    }
+
     private fun registerNetworkCallbackForAutoSync() {
+        if (networkCallback != null) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         connectivityManager = cm
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                lifecycleScope.launch {
-                    hybridRouter.refreshConnectivityAndSync()
-                    flushPendingLaptopTasks()
+                val caps = cm.getNetworkCapabilities(network) ?: return
+                val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (hasInternet && isValidated) {
+                    lifecycleScope.launch {
+                        hybridRouter.refreshConnectivityAndSync()
+                        flushPendingLaptopTasks()
+                    }
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                val isValidated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (hasInternet && isValidated) {
+                    lifecycleScope.launch {
+                        hybridRouter.refreshConnectivityAndSync()
+                        flushPendingLaptopTasks()
+                    }
                 }
             }
 
@@ -1663,9 +1694,9 @@ class MainActivity : ComponentActivity() {
         }
         networkCallback = callback
         try {
-            cm.registerNetworkCallback(NetworkRequest.Builder().build(), callback)
+            cm.registerDefaultNetworkCallback(callback)
         } catch (_: Exception) {
-            // Gracefully ignore if restricted.
+            networkCallback = null
         }
     }
 

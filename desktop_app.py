@@ -64,7 +64,7 @@ ensure_safe_stdio()
 import httpx
 
 from brain.app_settings import AppSettingsStore
-from pc_agent.config import normalize_brain_urls, resolve_active_auth_token
+from pc_agent.config import DEFAULT_CLOUD_BRAIN_URL, normalize_brain_urls, resolve_active_auth_token
 from pc_agent.consent import PauseController
 from pc_agent.tray_app import build_tray_icon_image, setup_rolling_logger
 from shared.app_paths import get_logs_dir, get_resource_path
@@ -469,7 +469,7 @@ class BackgroundPCAgent:
                     settings=settings,
                     token_provider=self._resolve_token,
                 )
-                loop.run_until_complete(client.run_forever(stop_event=stop_evt, retry_interval=3.0))
+                loop.run_until_complete(client.run_forever(stop_event=stop_evt, retry_interval=1.0))
             except Exception as exc:  # noqa: BLE001
                 self.logger.exception("Local PC Agent thread stopped: %s", exc)
             finally:
@@ -561,6 +561,7 @@ class JarvisDesktopApp:
             cloud_brain_url
             or os.environ.get("CLOUD_BRAIN_URL", "")
             or os.environ.get("JARVIS_BRAIN_URL", "")
+            or DEFAULT_CLOUD_BRAIN_URL
         ).strip()
         self.cloud_brain_url = eff_cloud
         self.pc_agent_only = bool(pc_agent_only)

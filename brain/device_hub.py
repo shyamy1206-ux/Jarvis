@@ -43,11 +43,23 @@ class DeviceHub:
             self._devices[info.device_id] = ConnectedDevice(info=info, websocket=websocket)
         logger.info("Device connected: %s (%s)", info.device_id, info.device_type.value)
 
-    async def unregister(self, device_id: str) -> None:
-        """Remove a disconnected device and fail any in-flight tool futures for it."""
+    async def unregister(self, device_id: str, websocket: WebSocket | None = None) -> None:
+        """Remove a disconnected device only if it matches the active socket (prevents stale cleanup)."""
+        removed = False
         async with self._lock:
+            current = self._devices.get(device_id)
+            if current is None:
+                return
+            if websocket is not None and current.websocket is not websocket:
+                logger.info(
+                    "Ignoring stale disconnect for '%s' (replaced by newer connection).",
+                    device_id,
+                )
+                return
             self._devices.pop(device_id, None)
-        logger.info("Device disconnected: %s", device_id)
+            removed = True
+        if removed:
+            logger.info("Device disconnected: %s", device_id)
 
     async def list_devices(self) -> list[DeviceInfo]:
         """Return snapshots of all currently connected devices."""

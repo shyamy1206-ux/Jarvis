@@ -85,6 +85,8 @@ data class SolveDocumentResult(
  */
 object JarvisEndpoints {
 
+    const val DEFAULT_CLOUD_BRAIN_URL = "https://jarvis-brain-ze5i.onrender.com"
+
     /**
      * Convert any user-entered URL (http://, https://, ws://, wss://, or bare host:port)
      * into a normalized HTTP(S) base URL without trailing slash.

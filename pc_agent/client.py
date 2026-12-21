@@ -6,6 +6,7 @@ import asyncio
 import logging
 from logging.handlers import RotatingFileHandler
 import platform
+import random
 import socket
 from pathlib import Path
 from typing import Any, Callable
@@ -28,7 +29,17 @@ from shared.protocol import (
 )
 
 logger = logging.getLogger(__name__)
-DEFAULT_RECONNECT_INTERVAL_SECONDS = 3.0
+DEFAULT_RECONNECT_INTERVAL_SECONDS = 1.0
+MAX_RECONNECT_INTERVAL_SECONDS = 60.0
+WS_PING_INTERVAL_SECONDS = 30.0
+WS_PING_TIMEOUT_SECONDS = 10.0
+
+
+def next_backoff_delay(current_delay: float, *, max_delay: float = MAX_RECONNECT_INTERVAL_SECONDS) -> float:
+    """Return exponential backoff delay with +/-20% jitter, capped at ``max_delay``."""
+    base = min(max(1.0, current_delay), max_delay)
+    jitter = random.uniform(0.8, 1.2)
+    return min(max_delay, base * jitter)
 
 
 def setup_pc_agent_logger(log_dir: str | Path | None = None) -> tuple[logging.Logger, Path]:
@@ -115,24 +126,27 @@ class PCAgentClient:
         stop_event: asyncio.Event | None = None,
         retry_interval: float = DEFAULT_RECONNECT_INTERVAL_SECONDS,
     ) -> None:
-        """Maintain persistent authenticated WebSocket connection to JARVIS Brain."""
+        """Maintain persistent authenticated WebSocket connection with backoff reconnect."""
         setup_pc_agent_logger()
+        backoff = max(1.0, float(retry_interval))
 
         while stop_event is None or not stop_event.is_set():
             token = self._current_auth_token()
             if not token:
+                delay = next_backoff_delay(backoff)
                 msg = (
                     "JARVIS_AUTH_TOKEN is empty across env/.env/settings/keyring. "
-                    f"Retrying in {retry_interval:.0f}s..."
+                    f"Retrying in {delay:.1f}s..."
                 )
                 logger.error(msg)
+                backoff = min(MAX_RECONNECT_INTERVAL_SECONDS, backoff * 2.0)
                 if stop_event is not None:
                     try:
-                        await asyncio.wait_for(stop_event.wait(), timeout=retry_interval)
+                        await asyncio.wait_for(stop_event.wait(), timeout=delay)
                         return
                     except asyncio.TimeoutError:
                         continue
-                await asyncio.sleep(retry_interval)
+                await asyncio.sleep(delay)
                 continue
 
             headers = {"Authorization": f"Bearer {token}"}
@@ -146,11 +160,12 @@ class PCAgentClient:
                 async with websockets.connect(
                     self.settings.jarvis_brain_ws_url,
                     additional_headers=headers,
-                    open_timeout=60,
-                    ping_interval=25,
-                    ping_timeout=20,
+                    open_timeout=75,
+                    ping_interval=WS_PING_INTERVAL_SECONDS,
+                    ping_timeout=WS_PING_TIMEOUT_SECONDS,
                 ) as ws:
                     await ws.send(self._build_register_frame().model_dump_json())
+                    backoff = max(1.0, float(retry_interval))
                     async for raw in ws:
                         if stop_event is not None and stop_event.is_set():
                             return
@@ -164,7 +179,10 @@ class PCAgentClient:
                             )
                             await ws.send(res_frame.model_dump_json())
                         elif frame.type == MessageType.REGISTERED:
+                            backoff = max(1.0, float(retry_interval))
                             logger.info("Registered with Brain: %s", frame.payload)
+                        elif frame.type == MessageType.HEARTBEAT:
+                            logger.debug("Heartbeat acknowledged by Brain.")
                         elif frame.type == MessageType.ERROR:
                             logger.error("Brain error: %s", frame.payload)
             except asyncio.CancelledError:
@@ -174,10 +192,9 @@ class PCAgentClient:
                 status_code = getattr(getattr(exc, "response", None), "status_code", None)
                 logger.error(
                     "WebSocket rejected by Brain (HTTP %s, auth=%s). "
-                    "Verify JARVIS_AUTH_TOKEN matches Brain. Retrying in %.0fs...",
+                    "Verify JARVIS_AUTH_TOKEN matches Brain.",
                     status_code,
                     _mask_token_hint(token),
-                    retry_interval,
                 )
             except ConnectionClosed as exc:
                 code = getattr(exc, "code", None)
@@ -185,34 +202,34 @@ class PCAgentClient:
                 if code in {1008, 1011}:
                     logger.error(
                         "WebSocket rejected by Brain (close code %s: %s, auth=%s). "
-                        "Check for JARVIS_AUTH_TOKEN mismatch or unpaired device. Retrying in %.0fs...",
+                        "Check for JARVIS_AUTH_TOKEN mismatch or unpaired device.",
                         code,
                         reason or "policy/auth error",
                         _mask_token_hint(token),
-                        retry_interval,
                     )
                 else:
                     logger.warning(
-                        "WebSocket closed (code %s: %s). Reconnecting in %.0fs...",
+                        "WebSocket closed (code %s: %s). Reconnecting with backoff...",
                         code,
                         reason,
-                        retry_interval,
                     )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "WebSocket disconnected (%s: %s). Reconnecting in %.0fs...",
+                    "WebSocket disconnected (%s: %s). Reconnecting with backoff...",
                     type(exc).__name__,
                     exc,
-                    retry_interval,
                 )
 
+            delay = next_backoff_delay(backoff)
+            logger.info("Next PC agent reconnect attempt in %.1fs", delay)
+            backoff = min(MAX_RECONNECT_INTERVAL_SECONDS, backoff * 2.0)
             if stop_event is not None:
                 try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=retry_interval)
+                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
                     return
                 except asyncio.TimeoutError:
                     continue
-            await asyncio.sleep(retry_interval)
+            await asyncio.sleep(delay)
 
     async def send_voice_command_once(self, duration_seconds: float = 5.0, session_id: str = "pc-voice") -> dict[str, Any]:
         """Record one mic clip, send to Brain /voice/command, and play back TTS audio."""

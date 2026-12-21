@@ -1675,7 +1675,7 @@ private fun JarvisIosSettingsTab(
                     value = serverUrl,
                     onValueChange = { serverUrl = it },
                     label = { Text("Server URL", color = HudMuted) },
-                    placeholder = { Text("https://your-jarvis.onrender.com", color = Color(0xFF5D7696)) },
+                    placeholder = { Text(JarvisEndpoints.DEFAULT_CLOUD_BRAIN_URL, color = Color(0xFF5D7696)) },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     colors = OutlinedTextFieldDefaults.colors(
